@@ -1,24 +1,27 @@
-"""Wave 3 Alien B=1 Benchmark Harness for PolyInferEngine (LiquidAI/LFM3-1.7B on RTX 3060).
+"""Wave 4 Alien #2 B=1 Benchmark Harness for PolyInferEngine (LiquidAI/LFM3-1.7B on RTX 3060).
 
-Benchmarks the 3 Wave 3 Alien B=1 modes:
-1. "alien_w4a16": LOP3 28-SM INT4 GEMV + fused conv in_proj+shortconv L=7 + fused RMSNorm+W13+PolySwiGLU
-                  + 45us coarse-to-fine lm_head + L2 pinning + CUDAGraph.
-2. "alien_e8p_sparse": 2-bit E8P lattice W13 + dynamic sparse W2 (thresh=0.03) on inner layers 1..22
-                       + alien_w4a16 on layers 0 & 23 + CUDAGraph.
-3. "alien_speculative": Lossless B=1 speculative decoding with CUDAGraph M=5 parallel verify
-                        (batched INT4 GEMV + zero-replay conv_history rollback).
+Benchmarks:
+1. "alien_w4a16" (no-fwht + L2 pin): LOP3 28-SM INT4 GEMV + fused conv in_proj+shortconv L=7
+   + fused RMSNorm+W13+PolySwiGLU + 45us coarse-to-fine lm_head + L2 pinning + CUDAGraph.
+2. "alien_speculative": Lossless CUDAGraph M=5 parallel verify + zero-replay conv_history rollback.
+3. "alien_v4_cascaded" (Alien #2): Gate-First Cascaded W1->W3 Lazy SwiGLU + K-Transposed Coalesced W2_T
+   on inner layers 1..22 (layers 0 & 23 dense W4A16) + CUDAGraph.
+4. "alien_v4_cascaded_spec": Alien #2 Cascaded + CUDAGraph M=5 lossless speculative decoding.
 
-Saves results to E:\\polynomial-for-AI\\inference\\b1_alien_results.json and prints a B=1 leaderboard.
+Reads Fast Base Llama-1.7B & Wave 2 baselines from E:\\polynomial-for-AI\\inference\\b1_results.json
+and prints the complete Honest B=1 Leaderboard.
+Saves results to E:\\polynomial-for-AI\\inference\\b1_alien_results.json.
 """
 
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 os.environ["HF_HOME"] = r"E:\hf_cache"
 os.environ["HF_HUB_CACHE"] = r"E:\hf_cache\hub"
@@ -36,8 +39,7 @@ from engine import PolyInferEngine
 
 MODEL_ID = "LiquidAI/LFM3-1.7B"
 REF_LOGITS_PATH = Path(r"E:\hf_cache\lfm3_ref_outputs.pt")
-BASELINE_JSON = Path(r"E:\polynomial-for-AI\inference\baseline_results.json")
-INFERENCE_JSON = Path(r"E:\polynomial-for-AI\inference\inference_results.json")
+B1_BASELINES_JSON = Path(r"E:\polynomial-for-AI\inference\b1_results.json")
 OUT_JSON = Path(r"E:\polynomial-for-AI\inference\b1_alien_results.json")
 
 DECODE_TOKENS = 128
@@ -101,7 +103,6 @@ def bench_b1_mode(
     label: str = "mode",
     runs: int = 3,
 ) -> Dict[str, Any]:
-    # Warmup + CUDAGraph capture
     _ = engine.generate_batch(input_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -123,46 +124,149 @@ def bench_b1_mode(
     return best
 
 
-def print_b1_leaderboard(
-    baselines: Dict[str, Any],
-    wave12: Dict[str, Any],
+@torch.inference_mode()
+def bench_spec_prompt(
+    engine: PolyInferEngine,
+    base_mode: str,
+    spec_mode: str,
+    prompt_ids: torch.Tensor,
+    decode_tokens: int,
+    label: str,
+) -> Dict[str, Any]:
+    engine.mode = base_mode
+    base_out, base_stats = engine.generate_batch(
+        prompt_ids, max_new_tokens=decode_tokens, use_cuda_graph=True, ignore_eos=True
+    )
+
+    engine.mode = spec_mode
+    _ = engine.generate_batch(prompt_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    spec_out, spec_stats = engine.generate_batch(
+        prompt_ids, max_new_tokens=decode_tokens, use_cuda_graph=True, ignore_eos=True
+    )
+    spec_stats["peak_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024**2), 1)
+    spec_stats["lossless_match"] = bool(torch.equal(base_out, spec_out))
+    spec_stats["baseline_tok_s"] = base_stats["decode_tok_s"]
+    print(
+        f"  [{label}] B=1: decode={spec_stats['decode_tok_s']:>7.1f} tok/s "
+        f"(vs {base_stats['decode_tok_s']:.1f} base) | TPOT={spec_stats['tpot_ms']:>5.2f} ms | "
+        f"accept={spec_stats.get('spec_accept_rate', 0):.1%} "
+        f"({spec_stats.get('spec_accepted', 0)}/{spec_stats.get('spec_proposed', 0)}) | "
+        f"lossless={'EXACT' if spec_stats['lossless_match'] else 'DIFF'} | VRAM={spec_stats['peak_vram_mb']:>6.1f} MB"
+    )
+    return spec_stats
+
+
+def print_honest_b1_leaderboard(
+    b1_baselines: List[Dict[str, Any]],
     alien: Dict[str, Any],
 ) -> None:
-    hf_lfm = baselines.get("HF-LFM3-1.7B-BF16", {}).get("B=1", {})
-    base_llama = baselines.get("Base-Llama-1.7B-BF16", {}).get("B=1", {})
-    bf16_m = wave12.get("PolyInfer-BF16-Megakernel", {}).get("B=1", {})
-    w4_m = wave12.get("PolyInfer-W4A16-Megakernel", {}).get("B=1", {})
+    by_name = {entry["name"]: entry for entry in b1_baselines}
+
+    def _b(name: str, default_tok: float, default_tpot: float, default_vram: float, default_fid: str):
+        e = by_name.get(name, {})
+        tok = float(e.get("tok_s", default_tok))
+        tpot = float(e.get("tpot_ms", default_tpot))
+        vram = float(e.get("peak_vram_mb", default_vram))
+        cos = e.get("cos_sim")
+        fid = f"{cos:.4f}" if isinstance(cos, (int, float)) else default_fid
+        return tok, tpot, vram, fid
+
+    hf_lfm = _b("HF Eager LFM3-1.7B (BF16)", 6.6, 151.11, 3311.4, "1.0000")
+    hf_llama = _b("HF Eager Base Llama-1.7B (BF16)", 14.2, 70.67, 3155.7, "-")
+    fast_llama_bf16 = _b("Fast Base Llama-1.7B (BF16 CUDAGraph)", 64.0, 15.62, 3180.4, "-")
+    fast_llama_w4 = _b("Fast Base Llama-1.7B (W4A16 CUDAGraph)", 164.0, 6.10, 1394.4, "-")
+    w2_w4 = _b("Ours: PolyInfer W4A16-Megakernel (W2)", 182.5, 5.48, 1552.4, "0.9614")
 
     rows = [
-        ("HF-LFM3-1.7B (BF16, SDPA)", hf_lfm.get("decode_tok_s", 0), hf_lfm.get("tpot_ms", 0), hf_lfm.get("peak_vram_mb", 0), "1.0000"),
-        ("Base-Llama-1.7B (BF16, SDPA)", base_llama.get("decode_tok_s", 0), base_llama.get("tpot_ms", 0), base_llama.get("peak_vram_mb", 0), "N/A"),
-        ("Wave 1/2: BF16-Megakernel", bf16_m.get("decode_tok_s", 0), bf16_m.get("tpot_ms", 0), bf16_m.get("peak_vram_mb", 0), f"{wave12.get('bf16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
-        ("Wave 1/2: W4A16-Megakernel", w4_m.get("decode_tok_s", 0), w4_m.get("tpot_ms", 0), w4_m.get("peak_vram_mb", 0), f"{wave12.get('w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
-        ("Wave 3: alien_w4a16", alien["alien_w4a16"]["decode_tok_s"], alien["alien_w4a16"]["tpot_ms"], alien["alien_w4a16"]["peak_vram_mb"], f"{alien.get('alien_w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
-        ("Wave 3: alien_e8p_sparse", alien["alien_e8p_sparse"]["decode_tok_s"], alien["alien_e8p_sparse"]["tpot_ms"], alien["alien_e8p_sparse"]["peak_vram_mb"], f"{alien.get('alien_e8p_sparse_fidelity', {}).get('cosine_similarity', 0):.4f}"),
-        ("Wave 3: alien_speculative (code)", alien["alien_speculative_code"]["decode_tok_s"], alien["alien_speculative_code"]["tpot_ms"], alien["alien_speculative_code"]["peak_vram_mb"], f"EXACT={alien['alien_speculative_code'].get('lossless_match', False)}"),
+        ("HF Eager LFM3-1.7B (BF16)", *hf_lfm),
+        ("HF Eager Base Llama-1.7B (BF16)", *hf_llama),
+        ("Fast Base Llama-1.7B (BF16 CUDAGraph)", *fast_llama_bf16),
+        ("Fast Base Llama-1.7B (W4A16 CUDAGraph)", *fast_llama_w4),
+        ("Wave 2: PolyInfer W4A16", *w2_w4),
+        (
+            "Wave 4: alien_w4a16 (C2F-128 + L2 pin)",
+            alien["alien_w4a16"]["decode_tok_s"],
+            alien["alien_w4a16"]["tpot_ms"],
+            alien["alien_w4a16"]["peak_vram_mb"],
+            f"{alien.get('alien_w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}",
+        ),
+        (
+            "Wave 4: alien_v4_cascaded (W1->W3 + W2_T)",
+            alien["alien_v4_cascaded"]["decode_tok_s"],
+            alien["alien_v4_cascaded"]["tpot_ms"],
+            alien["alien_v4_cascaded"]["peak_vram_mb"],
+            f"{alien.get('alien_v4_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
+        ),
+        (
+            "Wave 4: alien_speculative (Prose, M=5)",
+            alien["alien_speculative_prose"]["decode_tok_s"],
+            alien["alien_speculative_prose"]["tpot_ms"],
+            alien["alien_speculative_prose"]["peak_vram_mb"],
+            f"EXACT={alien['alien_speculative_prose'].get('lossless_match', False)}",
+        ),
+        (
+            "Wave 4: alien_speculative (Code, M=5)",
+            alien["alien_speculative_code"]["decode_tok_s"],
+            alien["alien_speculative_code"]["tpot_ms"],
+            alien["alien_speculative_code"]["peak_vram_mb"],
+            f"EXACT={alien['alien_speculative_code'].get('lossless_match', False)}",
+        ),
+        (
+            "Wave 4: alien_v4_cascaded_spec (Prose)",
+            alien["alien_v4_cascaded_spec_prose"]["decode_tok_s"],
+            alien["alien_v4_cascaded_spec_prose"]["tpot_ms"],
+            alien["alien_v4_cascaded_spec_prose"]["peak_vram_mb"],
+            f"EXACT={alien['alien_v4_cascaded_spec_prose'].get('lossless_match', False)}",
+        ),
+        (
+            "Wave 4: alien_v4_cascaded_spec (Code)",
+            alien["alien_v4_cascaded_spec_code"]["decode_tok_s"],
+            alien["alien_v4_cascaded_spec_code"]["tpot_ms"],
+            alien["alien_v4_cascaded_spec_code"]["peak_vram_mb"],
+            f"EXACT={alien['alien_v4_cascaded_spec_code'].get('lossless_match', False)}",
+        ),
     ]
 
-    hf_ref = hf_lfm.get("decode_tok_s", 0) or 6.6
-    print("\n" + "=" * 104)
-    print("WAVE 3 ALIEN B=1 LEADERBOARD — LiquidAI/LFM3-1.7B on NVIDIA RTX 3060 (12 GB, 360 GB/s)")
-    print("=" * 104)
-    print(f"{'Engine / Mode':<34} | {'Decode tok/s':>12} | {'TPOT (ms)':>10} | {'VRAM (MB)':>10} | {'Fidelity':>11} | {'vs HF':>8}")
-    print("-" * 104)
+    hf_ref = hf_lfm[0] or 6.6
+    llama_w4_ref = fast_llama_w4[0] or 164.0
+    print("\n" + "=" * 120)
+    print("HONEST B=1 LEADERBOARD — LiquidAI/LFM3-1.7B vs Fast Base Llama-1.7B on NVIDIA RTX 3060 (12 GB, 360 GB/s)")
+    print("=" * 120)
+    print(
+        f"{'Engine / Mode':<42} | {'Decode tok/s':>12} | {'TPOT (ms)':>9} | "
+        f"{'VRAM (MB)':>9} | {'Fidelity':>11} | {'vs HF':>7} | {'vs LlamaW4':>10}"
+    )
+    print("-" * 120)
     for name, toks, tpot, vram, fid in rows:
         if toks <= 0:
             continue
-        spd = f"{toks / hf_ref:>6.1f}x"
-        print(f"{name:<34} | {toks:>12.1f} | {tpot:>10.2f} | {vram:>10.1f} | {fid:>11} | {spd:>8}")
-    print("=" * 104 + "\n")
+        spd_hf = f"{toks / hf_ref:>5.1f}x"
+        spd_lw4 = f"{toks / llama_w4_ref:>6.2f}x"
+        print(
+            f"{name:<42} | {toks:>12.1f} | {tpot:>9.2f} | "
+            f"{vram:>9.1f} | {fid:>11} | {spd_hf:>7} | {spd_lw4:>10}"
+        )
+    print("=" * 120 + "\n")
 
 
 def main() -> None:
-    dev = torch.device("cuda")
-    print(f"GPU: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__}")
+    parser = argparse.ArgumentParser(description="Wave 4 Alien B=1 Benchmark Harness")
+    parser.add_argument("--gate-thresh", type=float, default=0.15, help="Cascaded SwiGLU gate threshold")
+    parser.add_argument("--coarse-rank", type=int, default=128, help="Coarse-to-fine LM head SVD rank")
+    args = parser.parse_args()
 
-    baselines = json.loads(BASELINE_JSON.read_text(encoding="utf-8")) if BASELINE_JSON.exists() else {}
-    wave12 = json.loads(INFERENCE_JSON.read_text(encoding="utf-8")) if INFERENCE_JSON.exists() else {}
+    dev = torch.device("cuda")
+    print(
+        f"GPU: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__} | "
+        f"gate_thresh={args.gate_thresh} | coarse_rank={args.coarse_rank}"
+    )
+
+    b1_baselines: List[Dict[str, Any]] = []
+    if B1_BASELINES_JSON.exists():
+        b1_baselines = json.loads(B1_BASELINES_JSON.read_text(encoding="utf-8"))
+        print(f"Loaded B=1 baselines from {B1_BASELINES_JSON} ({len(b1_baselines)} entries)")
 
     ref: Optional[Dict[str, Any]] = None
     if REF_LOGITS_PATH.exists():
@@ -176,12 +280,14 @@ def main() -> None:
         "pytorch": torch.__version__,
         "model_id": MODEL_ID,
         "decode_tokens": DECODE_TOKENS,
+        "cascaded_gate_thresh": args.gate_thresh,
+        "coarse_lm_rank": args.coarse_rank,
     }
 
     # ------------------------------------------------------------------
-    # 1. Wave 3 Mode A: alien_w4a16
+    # 1. Wave 4 Mode A: alien_w4a16 (C2F-128 + L2 pin, no-fwht)
     # ------------------------------------------------------------------
-    print("\n=== Wave 3 Mode 1: alien_w4a16 (LOP3 + FusedConvL7 + FusedFFN + 45us C2F LM-Head + L2 Pin) ===")
+    print("\n=== Wave 4 Mode 1: alien_w4a16 (LOP3 + FusedConvL7 + FusedFFN + C2F-128 + L2 Pin, no-fwht) ===")
     clear_cuda()
     eng_aw4 = PolyInferEngine(
         model_path=MODEL_ID,
@@ -189,8 +295,10 @@ def main() -> None:
         max_batch=8,
         max_seq_len=1024,
         graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        coarse_lm_rank=args.coarse_rank,
     )
-    print(f"  Active Wave 3 kernels: {eng_aw4.kb.summary()}")
+    print(f"  Active Wave 4 kernels: {eng_aw4.kb.summary()}")
     results["active_kernels"] = eng_aw4.kb.summary()
 
     if ref is not None:
@@ -198,9 +306,9 @@ def main() -> None:
     results["alien_w4a16"] = bench_b1_mode(eng_aw4, input_ids_1, DECODE_TOKENS, label="alien_w4a16")
 
     # ------------------------------------------------------------------
-    # 2. Wave 3 Mode C: alien_speculative (reuses eng_aw4 weights!)
+    # 2. Wave 4 Mode B: alien_speculative (Dual-Prompt: Prose + Code Edit, Lossless EXACT)
     # ------------------------------------------------------------------
-    print("\n=== Wave 3 Mode 2: alien_speculative (CUDAGraph M=5 Parallel Verify + Zero-Replay Rollback) ===")
+    print("\n=== Wave 4 Mode 2: alien_speculative (Dual-Prompt Prose + Code, CUDAGraph M=5, Lossless EXACT) ===")
     try:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(str(eng_aw4.model_dir), trust_remote_code=True)
@@ -208,56 +316,51 @@ def main() -> None:
     except Exception:
         code_ids = input_ids_1
 
-    eng_aw4.mode = "alien_w4a16"
-    base_code_out, base_code_stats = eng_aw4.generate_batch(
-        code_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    results["alien_speculative_prose"] = bench_spec_prompt(
+        eng_aw4, "alien_w4a16", "alien_speculative", input_ids_1, DECODE_TOKENS, "alien_speculative (Prose)"
     )
-
-    eng_aw4.mode = "alien_speculative"
-    # Warmup + capture M=5 verify graph
-    _ = eng_aw4.generate_batch(code_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    spec_out, spec_code_stats = eng_aw4.generate_batch(
-        code_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    results["alien_speculative_code"] = bench_spec_prompt(
+        eng_aw4, "alien_w4a16", "alien_speculative", code_ids, DECODE_TOKENS, "alien_speculative (Code)"
     )
-    spec_code_stats["peak_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024**2), 1)
-    spec_code_stats["lossless_match"] = bool(torch.equal(base_code_out, spec_out))
-    spec_code_stats["baseline_alien_w4a16_tok_s"] = base_code_stats["decode_tok_s"]
-    print(
-        f"  [alien_speculative code] B=1: decode={spec_code_stats['decode_tok_s']:>7.1f} tok/s "
-        f"(vs {base_code_stats['decode_tok_s']:.1f} base) | TPOT={spec_code_stats['tpot_ms']:>5.2f} ms | "
-        f"accept={spec_code_stats.get('spec_accept_rate', 0):.1%} "
-        f"({spec_code_stats.get('spec_accepted', 0)}/{spec_code_stats.get('spec_proposed', 0)}) | "
-        f"lossless={'EXACT' if spec_code_stats['lossless_match'] else 'DIFF'} | VRAM={spec_code_stats['peak_vram_mb']:>6.1f} MB"
-    )
-    results["alien_speculative_code"] = spec_code_stats
 
     del eng_aw4
     clear_cuda()
 
     # ------------------------------------------------------------------
-    # 3. Wave 3 Mode B: alien_e8p_sparse
+    # 3. Wave 4 Mode C: alien_v4_cascaded (Gate-First W1->W3 + Transposed W2_T, Zero Redundant VRAM)
     # ------------------------------------------------------------------
-    print("\n=== Wave 3 Mode 3: alien_e8p_sparse (2-bit E8P W13 + Dynamic Sparse W2 on Layers 1..22) ===")
-    eng_e8p = PolyInferEngine(
+    print("\n=== Wave 4 Mode 3: alien_v4_cascaded (Gate-First W1->W3 + K-Transposed W2_T, ~1760 MB VRAM) ===")
+    eng_casc = PolyInferEngine(
         model_path=MODEL_ID,
-        mode="alien_e8p_sparse",
+        mode="alien_v4_cascaded",
         max_batch=8,
         max_seq_len=1024,
         graph_batch_sizes=(1,),
-        sparse_w2_thresh=0.03,
+        use_hadamard_w4a16=False,
+        cascaded_gate_thresh=args.gate_thresh,
+        coarse_lm_rank=args.coarse_rank,
     )
     if ref is not None:
-        results["alien_e8p_sparse_fidelity"] = check_b1_fidelity(eng_e8p, ref, "alien_e8p_sparse")
-    results["alien_e8p_sparse"] = bench_b1_mode(eng_e8p, input_ids_1, DECODE_TOKENS, label="alien_e8p_sparse")
+        results["alien_v4_cascaded_fidelity"] = check_b1_fidelity(eng_casc, ref, "alien_v4_cascaded")
+    results["alien_v4_cascaded"] = bench_b1_mode(eng_casc, input_ids_1, DECODE_TOKENS, label="alien_v4_cascaded")
 
-    del eng_e8p
+    # ------------------------------------------------------------------
+    # 4. Wave 4 Mode D: alien_v4_cascaded_spec (Dual-Prompt: Prose + Code Edit, Lossless EXACT)
+    # ------------------------------------------------------------------
+    print("\n=== Wave 4 Mode 4: alien_v4_cascaded_spec (Dual-Prompt Prose + Code, CUDAGraph M=5, Lossless EXACT) ===")
+    results["alien_v4_cascaded_spec_prose"] = bench_spec_prompt(
+        eng_casc, "alien_v4_cascaded", "alien_v4_cascaded_spec", input_ids_1, DECODE_TOKENS, "alien_v4_cascaded_spec (Prose)"
+    )
+    results["alien_v4_cascaded_spec_code"] = bench_spec_prompt(
+        eng_casc, "alien_v4_cascaded", "alien_v4_cascaded_spec", code_ids, DECODE_TOKENS, "alien_v4_cascaded_spec (Code)"
+    )
+
+    del eng_casc
     clear_cuda()
 
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"\nSaved Wave 3 Alien B=1 results to {OUT_JSON}")
-    print_b1_leaderboard(baselines, wave12, results)
+    print(f"\nSaved Wave 4 Alien B=1 results to {OUT_JSON}")
+    print_honest_b1_leaderboard(b1_baselines, results)
 
 
 if __name__ == "__main__":

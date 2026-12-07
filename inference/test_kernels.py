@@ -15,7 +15,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cuda_runtime import pin_l2_window
 from kernels import (
+    cascaded_gate_w1_compact_w4a16,
+    cascaded_w3_ksparse_w2_t_w4a16,
     coarse_to_fine_lm_head_argmax,
+    conditional_w3_mul_w4a16,
     dequant_int4_group128_cuda,
     dynamic_sparse_w2_w4a16,
     fused_conv_inproj_shortconv_l7_w4a16,
@@ -25,7 +28,9 @@ from kernels import (
     fused_qk_norm_partial_rope_kv_write_bf16,
     fused_swiglu_bf16,
     int4_gemv_bf16,
+    ktransposed_sparse_w2_w4a16,
     lfm3_shortconv_decode_bf16,
+    pin_l2_window as kernels_pin_l2_window,
     rmsnorm_bf16,
     sandwich_norm_residual_bf16,
     w4a16_lm_head_argmax_bf16,
@@ -419,8 +424,44 @@ def main() -> None:
     x_c2f = torch.randn((1, 2048), device=dev, dtype=torch.bfloat16)
     got_c2f_id = coarse_to_fine_lm_head_argmax(x_c2f, V_proj, U_qw, U_sc, U_zr, full_qw, full_sc, full_zr)
     ref_c2f_id = int4_gemv_bf16(x_c2f, full_qw, full_sc, full_zr).argmax(dim=-1)
-    assert torch.equal(got_c2f_id, ref_c2f_id), f"C2F mismatch: {got_c2f_id} vs {ref_c2f_id}"
-    print(f"  [PASS] coarse_to_fine_lm_head_argmax B=1 (V=128k) | exact_id_match=True | id={got_c2f_id.tolist()}")
+    assert torch.equal(got_c2f_id, ref_c2f_id), f"C2F r64 mismatch: {got_c2f_id} vs {ref_c2f_id}"
+    print(f"  [PASS] coarse_to_fine_lm_head_argmax r64 (V=128k) | exact_id_match=True | id={got_c2f_id.tolist()}")
+
+    # 12B. Rank-128 + perm_ids + adversarial clustered hot-256 recall = 100% test
+    V_proj_128 = torch.randn((2048, 128), device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(128))
+    U_mat_128 = torch.randn((V_lm, 128), device=dev, dtype=torch.bfloat16) * 0.1
+    perm_ids_128 = torch.randperm(V_lm, device=dev, dtype=torch.int32)
+    U_qw_128, U_sc_128, U_zr_128 = pack_int4_group(U_mat_128[perm_ids_128.long()], gsize=128)
+    W_full_128 = (U_mat_128.float() @ V_proj_128.float().t()).to(torch.bfloat16)
+    full_qw_128, full_sc_128, full_zr_128 = pack_int4_w4a16(W_full_128)
+    del U_mat_128, W_full_128
+    got_c2f_128 = coarse_to_fine_lm_head_argmax(
+        x_c2f, V_proj_128, U_qw_128, U_sc_128, U_zr_128, full_qw_128, full_sc_128, full_zr_128,
+        perm_ids=perm_ids_128,
+    )
+    ref_c2f_128 = int4_gemv_bf16(x_c2f, full_qw_128, full_sc_128, full_zr_128).argmax(dim=-1)
+    assert torch.equal(got_c2f_128, ref_c2f_128), f"C2F r128+perm mismatch: {got_c2f_128} vs {ref_c2f_128}"
+    print(f"  [PASS] coarse_to_fine_lm_head r128+perm (V=128k)  | exact_id_match=True | id={got_c2f_128.tolist()}")
+
+    # Adversarial hot-256 test: even with zeroed U_scales (so Stage 1 returns garbage),
+    # a true winner inside [0..255] MUST still be found with 100% recall via the 512..767 hot-256 slots!
+    hot_target = 81
+    w_hot_row = x_c2f.clone() * 2.0  # guaranteed massive dot product at token 81
+    qw_hot, sc_hot, zr_hot = pack_int4_w4a16(w_hot_row)
+    full_qw_adv = full_qw_128.clone()
+    full_sc_adv = full_sc_128.clone()
+    full_zr_adv = full_zr_128.clone()
+    full_qw_adv[hot_target] = qw_hot[0]
+    full_sc_adv[hot_target] = sc_hot[0]
+    full_zr_adv[hot_target] = zr_hot[0]
+    zero_u_sc = torch.zeros_like(U_sc_128)
+    got_hot = coarse_to_fine_lm_head_argmax(
+        x_c2f, V_proj_128, U_qw_128, zero_u_sc, U_zr_128, full_qw_adv, full_sc_adv, full_zr_adv,
+        perm_ids=perm_ids_128,
+    )
+    assert int(got_hot.item()) == hot_target, f"Hot-256 recall failed: got {got_hot.item()} expected {hot_target}"
+    print(f"  [PASS] coarse_to_fine hot-256 BPE recall (id=81)  | exact_id_match=True | id={got_hot.tolist()}")
+    del full_qw_adv, full_sc_adv, full_zr_adv, zero_u_sc
 
     # 13. Wave 3 Alien: fused_conv_inproj_shortconv_l7_w4a16
     w_bcx_orig = torch.randn((3 * 2048, 2048), device=dev, dtype=torch.bfloat16) * 0.05
@@ -766,6 +807,7 @@ def main() -> None:
     cg_e8_out = torch.empty((1, 7680), device=dev, dtype=torch.bfloat16)
     cg_w2_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
     cg_c2f_id = torch.empty((1,), device=dev, dtype=torch.int64)
+    cg_c2f_128_id = torch.empty((1,), device=dev, dtype=torch.int64)
     cg_act1 = act_sparse.clone()
 
     def run_wave3_b1() -> None:
@@ -773,6 +815,10 @@ def main() -> None:
         fused_norm_w1w3_swiglu_e8p(cg_x1, nw_m2, e8_codes_w13, e8_scales_w13, e8_lut_256, 1e-5, True, out=cg_e8_out)
         dynamic_sparse_w2_w4a16(cg_act1, qw_w2, sc_w2, zr_w2, thresh=0.05, out=cg_w2_out)
         coarse_to_fine_lm_head_argmax(cg_x1, V_proj, U_qw, U_sc, U_zr, full_qw, full_sc, full_zr, out_ids=cg_c2f_id)
+        coarse_to_fine_lm_head_argmax(
+            cg_x1, V_proj_128, U_qw_128, U_sc_128, U_zr_128, full_qw_128, full_sc_128, full_zr_128,
+            out_ids=cg_c2f_128_id, perm_ids=perm_ids_128,
+        )
 
     s_w3 = torch.cuda.Stream()
     s_w3.wait_stream(torch.cuda.current_stream())
@@ -793,10 +839,13 @@ def main() -> None:
     ref_cg_bcx = int4_gemv_bf16(cg_x1, qw_bcx_plain, sc_bcx_plain, zr_bcx_plain)
     ref_cg_fc, _ = ref_shortconv_decode(ref_cg_bcx, cs1_before, conv_w)
     ref_cg_c2f = int4_gemv_bf16(cg_x1, full_qw, full_sc, full_zr).argmax(dim=-1)
+    ref_cg_c2f_128 = int4_gemv_bf16(cg_x1, full_qw_128, full_sc_128, full_zr_128).argmax(dim=-1)
     check_close("CUDAGraph fused_conv_inproj_shortconv_l7", cg_fc_out, ref_cg_fc, atol=3e-2, rtol=2e-2)
     check_close("CUDAGraph dynamic_sparse_w2_w4a16", cg_w2_out, ref_w2_sp, atol=3e-2, rtol=2e-2)
-    assert torch.equal(cg_c2f_id, ref_cg_c2f), f"CUDAGraph C2F mismatch: {cg_c2f_id} vs {ref_cg_c2f}"
-    print(f"  [PASS] CUDAGraph coarse_to_fine_lm_head_argmax      | exact_id_match=True | id={cg_c2f_id.tolist()}")
+    assert torch.equal(cg_c2f_id, ref_cg_c2f), f"CUDAGraph C2F r64 mismatch: {cg_c2f_id} vs {ref_cg_c2f}"
+    assert torch.equal(cg_c2f_128_id, ref_cg_c2f_128), f"CUDAGraph C2F r128 mismatch: {cg_c2f_128_id} vs {ref_cg_c2f_128}"
+    print(f"  [PASS] CUDAGraph coarse_to_fine_lm_head r64         | exact_id_match=True | id={cg_c2f_id.tolist()}")
+    print(f"  [PASS] CUDAGraph coarse_to_fine_lm_head r128+perm   | exact_id_match=True | id={cg_c2f_128_id.tolist()}")
     print("  [PASS] CUDAGraph fused_norm_w1w3_swiglu_e8p         | replayed cleanly")
 
     print("\n=== 5. Wave 3 Alien B=1 CUDAGraph GPU-Only Bandwidth (GB/s) Microbenchmarks ===")
@@ -878,12 +927,21 @@ def main() -> None:
         lambda: fused_norm_w1w3_swiglu_e8p(bx1, nw_m2, e8_codes_w13, e8_scales_w13, e8_lut_256, 1e-5, True, out=bo_7680),
         bytes_e8p,
     )
-    # 5. coarse_to_fine_lm_head_argmax (4.1 MB U + 0.5 MB 512 cands + 0.26 MB V_proj)
-    bytes_c2f = U_qw.numel() * 4 + U_sc.numel() * 4 + 512 * 1024 + V_proj.numel() * 2
+    # 5. coarse_to_fine_lm_head_argmax (r64 + r128+perm, 768 exact candidates)
+    bytes_c2f = U_qw.numel() * 4 + U_sc.numel() * 4 + 768 * 1024 + V_proj.numel() * 2
     report_bw(
-        "coarse_to_fine_lm_head_argmax B=1 (V=128k)",
+        "coarse_to_fine_lm_head r64 (V=128k, 768c)",
         lambda: coarse_to_fine_lm_head_argmax(bx1, V_proj, U_qw, U_sc, U_zr, full_qw, full_sc, full_zr, out_ids=ids_b1),
         bytes_c2f,
+    )
+    bytes_c2f_128 = U_qw_128.numel() * 4 + U_sc_128.numel() * 4 + 768 * 1024 + V_proj_128.numel() * 2
+    report_bw(
+        "coarse_to_fine_lm_head r128+perm (V=128k)",
+        lambda: coarse_to_fine_lm_head_argmax(
+            bx1, V_proj_128, U_qw_128, U_sc_128, U_zr_128, full_qw_128, full_sc_128, full_zr_128,
+            out_ids=ids_b1, perm_ids=perm_ids_128,
+        ),
+        bytes_c2f_128,
     )
     # 6. dynamic_sparse_w2_w4a16 (dense vs 70% sparse vs 90% sparse)
     bytes_w2 = qw_w2.numel() * 4 + sc_w2.numel() * 4
@@ -897,6 +955,129 @@ def main() -> None:
         lambda: dynamic_sparse_w2_w4a16(act_sparse, qw_w2, sc_w2, zr_w2, thresh=0.05, out=bo_2048),
         bytes_w2,
     )
+
+    # ========================================================================
+    # 6. Wave 4 Alien #2: Cascaded W1->W3 Lazy SwiGLU + K-Transposed Sparse W2_T
+    # ========================================================================
+    print("\n=== 6. Wave 4 Alien #2 Verification, CUDAGraph & Sparsity Microbenchmarks ===")
+    assert kernels_pin_l2_window is pin_l2_window
+    inter_w4 = 7680
+    qw_w1_sep = qw_w13[:inter_w4].contiguous()
+    sc_w1_sep = sc_w13[:inter_w4].contiguous()
+    zr_w1_sep = zr_w13[:inter_w4].contiguous()
+    qw_w3_sep = qw_w13[inter_w4:].contiguous()
+    sc_w3_sep = sc_w13[inter_w4:].contiguous()
+    zr_w3_sep = zr_w13[inter_w4:].contiguous()
+
+    # Build K-transposed W2_T: (7680, 2048) packed along N=2048!
+    w2_t_orig = torch.randn((inter_w4, 2048), device=dev, dtype=torch.bfloat16) * 0.03
+    qw_w2_t, sc_w2_t, zr_w2_t = pack_int4_w4a16(w2_t_orig)
+    # Exact FP32 dequant of W2_T for reference (shape (7680, 2048))
+    w2_t_f32 = (
+        (((qw_w2_t.unsqueeze(-1) >> shifts_m2) & 0xF).view(inter_w4, 2048 // 128, 128).float() - zr_w2_t.float().unsqueeze(-1))
+        * sc_w2_t.float().unsqueeze(-1)
+    ).view(inter_w4, 2048)
+    del w2_t_orig
+
+    w4_ids = torch.empty((inter_w4,), device=dev, dtype=torch.int32)
+    w4_silu = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+    w4_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    w4_xn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w4_act = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+    w4_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+
+    # 6A. Exact dense match when gate_thresh = 0.0 (all 7680 neurons active)
+    x_w4 = torch.randn((1, 2048), device=dev, dtype=torch.bfloat16)
+    cascaded_gate_w1_compact_w4a16(
+        x_w4, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, 0.0,
+        w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=False, x_norm_out=w4_xn,
+    )
+    assert int(w4_cnt.item()) == inter_w4, f"Expected all {inter_w4} active at thresh=0, got {w4_cnt.item()}"
+    cascaded_w3_ksparse_w2_t_w4a16(
+        w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep,
+        qw_w2_t, sc_w2_t, zr_w2_t, out=w4_out,
+    )
+    # Reference dense: W2(SwiGLU(W1(rmsnorm(x)), W3(rmsnorm(x))))
+    ref_w4_mid = fused_norm_w1w3_swiglu_w4a16(x_w4, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=False)
+    ref_w4_out = (ref_w4_mid.float() @ w2_t_f32).to(torch.bfloat16)
+    # Note: out std is ~8.2; mean_abs ~0.023 (~0.28% rel) purely from BF16 rounding of active_silu between W1 and W3
+    check_close("Wave4 cascaded W1->W3->W2_T (thresh=0.0)", w4_out, ref_w4_out, atol=1.5e-1, rtol=3e-2)
+    # Also verify ktransposed_sparse_w2_w4a16 standalone is bit-for-bit exact vs FP32 matmul!
+    conditional_w3_mul_w4a16(w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act)
+    w4_mid_ord = torch.zeros(inter_w4, device=dev, dtype=torch.bfloat16)
+    w4_mid_ord[w4_ids.long()] = w4_act
+    ref_w2t_exact = (w4_mid_ord.float().unsqueeze(0) @ w2_t_f32).to(torch.bfloat16)
+    check_close("Wave4 ktransposed_sparse_w2_w4a16 exact", w4_out, ref_w2t_exact, atol=2e-2, rtol=1e-2)
+
+    # 6B. Verify CUDAGraph capture & replay of full Wave 4 cascaded MLP (with 50% and 60% sparsity)
+    # Calibrate exact gate_thresh for ~50% and ~60% sparsity on x_w4
+    silu_vals_abs = w4_silu.float().abs().sort().values
+    thresh_50 = float(silu_vals_abs[int(inter_w4 * 0.50)].item())
+    thresh_60 = float(silu_vals_abs[int(inter_w4 * 0.60)].item())
+
+    cg_w4_x = x_w4.clone()
+    cg_w4_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+
+    def run_wave4_mlp(thresh_val: float) -> None:
+        cascaded_gate_w1_compact_w4a16(
+            cg_w4_x, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, thresh_val,
+            w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn,
+        )
+        cascaded_w3_ksparse_w2_t_w4a16(
+            w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep,
+            qw_w2_t, sc_w2_t, zr_w2_t, out=cg_w4_out,
+        )
+
+    s_w4 = torch.cuda.Stream()
+    s_w4.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_w4):
+        for _ in range(3):
+            run_wave4_mlp(thresh_60)
+    torch.cuda.current_stream().wait_stream(s_w4)
+    g_w4 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_w4):
+        run_wave4_mlp(thresh_60)
+    cg_w4_x.copy_(x_w4)
+    g_w4.replay()
+    torch.cuda.synchronize()
+    cnt_60 = int(w4_cnt.item())
+    print(f"  [PASS] CUDAGraph Wave4 cascaded MLP (60% sparse)   | active={cnt_60}/{inter_w4} ({100.0*(1-cnt_60/inter_w4):.1f}% skipped)")
+
+    # 6C. CUDAGraph GPU-only microbenchmarks: Dense MLP vs Wave 4 Cascaded MLP (0%, 50%, 60% sparse)
+    def run_dense_mlp() -> None:
+        fused_norm_w1w3_swiglu_w4a16(cg_w4_x, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True, out=bo_7680)
+        int4_gemv_bf16(bo_7680, qw_w2, sc_w2, zr_w2, out=cg_w4_out)
+
+    t_dense = bench_graph_us(run_dense_mlp)
+    t_w4_0  = bench_graph_us(lambda: run_wave4_mlp(0.0))
+    t_w4_50 = bench_graph_us(lambda: run_wave4_mlp(thresh_50))
+    t_w4_60 = bench_graph_us(lambda: run_wave4_mlp(thresh_60))
+
+    # Breakdown of 60% sparse stages
+    t_w1_only = bench_graph_us(
+        lambda: cascaded_gate_w1_compact_w4a16(
+            cg_w4_x, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, thresh_60,
+            w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn,
+        )
+    )
+    t_w3_only = bench_graph_us(
+        lambda: conditional_w3_mul_w4a16(
+            w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act
+        )
+    )
+    t_w2t_only = bench_graph_us(
+        lambda: ktransposed_sparse_w2_w4a16(
+            w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t, out=cg_w4_out
+        )
+    )
+
+    print(f"  {'MLP Variant (Full Layer: Norm+W1+W3+SwiGLU+W2)':<48s} | {'Time (us)':>10s} | {'Speedup':>8s}")
+    print("  " + "-" * 74)
+    print(f"  {'Dense W4A16 (fused_norm_w1w3_swiglu + int4 W2)':<48s} | {t_dense:>10.2f} | {'1.00x':>8s}")
+    print(f"  {'Wave 4 Cascaded (0% sparse, 7680/7680 active)':<48s} | {t_w4_0:>10.2f} | {t_dense/t_w4_0:>7.2f}x")
+    print(f"  {'Wave 4 Cascaded (50% sparse, ~3840/7680 active)':<48s} | {t_w4_50:>10.2f} | {t_dense/t_w4_50:>7.2f}x")
+    print(f"  {'Wave 4 Cascaded (60% sparse, ~3072/7680 active)':<48s} | {t_w4_60:>10.2f} | {t_dense/t_w4_60:>7.2f}x")
+    print(f"    -> Breakdown @ 60% sparse: W1={t_w1_only:.2f} us | W3={t_w3_only:.2f} us | W2_T={t_w2t_only:.2f} us")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

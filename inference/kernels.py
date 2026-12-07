@@ -12,7 +12,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from cuda_runtime import CudaModule, compile_and_load
+from cuda_runtime import CudaModule, compile_and_load, pin_l2_window
 
 
 _CUDA_SOURCE = r"""
@@ -1666,7 +1666,7 @@ __device__ __forceinline__ void top2_insert(
     }
 }
 
-// Stage 1: Scan V=128000 rows of rank-64 U_qweight (4 MB total!), 1 thread per row,
+// Stage 1A (rank=64): Scan V=128000 rows of rank-64 U_qweight (4 MB total!), 1 thread per row,
 // each block (256 threads) outputs its Top-2 candidate token IDs -> 512 candidates total!
 extern "C" __global__ void coarse_lm_head_top2_kernel(
     const unsigned short* __restrict__ q,          // (B, 64) BF16
@@ -1674,6 +1674,7 @@ extern "C" __global__ void coarse_lm_head_top2_kernel(
     const unsigned short* __restrict__ U_scales,   // (V, 1) BF16
     const unsigned short* __restrict__ U_zeros,    // (V, 1) BF16
     int* __restrict__ cand_ids,                    // (B, 512) int32
+    const int* __restrict__ perm_ids,              // optional (V,) int32 (may be NULL)
     int V
 ) {
     int tid = threadIdx.x;     // 0..255
@@ -1703,10 +1704,10 @@ extern "C" __global__ void coarse_lm_head_top2_kernel(
 
     for (int v = v_start + tid; v < v_end; v += 256) {
         const uint4* u_row = (const uint4*)(U_qweight + (long long)v * 8);
-        uint4 u0 = u_row[0];
-        uint4 u1 = u_row[1];
-        float s = bf16_to_f32(U_scales[v]);
-        float z = bf16_to_f32(U_zeros[v]);
+        uint4 u0 = __ldg(u_row + 0);
+        uint4 u1 = __ldg(u_row + 1);
+        float s = bf16_to_f32(__ldg(U_scales + v));
+        float z = bf16_to_f32(__ldg(U_zeros + v));
 
         unsigned int ah = 0u;
         ah = dot_word8_lop3_h2(u0.x, qh0, ah);
@@ -1749,39 +1750,153 @@ extern "C" __global__ void coarse_lm_head_top2_kernel(
             top2_insert(sm_v1[w], sm_i1[w], bv1, bi1, bv2, bi2);
             top2_insert(sm_v2[w], sm_i2[w], bv1, bi1, bv2, bi2);
         }
+        if (perm_ids != 0) {
+            bi1 = perm_ids[bi1];
+            bi2 = perm_ids[bi2];
+        }
         int out_base = (b * gridDim.x + blockIdx.x) * 2;
         cand_ids[out_base + 0] = bi1;
         cand_ids[out_base + 1] = bi2;
     }
 }
 
-// Stage 2: Exact full-2048 W4A16 dot product ONLY on the 512 candidate token IDs!
-// Grid=(128, B), block=(128,) -> 512 warps = 1 warp per candidate (only 0.5 MB HBM read!)
-extern "C" __global__ void fine_lm_head_512_kernel(
+// Stage 1B (rank=128): Scan V=128000 rows of rank-128 U_qweight (8 MB total, group_size=128),
+// 1 thread per row, each block (256 threads) outputs its Top-2 candidate token IDs -> 512 candidates!
+extern "C" __global__ void coarse_lm_head_r128_top2_kernel(
+    const unsigned short* __restrict__ q,          // (B, 128) BF16
+    const unsigned int* __restrict__ U_qweight,    // (V, 16) int32 (group_size=128)
+    const unsigned short* __restrict__ U_scales,   // (V, 1) BF16
+    const unsigned short* __restrict__ U_zeros,    // (V, 1) BF16
+    int* __restrict__ cand_ids,                    // (B, 512) int32
+    const int* __restrict__ perm_ids,              // optional (V,) int32 (may be NULL)
+    int V
+) {
+    int tid = threadIdx.x;     // 0..255
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+
+    // Load q[b, 0..127] into 256-byte shared memory as 16 LOP3-ordered FP16x2 uint4s + sum_q
+    __shared__ uint4 sm_q[16];
+    __shared__ float sm_sumq;
+    if (tid < 16) {
+        const uint4* q_vec = (const uint4*)(q + (long long)b * 128);
+        float sq = 0.0f;
+        sm_q[tid] = bf16_u4_to_lop3_h2(q_vec[tid], sq);
+        sq += __shfl_down_sync(0x0000FFFFu, sq, 8);
+        sq += __shfl_down_sync(0x0000FFFFu, sq, 4);
+        sq += __shfl_down_sync(0x0000FFFFu, sq, 2);
+        sq += __shfl_down_sync(0x0000FFFFu, sq, 1);
+        if (tid == 0) sm_sumq = sq;
+    }
+    __syncthreads();
+    float sum_q = sm_sumq;
+
+    int rows_per_block = (V + gridDim.x - 1) / gridDim.x;
+    int v_start = blockIdx.x * rows_per_block;
+    int v_end = v_start + rows_per_block;
+    if (v_end > V) v_end = V;
+
+    float v1 = -3.402823466e+38f, v2 = -3.402823466e+38f;
+    int i1 = 0, i2 = 0;
+
+    for (int v = v_start + tid; v < v_end; v += 256) {
+        const uint4* u_row = (const uint4*)(U_qweight + (long long)v * 16);
+        uint4 u0 = __ldg(u_row + 0);
+        uint4 u1 = __ldg(u_row + 1);
+        uint4 u2 = __ldg(u_row + 2);
+        uint4 u3 = __ldg(u_row + 3);
+        float s = bf16_to_f32(__ldg(U_scales + v));
+        float z = bf16_to_f32(__ldg(U_zeros + v));
+
+        unsigned int ah = 0u;
+        ah = dot_word8_lop3_h2(u0.x, sm_q[0],  ah);
+        ah = dot_word8_lop3_h2(u0.y, sm_q[1],  ah);
+        ah = dot_word8_lop3_h2(u0.z, sm_q[2],  ah);
+        ah = dot_word8_lop3_h2(u0.w, sm_q[3],  ah);
+        ah = dot_word8_lop3_h2(u1.x, sm_q[4],  ah);
+        ah = dot_word8_lop3_h2(u1.y, sm_q[5],  ah);
+        ah = dot_word8_lop3_h2(u1.z, sm_q[6],  ah);
+        ah = dot_word8_lop3_h2(u1.w, sm_q[7],  ah);
+        ah = dot_word8_lop3_h2(u2.x, sm_q[8],  ah);
+        ah = dot_word8_lop3_h2(u2.y, sm_q[9],  ah);
+        ah = dot_word8_lop3_h2(u2.z, sm_q[10], ah);
+        ah = dot_word8_lop3_h2(u2.w, sm_q[11], ah);
+        ah = dot_word8_lop3_h2(u3.x, sm_q[12], ah);
+        ah = dot_word8_lop3_h2(u3.y, sm_q[13], ah);
+        ah = dot_word8_lop3_h2(u3.z, sm_q[14], ah);
+        ah = dot_word8_lop3_h2(u3.w, sm_q[15], ah);
+
+        float score = s * fmaf(8.0f - z, sum_q, h2_sum_to_f32(ah));
+        top2_insert(score, v, v1, i1, v2, i2);
+    }
+
+    // Warp-level Top-2 reduction
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov1 = __shfl_down_sync(0xffffffffu, v1, offset);
+        int   oi1 = __shfl_down_sync(0xffffffffu, i1, offset);
+        float ov2 = __shfl_down_sync(0xffffffffu, v2, offset);
+        int   oi2 = __shfl_down_sync(0xffffffffu, i2, offset);
+        top2_insert(ov1, oi1, v1, i1, v2, i2);
+        top2_insert(ov2, oi2, v1, i1, v2, i2);
+    }
+
+    __shared__ float sm_v1[8], sm_v2[8];
+    __shared__ int   sm_i1[8], sm_i2[8];
+    if (lane == 0) {
+        sm_v1[warp_id] = v1; sm_i1[warp_id] = i1;
+        sm_v2[warp_id] = v2; sm_i2[warp_id] = i2;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv1 = sm_v1[0], bv2 = sm_v2[0];
+        int   bi1 = sm_i1[0], bi2 = sm_i2[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            top2_insert(sm_v1[w], sm_i1[w], bv1, bi1, bv2, bi2);
+            top2_insert(sm_v2[w], sm_i2[w], bv1, bi1, bv2, bi2);
+        }
+        if (perm_ids != 0) {
+            bi1 = perm_ids[bi1];
+            bi2 = perm_ids[bi2];
+        }
+        int out_base = (b * gridDim.x + blockIdx.x) * 2;
+        cand_ids[out_base + 0] = bi1;
+        cand_ids[out_base + 1] = bi2;
+    }
+}
+
+// Stage 2: Exact full-2048 W4A16 dot product on 768 candidates:
+//   c in 0..511   -> Stage-1 Top-512 candidates cand_ids[b*512 + c]
+//   c in 512..767 -> ALWAYS-INCLUDED hot BPE tokens v = c - 512 (0..255)!
+// Grid=(192, B), block=(128,) -> 768 warps = 1 warp per candidate (0.75 MB HBM read!)
+extern "C" __global__ void fine_lm_head_768_kernel(
     const unsigned short* __restrict__ x,            // (B, 2048) BF16
     const int* __restrict__ cand_ids,                // (B, 512) int32
     const unsigned int* __restrict__ full_qweight,   // (V, 256) int32
     const unsigned short* __restrict__ full_scales,  // (V, 16) BF16
     const unsigned short* __restrict__ full_zeros,   // (V, 16) BF16
-    float* __restrict__ cand_scores                  // (B, 512) FP32
+    float* __restrict__ cand_scores                  // (B, 768) FP32
 ) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int b = blockIdx.y;
-    int c = blockIdx.x * 4 + warp_id;  // 0..511
+    int c = blockIdx.x * 4 + warp_id;  // 0..767
 
-    int v = cand_ids[b * 512 + c];
+    int v = (c < 512) ? cand_ids[b * 512 + c] : (c - 512);
     const uint4* x_vec = (const uint4*)(x + (long long)b * 2048);
     const uint4* qw_row = (const uint4*)(full_qweight + (long long)v * 256);
     const unsigned short* sc_row = full_scales + (long long)v * 16;
     const unsigned short* zr_row = full_zeros + (long long)v * 16;
 
-    uint4 qw0 = qw_row[lane];
-    uint4 qw1 = qw_row[lane + 32];
+    uint4 qw0 = __ldg(qw_row + lane);
+    uint4 qw1 = __ldg(qw_row + lane + 32);
     int g0 = lane >> 2;
     int g1 = (lane + 32) >> 2;
-    float s0 = bf16_to_f32(sc_row[g0]), z0 = bf16_to_f32(zr_row[g0]);
-    float s1 = bf16_to_f32(sc_row[g1]), z1 = bf16_to_f32(zr_row[g1]);
+    float s0 = bf16_to_f32(__ldg(sc_row + g0)), z0 = bf16_to_f32(__ldg(zr_row + g0));
+    float s1 = bf16_to_f32(__ldg(sc_row + g1)), z1 = bf16_to_f32(__ldg(zr_row + g1));
 
     int xb0 = lane << 2;
     float sx0 = 0.0f;
@@ -1803,13 +1918,13 @@ extern "C" __global__ void fine_lm_head_512_kernel(
 
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
-        cand_scores[b * 512 + c] = acc;
+        cand_scores[b * 768 + c] = acc;
     }
 }
 
-// Stage 3: Reduce 512 exact candidate scores -> out_ids[b] (int64)
-extern "C" __global__ void argmax_512_cand_kernel(
-    const float* __restrict__ cand_scores,  // (B, 512)
+// Stage 3: Reduce 768 exact candidate scores -> out_ids[b] (int64)
+extern "C" __global__ void argmax_768_cand_kernel(
+    const float* __restrict__ cand_scores,  // (B, 768)
     const int* __restrict__ cand_ids,       // (B, 512)
     long long* __restrict__ out_ids         // (B,)
 ) {
@@ -1818,12 +1933,17 @@ extern "C" __global__ void argmax_512_cand_kernel(
     int warp_id = tid >> 5;
     int lane = tid & 31;
 
-    int off0 = b * 512 + tid;
-    int off1 = b * 512 + tid + 256;
-    float v0 = cand_scores[off0]; int i0 = cand_ids[off0];
-    float v1 = cand_scores[off1]; int i1 = cand_ids[off1];
-    float val = (v1 > v0 || (v1 == v0 && i1 < i0)) ? v1 : v0;
-    int   idx = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
+    float v0 = cand_scores[b * 768 + tid];
+    int   i0 = cand_ids[b * 512 + tid];
+    float v1 = cand_scores[b * 768 + tid + 256];
+    int   i1 = cand_ids[b * 512 + tid + 256];
+    float v2 = cand_scores[b * 768 + tid + 512];
+    int   i2 = tid;  // hot BPE token 0..255
+
+    float val = v0;
+    int   idx = i0;
+    if (v1 > val || (v1 == val && i1 < idx)) { val = v1; idx = i1; }
+    if (v2 > val || (v2 == val && i2 < idx)) { val = v2; idx = i2; }
 
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -2181,6 +2301,329 @@ extern "C" __global__ void dynamic_sparse_w2_w4a16_kernel(
             out[n] = f32_to_bf16(acc);
         }
     }
+}
+
+// ============================================================================
+// 15. Wave 4 Alien #2: Gate-First Cascaded W1 -> W3 + K-Transposed Sparse W2_T
+// ============================================================================
+extern "C" __global__ void zero_int32_kernel(int* __restrict__ ptr) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        ptr[0] = 0;
+    }
+}
+
+// Kernel 1: RMSNorm(x) -> W1 GEMV (LOP3+F16x2, grid=84, block=256) -> (Poly)SiLU
+// -> compact active neurons (|s_i| >= gate_thresh) into (active_ids, active_silu, active_count)
+// Optionally writes x_norm_out (1, 2048) BF16 from block 0 so W3 skips RMSNorm!
+extern "C" __global__ void cascaded_gate_w1_compact_w4a16_kernel(
+    const unsigned short* __restrict__ x,            // (1, 2048) BF16
+    const unsigned short* __restrict__ norm_w,       // (2048,) BF16
+    const unsigned int* __restrict__ qweight_w1,     // (inter, 256) int32
+    const unsigned short* __restrict__ scales_w1,    // (inter, 16) BF16
+    const unsigned short* __restrict__ zeros_w1,     // (inter, 16) BF16
+    int* __restrict__ active_ids,                    // (inter,) int32
+    unsigned short* __restrict__ active_silu,        // (inter,) BF16
+    int* __restrict__ active_count,                  // (1,) int32
+    unsigned short* __restrict__ x_norm_out,         // optional (1, 2048) BF16 (may be NULL)
+    int inter,
+    float eps,
+    float gate_thresh,
+    int use_poly
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_red[8];
+    __shared__ uint4 sm_x[2][4][32];
+    __shared__ float sm_sx[2][32];
+
+    // Step 1: 256 threads compute RMSNorm of K == 2048 (1 uint4 per thread)
+    const uint4* xv = (const uint4*)x;
+    const uint4* nw = (const uint4*)norm_w;
+    float xf[8];
+    unpack_uint4_bf16(xv[tid], xf);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem_red[warp_id] = ss;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < 8) ? smem_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem_red[0] = rsqrtf(val / 2048.0f + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem_red[0];
+
+    float wf[8], nf[8];
+    unpack_uint4_bf16(nw[tid], wf);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) nf[j] = xf[j] * inv_rms * wf[j];
+
+    if (blockIdx.x == 0 && x_norm_out != 0) {
+        ((uint4*)x_norm_out)[tid] = pack_uint4_bf16(nf);
+    }
+
+    // Pack normed x into bank-conflict-free transposed LOP3 FP16x2 smem
+    int i_idx = tid >> 2;  // 0..63
+    int p_idx = tid & 3;   // 0..3
+    int ch = i_idx >> 5;
+    int l = i_idx & 31;
+    sm_x[ch][p_idx][l] = make_uint4(
+        pack_f32_to_h2(nf[0], nf[4]), pack_f32_to_h2(nf[1], nf[5]),
+        pack_f32_to_h2(nf[2], nf[6]), pack_f32_to_h2(nf[3], nf[7])
+    );
+    float sx = (nf[0] + nf[1]) + (nf[2] + nf[3]) + (nf[4] + nf[5]) + (nf[6] + nf[7]);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    if (p_idx == 0) sm_sx[ch][l] = sx;
+    __syncthreads();
+
+    int rows_per_blk = (inter + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > inter) r1 = inter;
+
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float sx0 = sm_sx[0][lane];
+    float sx1 = sm_sx[1][lane];
+
+    for (int n = r0 + warp_id; n < r1; n += 8) {
+        const uint4* qwr = (const uint4*)(qweight_w1 + (long long)n * 256);
+        uint4 q0 = __ldg(qwr + lane);
+        uint4 q1 = __ldg(qwr + lane + 32);
+        const unsigned short* scr = scales_w1 + (long long)n * 16;
+        const unsigned short* zrr = zeros_w1 + (long long)n * 16;
+        float s0 = bf16_to_f32(__ldg(scr + g0));
+        float z0 = bf16_to_f32(__ldg(zrr + g0));
+        float s1 = bf16_to_f32(__ldg(scr + g1));
+        float z1 = bf16_to_f32(__ldg(zrr + g1));
+
+        unsigned int ah0 = 0u;
+        ah0 = dot_word8_lop3_h2(q0.x, sm_x[0][0][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.y, sm_x[0][1][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.z, sm_x[0][2][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.w, sm_x[0][3][lane], ah0);
+        float g_val = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+        unsigned int ah1 = 0u;
+        ah1 = dot_word8_lop3_h2(q1.x, sm_x[1][0][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.y, sm_x[1][1][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.z, sm_x[1][2][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.w, sm_x[1][3][lane], ah1);
+        g_val = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), g_val);
+
+        g_val = warp_reduce_sum(g_val);
+        if (lane == 0) {
+            float s_val = use_poly ? poly_silu(g_val) : exact_silu(g_val);
+            if (fabsf(s_val) >= gate_thresh) {
+                int idx = atomicAdd(active_count, 1);
+                active_ids[idx] = n;
+                active_silu[idx] = f32_to_bf16(s_val);
+            }
+        }
+    }
+}
+
+// Kernel 2A: Conditional W3 GEMV ONLY on active_ids[0 .. *active_count - 1]!
+// Grid=84, block=256 (672 persistent warps, 100% coalesced uint4 loads per active row)
+extern "C" __global__ void conditional_w3_mul_w4a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const int* __restrict__ active_ids,              // (inter,) int32
+    const unsigned short* __restrict__ active_silu,  // (inter,) BF16
+    const int* __restrict__ active_count,            // (1,) int32
+    const unsigned int* __restrict__ qweight_w3,     // (inter, 256) int32
+    const unsigned short* __restrict__ scales_w3,    // (inter, 16) BF16
+    const unsigned short* __restrict__ zeros_w3,     // (inter, 16) BF16
+    unsigned short* __restrict__ active_act          // (inter,) BF16
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_global = blockIdx.x * 8 + warp_id;
+    int total_warps = gridDim.x * 8;
+
+    int count = active_count[0];
+    if (count <= 0) return;
+
+    __shared__ uint4 sm_x[2][4][32];
+    __shared__ float sm_sx[2][32];
+
+    const uint4* xv = (const uint4*)x_norm;
+    float sx = 0.0f;
+    uint4 xh = bf16_u4_to_lop3_h2(xv[tid], sx);
+    int i_idx = tid >> 2;
+    int p_idx = tid & 3;
+    int ch = i_idx >> 5;
+    int l = i_idx & 31;
+    sm_x[ch][p_idx][l] = xh;
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    if (p_idx == 0) sm_sx[ch][l] = sx;
+    __syncthreads();
+
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float sx0 = sm_sx[0][lane];
+    float sx1 = sm_sx[1][lane];
+
+    for (int j = warp_global; j < count; j += total_warps) {
+        int row = active_ids[j];
+        const uint4* qwr = (const uint4*)(qweight_w3 + (long long)row * 256);
+        uint4 q0 = __ldg(qwr + lane);
+        uint4 q1 = __ldg(qwr + lane + 32);
+        const unsigned short* scr = scales_w3 + (long long)row * 16;
+        const unsigned short* zrr = zeros_w3 + (long long)row * 16;
+        float s0 = bf16_to_f32(__ldg(scr + g0));
+        float z0 = bf16_to_f32(__ldg(zrr + g0));
+        float s1 = bf16_to_f32(__ldg(scr + g1));
+        float z1 = bf16_to_f32(__ldg(zrr + g1));
+
+        unsigned int ah0 = 0u;
+        ah0 = dot_word8_lop3_h2(q0.x, sm_x[0][0][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.y, sm_x[0][1][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.z, sm_x[0][2][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.w, sm_x[0][3][lane], ah0);
+        float u_val = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+        unsigned int ah1 = 0u;
+        ah1 = dot_word8_lop3_h2(q1.x, sm_x[1][0][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.y, sm_x[1][1][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.z, sm_x[1][2][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.w, sm_x[1][3][lane], ah1);
+        u_val = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), u_val);
+
+        u_val = warp_reduce_sum(u_val);
+        if (lane == 0) {
+            active_act[j] = f32_to_bf16(bf16_to_f32(active_silu[j]) * u_val);
+        }
+    }
+}
+
+// Kernel 2B Stage 1: K-Transposed Coalesced Sparse W2_T GEMV!
+// W2_T is (7680, 2048) packed along N=2048 -> qweight_w2_t (7680, 256) int32, scales/zeros (7680, 16) BF16.
+// Grid=(8, 14) = 112 blocks (4 blocks/SM on 28 SMs, 0% tail wave!), block=(256,) = 8 warps/block (32 warps/SM!).
+// Each blockIdx.x owns 256 output channels (32 uint32 words = 128-byte coalesced cache line per warp!).
+// blockIdx.y (0..13) x 8 warps = 112-way Split-K over active_ids[0..count-1], writing (14, 2048) FP32 partials.
+extern "C" __global__ void ktransposed_sparse_w2_stage1_kernel(
+    const int* __restrict__ active_ids,              // (inter,) int32
+    const unsigned short* __restrict__ active_act,   // (inter,) BF16
+    const int* __restrict__ active_count,            // (1,) int32
+    const unsigned int* __restrict__ qweight_w2_t,   // (inter, 256) int32
+    const unsigned short* __restrict__ scales_w2_t,  // (inter, 16) BF16
+    const unsigned short* __restrict__ zeros_w2_t,   // (inter, 16) BF16
+    float* __restrict__ partial_out                  // (14, 2048) FP32
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int bx = blockIdx.x;       // 0..7 -> owns words [bx*32 .. bx*32+31] -> outputs [bx*256 .. bx*256+255]
+    int by = blockIdx.y;       // 0..13 -> Split-K partition
+
+    int count = active_count[0];
+    int word_col = bx * 32 + lane;  // 0..255
+    int grp_col = word_col >> 4;    // 0..15
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    float bias_sum = 0.0f;
+
+    const unsigned int MASK = 0x000F000Fu;
+    const unsigned int BIAS = 0x64006400u;
+    const unsigned int BIAS_M8 = 0x64086408u;
+
+    int j_start = by * 8 + warp_id;
+    int j_stride = gridDim.y * 8;
+
+    if (j_start < count) {
+        int k_cur = active_ids[j_start];
+        float a_cur = bf16_to_f32(active_act[j_start]);
+        unsigned int pk_cur = __ldg(qweight_w2_t + (long long)k_cur * 256 + word_col);
+        float s_cur = bf16_to_f32(__ldg(scales_w2_t + (long long)k_cur * 16 + grp_col));
+        float z_cur = bf16_to_f32(__ldg(zeros_w2_t + (long long)k_cur * 16 + grp_col));
+
+        for (int j = j_start; j < count; j += j_stride) {
+            int j_nxt = j + j_stride;
+            unsigned int pk_nxt = 0u;
+            float a_nxt = 0.0f, s_nxt = 0.0f, z_nxt = 0.0f;
+            if (j_nxt < count) {
+                int k_nxt = active_ids[j_nxt];
+                a_nxt = bf16_to_f32(active_act[j_nxt]);
+                pk_nxt = __ldg(qweight_w2_t + (long long)k_nxt * 256 + word_col);
+                s_nxt = bf16_to_f32(__ldg(scales_w2_t + (long long)k_nxt * 16 + grp_col));
+                z_nxt = bf16_to_f32(__ldg(zeros_w2_t + (long long)k_nxt * 16 + grp_col));
+            }
+
+            float a_s = a_cur * s_cur;
+            bias_sum = fmaf(a_s, 8.0f - z_cur, bias_sum);
+
+            unsigned int h04, h15, h26, h37;
+            unsigned int q04, q15, q26, q37;
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h04) : "r"(pk_cur),       "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h15) : "r"(pk_cur >> 4),  "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h26) : "r"(pk_cur >> 8),  "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h37) : "r"(pk_cur >> 12), "r"(MASK), "r"(BIAS));
+
+            asm("sub.f16x2 %0, %1, %2;" : "=r"(q04) : "r"(h04), "r"(BIAS_M8));
+            asm("sub.f16x2 %0, %1, %2;" : "=r"(q15) : "r"(h15), "r"(BIAS_M8));
+            asm("sub.f16x2 %0, %1, %2;" : "=r"(q26) : "r"(h26), "r"(BIAS_M8));
+            asm("sub.f16x2 %0, %1, %2;" : "=r"(q37) : "r"(h37), "r"(BIAS_M8));
+
+            float f0, f4, f1, f5, f2, f6, f3, f7;
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"((unsigned short)(q04 & 0xFFFFu)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f4) : "h"((unsigned short)(q04 >> 16)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"((unsigned short)(q15 & 0xFFFFu)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f5) : "h"((unsigned short)(q15 >> 16)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f2) : "h"((unsigned short)(q26 & 0xFFFFu)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f6) : "h"((unsigned short)(q26 >> 16)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f3) : "h"((unsigned short)(q37 & 0xFFFFu)));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f7) : "h"((unsigned short)(q37 >> 16)));
+
+            acc0 = fmaf(a_s, f0, acc0); acc4 = fmaf(a_s, f4, acc4);
+            acc1 = fmaf(a_s, f1, acc1); acc5 = fmaf(a_s, f5, acc5);
+            acc2 = fmaf(a_s, f2, acc2); acc6 = fmaf(a_s, f6, acc6);
+            acc3 = fmaf(a_s, f3, acc3); acc7 = fmaf(a_s, f7, acc7);
+
+            pk_cur = pk_nxt; a_cur = a_nxt; s_cur = s_nxt; z_cur = z_nxt;
+        }
+    }
+
+    acc0 += bias_sum; acc1 += bias_sum; acc2 += bias_sum; acc3 += bias_sum;
+    acc4 += bias_sum; acc5 += bias_sum; acc6 += bias_sum; acc7 += bias_sum;
+
+    // Reduce across 8 warps in this block via 8 KB shared memory
+    __shared__ float sm_out[8][256];
+    int d0 = lane * 8;
+    sm_out[warp_id][d0 + 0] = acc0; sm_out[warp_id][d0 + 1] = acc1;
+    sm_out[warp_id][d0 + 2] = acc2; sm_out[warp_id][d0 + 3] = acc3;
+    sm_out[warp_id][d0 + 4] = acc4; sm_out[warp_id][d0 + 5] = acc5;
+    sm_out[warp_id][d0 + 6] = acc6; sm_out[warp_id][d0 + 7] = acc7;
+    __syncthreads();
+
+    // 256 threads write 256 FP32 outputs (1 per thread) to partial_out[by, bx*256 ..]
+    float sum = ((sm_out[0][tid] + sm_out[1][tid]) + (sm_out[2][tid] + sm_out[3][tid])) +
+                ((sm_out[4][tid] + sm_out[5][tid]) + (sm_out[6][tid] + sm_out[7][tid]));
+    partial_out[(long long)by * 2048 + bx * 256 + tid] = sum;
+}
+
+// Kernel 2B Stage 2: Reduce 14 Split-K partial rows (14, 2048) -> out (1, 2048) BF16
+extern "C" __global__ void ktransposed_sparse_w2_stage2_kernel(
+    const float* __restrict__ partial_out,           // (14, 2048) FP32
+    unsigned short* __restrict__ out,                // (1, 2048) BF16
+    int split_k
+) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= 2048) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 14; ++s) {
+        if (s < split_k) sum += partial_out[s * 2048 + col];
+    }
+    out[col] = f32_to_bf16(sum);
 }
 """
 
@@ -2569,15 +3012,18 @@ def fused_norm_w1w3_swiglu_w4a16(
 _C2F_SCRATCH: dict = {}
 
 
-def _get_c2f_scratch(device: torch.device, min_batch: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _get_c2f_scratch(
+    device: torch.device, min_batch: int, coarse_rank: int = 64
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     cap = max(32, min_batch)
-    entry = _C2F_SCRATCH.get(device)
+    key = (device, int(coarse_rank))
+    entry = _C2F_SCRATCH.get(key)
     if entry is None or entry[0].shape[0] < min_batch:
-        q_buf = torch.empty((cap, 64), device=device, dtype=torch.bfloat16)
+        q_buf = torch.empty((cap, coarse_rank), device=device, dtype=torch.bfloat16)
         cand_ids = torch.empty((cap, 512), device=device, dtype=torch.int32)
-        cand_scores = torch.empty((cap, 512), device=device, dtype=torch.float32)
+        cand_scores = torch.empty((cap, 768), device=device, dtype=torch.float32)
         entry = (q_buf, cand_ids, cand_scores)
-        _C2F_SCRATCH[device] = entry
+        _C2F_SCRATCH[key] = entry
     return entry
 
 
@@ -2591,30 +3037,39 @@ def coarse_to_fine_lm_head_argmax(
     full_scales: torch.Tensor,
     full_zeros: torch.Tensor,
     out_ids: Optional[torch.Tensor] = None,
+    perm_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Alien < 50 us Coarse-to-Fine SVD W4A16 LM-Head Argmax (100% CUDAGraph-safe)."""
+    """Alien Coarse-to-Fine SVD W4A16 LM-Head Argmax (rank 64 or 128, optional perm_ids, always-included hot-256 BPE tokens)."""
     if not x.is_contiguous():
         x = x.contiguous()
     B = x.shape[0]
     V = full_qweight.shape[0]
+    coarse_rank = int(V_proj.shape[1])
     if out_ids is None:
         out_ids = torch.empty((B,), device=x.device, dtype=torch.int64)
 
-    q_buf, cand_ids, cand_scores = _get_c2f_scratch(x.device, B)
+    q_buf, cand_ids, cand_scores = _get_c2f_scratch(x.device, B, coarse_rank)
     q = q_buf[:B]
     torch.matmul(x, V_proj, out=q)
 
+    perm_arg = perm_ids if perm_ids is not None else ctypes.c_uint64(0)
+
     mod = _get_module()
-    # Stage 1: Scan V=128000 rank-64 rows (4 MB), 256 blocks x Top-2 = 512 candidates
-    k1 = mod.get_kernel("coarse_lm_head_top2_kernel")
-    k1.launch((256, B), (256,), (q, U_qweight, U_scales, U_zeros, cand_ids, V))
+    # Stage 1: Scan V=128000 rank-64 or rank-128 rows, 256 blocks x Top-2 = 512 candidates
+    if coarse_rank == 128:
+        k1 = mod.get_kernel("coarse_lm_head_r128_top2_kernel")
+    elif coarse_rank == 64:
+        k1 = mod.get_kernel("coarse_lm_head_top2_kernel")
+    else:
+        raise ValueError(f"Unsupported coarse_rank={coarse_rank}; expected 64 or 128")
+    k1.launch((256, B), (256,), (q, U_qweight, U_scales, U_zeros, cand_ids, perm_arg, V))
 
-    # Stage 2: Exact full-2048 W4A16 dot product ONLY on the 512 candidates (0.5 MB)
-    k2 = mod.get_kernel("fine_lm_head_512_kernel")
-    k2.launch((128, B), (128,), (x, cand_ids, full_qweight, full_scales, full_zeros, cand_scores))
+    # Stage 2: Exact full-2048 W4A16 dot product on 768 candidates (512 Stage-1 + hot BPE 0..255!)
+    k2 = mod.get_kernel("fine_lm_head_768_kernel")
+    k2.launch((192, B), (128,), (x, cand_ids, full_qweight, full_scales, full_zeros, cand_scores))
 
-    # Stage 3: 1-block-per-batch argmax over 512 exact scores -> out_ids (int64)
-    k3 = mod.get_kernel("argmax_512_cand_kernel")
+    # Stage 3: 1-block-per-batch argmax over 768 exact scores -> out_ids (int64)
+    k3 = mod.get_kernel("argmax_768_cand_kernel")
     k3.launch((B,), (256,), (cand_scores, cand_ids, out_ids))
     return out_ids
 
@@ -2693,6 +3148,155 @@ def dynamic_sparse_w2_w4a16(
     return out
 
 
+_W4_SCRATCH: dict = {}
+
+
+def _get_w4_scratch(device: torch.device, inter: int = 7680) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    entry = _W4_SCRATCH.get(device)
+    if entry is None or entry[0].shape[0] < inter:
+        active_act = torch.empty((max(inter, 7680),), device=device, dtype=torch.bfloat16)
+        partial_out = torch.empty((14, 2048), device=device, dtype=torch.float32)
+        w2_tmp = torch.empty((1, 2048), device=device, dtype=torch.bfloat16)
+        entry = (active_act, partial_out, w2_tmp)
+        _W4_SCRATCH[device] = entry
+    return entry
+
+
+def cascaded_gate_w1_compact_w4a16(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    qweight_w1: torch.Tensor,
+    scales_w1: torch.Tensor,
+    zeros_w1: torch.Tensor,
+    gate_thresh: float,
+    active_ids: torch.Tensor,
+    active_silu: torch.Tensor,
+    active_count: torch.Tensor,
+    eps: float = 1e-5,
+    use_poly: bool = True,
+    x_norm_out: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Wave 4 Alien #2 Kernel 1: RMSNorm + W1 GEMV + (Poly)SiLU + atomic compaction (CUDAGraph-safe)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    inter = qweight_w1.shape[0]
+    mod = _get_module()
+
+    # Zero active_count[0] cleanly inside the CUDA stream (100% CUDAGraph-safe!)
+    kz = mod.get_kernel("zero_int32_kernel")
+    kz.launch((1,), (1,), (active_count,))
+
+    xn_ptr = x_norm_out if x_norm_out is not None else ctypes.c_uint64(0)
+    grid_x = min(84, (inter + 7) // 8)
+    k = mod.get_kernel("cascaded_gate_w1_compact_w4a16_kernel")
+    k.launch(
+        (grid_x,),
+        (256,),
+        (
+            x,
+            norm_w,
+            qweight_w1,
+            scales_w1,
+            zeros_w1,
+            active_ids,
+            active_silu,
+            active_count,
+            xn_ptr,
+            inter,
+            float(eps),
+            float(gate_thresh),
+            int(bool(use_poly)),
+        ),
+    )
+    return active_ids, active_silu, active_count
+
+
+def conditional_w3_mul_w4a16(
+    x_norm: torch.Tensor,
+    active_ids: torch.Tensor,
+    active_silu: torch.Tensor,
+    active_count: torch.Tensor,
+    qweight_w3: torch.Tensor,
+    scales_w3: torch.Tensor,
+    zeros_w3: torch.Tensor,
+    active_act: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Wave 4 Alien #2 Kernel 2A: Conditional W3 GEMV ONLY on active_ids[0..*active_count-1]."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    inter = qweight_w3.shape[0]
+    if active_act is None:
+        active_act = _get_w4_scratch(x_norm.device, inter)[0]
+
+    k = _get_module().get_kernel("conditional_w3_mul_w4a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (x_norm, active_ids, active_silu, active_count, qweight_w3, scales_w3, zeros_w3, active_act),
+    )
+    return active_act
+
+
+def ktransposed_sparse_w2_w4a16(
+    active_ids: torch.Tensor,
+    active_act: torch.Tensor,
+    active_count: torch.Tensor,
+    qweight_w2_t: torch.Tensor,
+    scales_w2_t: torch.Tensor,
+    zeros_w2_t: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Wave 4 Alien #2 Kernel 2B: K-Transposed 100%-coalesced Sparse W2_T GEMV."""
+    inter = qweight_w2_t.shape[0]
+    if out is None:
+        out = torch.empty((1, 2048), device=active_act.device, dtype=torch.bfloat16)
+    partial_out = _get_w4_scratch(active_act.device, inter)[1]
+
+    mod = _get_module()
+    # Grid=(8, 14) = 112 blocks (4 blocks/SM on 28 SMs, 32 warps/SM), 100% coalesced 128B loads
+    k1 = mod.get_kernel("ktransposed_sparse_w2_stage1_kernel")
+    k1.launch(
+        (8, 14),
+        (256,),
+        (active_ids, active_act, active_count, qweight_w2_t, scales_w2_t, zeros_w2_t, partial_out),
+    )
+    k2 = mod.get_kernel("ktransposed_sparse_w2_stage2_kernel")
+    k2.launch((8,), (256,), (partial_out, out, 14))
+    return out
+
+
+def cascaded_w3_ksparse_w2_t_w4a16(
+    x_norm: torch.Tensor,
+    active_ids: torch.Tensor,
+    active_silu: torch.Tensor,
+    active_count: torch.Tensor,
+    qweight_w3: torch.Tensor,
+    scales_w3: torch.Tensor,
+    zeros_w3: torch.Tensor,
+    qweight_w2_t: torch.Tensor,
+    scales_w2_t: torch.Tensor,
+    zeros_w2_t: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    post_norm_w: Optional[torch.Tensor] = None,
+    eps: float = 1e-5,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Wave 4 Alien #2 Combined W3 + K-Transposed W2_T (+ optional sandwich norm residual)."""
+    inter = qweight_w3.shape[0]
+    active_act, _, w2_tmp = _get_w4_scratch(x_norm.device, inter)
+    conditional_w3_mul_w4a16(
+        x_norm, active_ids, active_silu, active_count, qweight_w3, scales_w3, zeros_w3, active_act=active_act
+    )
+    if residual is not None and post_norm_w is not None:
+        ktransposed_sparse_w2_w4a16(
+            active_ids, active_act, active_count, qweight_w2_t, scales_w2_t, zeros_w2_t, out=w2_tmp
+        )
+        return sandwich_norm_residual_bf16(w2_tmp, post_norm_w, residual, eps=eps, out=out)
+    return ktransposed_sparse_w2_w4a16(
+        active_ids, active_act, active_count, qweight_w2_t, scales_w2_t, zeros_w2_t, out=out
+    )
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -2708,4 +3312,9 @@ __all__ = [
     "fused_conv_inproj_shortconv_l7_w4a16",
     "fused_norm_w1w3_swiglu_e8p",
     "dynamic_sparse_w2_w4a16",
+    "cascaded_gate_w1_compact_w4a16",
+    "conditional_w3_mul_w4a16",
+    "ktransposed_sparse_w2_w4a16",
+    "cascaded_w3_ksparse_w2_t_w4a16",
+    "pin_l2_window",
 ]

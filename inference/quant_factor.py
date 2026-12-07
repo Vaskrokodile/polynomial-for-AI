@@ -1137,7 +1137,7 @@ class SpeculativeDecoder:
 @torch.no_grad()
 def build_coarse_to_fine_lm_head(
     W_lm: torch.Tensor,
-    coarse_rank: int = 64,
+    coarse_rank: int = 128,
     oversample: int = 8,
     n_iter: int = 2,
     seed: int = 42,
@@ -1146,14 +1146,20 @@ def build_coarse_to_fine_lm_head(
 
     Given `W_lm` of shape `(V, K)` (e.g. `(128000, 2048)` BF16):
     - Stage 1 (Coarse): Fast cuSOLVER-free randomized SVD computes orthonormal
-      `U_r (V, r)` and scaled `V_r (K, r)` such that `W_lm ~= U_r @ V_r.T`.
-      Absorbing singular values into the tiny unquantized BF16 `V_r` keeps all `r`
-      columns of `U_r` unit-norm and balanced for group-`r` 4-bit quantization:
+      `U_r (V, r)` and scaled `V_r (K, r)` (`r=128` default, `r=64` supported)
+      such that `W_lm ~= U_r @ V_r.T`. Absorbing singular values into the tiny
+      unquantized BF16 `V_r` keeps all `r` columns of `U_r` unit-norm and balanced
+      for group-`r` 4-bit quantization.
+      Rows of `(U_qweight, U_scales, U_zeros)` are then reordered offline via a
+      stride-256 permutation `perm_ids` so block `b` (`0..255`) holds all tokens
+      `v % 256 == b` in 100%-coalesced contiguous memory — eliminating collisions
+      among hot low-ID BPE tokens `[0..255]`:
         * `V_proj`:    bfloat16 `(K, r)`
-        * `U_qweight`: int32    `(V, r // 8)`  (exact same nibble layout as pack_int4_group128)
-        * `U_scales`:  bfloat16 `(V, 1)`
-        * `U_zeros`:   bfloat16 `(V, 1)`
-    - Stage 2 (Fine): Full `W_lm` packed with `pack_int4_group128`:
+        * `U_qweight`: int32    `(V, r // 8)`  (stride-256 permuted, exact pack_int4_group128 nibbles)
+        * `U_scales`:  bfloat16 `(V, 1)`       (stride-256 permuted)
+        * `U_zeros`:   bfloat16 `(V, 1)`       (stride-256 permuted)
+        * `perm_ids`:  int32    `(V,)`         (maps permuted row idx -> original token ID)
+    - Stage 2 (Fine): Full `W_lm` (unpermuted, indexed by `perm_ids`) packed via `pack_int4_group128`:
         * `full_qweight`: int32    `(V, K // 8)`
         * `full_scales`:  bfloat16 `(V, K // 128)`
         * `full_zeros`:   bfloat16 `(V, K // 128)`
@@ -1187,12 +1193,23 @@ def build_coarse_to_fine_lm_head(
     idx = torch.argsort(evals, descending=True)[:r]
     U_b_r = U_b[:, idx].to(device=dev, dtype=torch.float32)  # (k, r)
 
-    # U_64 has orthonormal columns; V_64 absorbs singular values S in BF16:
-    # U_64 @ V_64.T = (Q @ U_b_r) @ (U_b_r.T @ B) == rank-r SVD of W_lm!
+    # U_r has orthonormal columns; V_r absorbs singular values S in BF16:
+    # U_r @ V_r.T = (Q @ U_b_r) @ (U_b_r.T @ B) == rank-r SVD of W_lm!
     U_r = (Q @ U_b_r).contiguous()  # (V, r) FP32
     V_r = (U_b_r.T @ B).T.to(torch.bfloat16).contiguous()  # (K, r) BF16
 
     U_qweight, U_scales, U_zeros = pack_int4_group128(U_r, group_size=r)
+
+    # Offline stride-256 row permutation so block b (0..255) holds all tokens v % 256 == b
+    # in 100%-coalesced contiguous memory (zero collisions among hot BPE tokens 0..255).
+    perm_ids = torch.cat(
+        [torch.arange(b, V, 256, device=dev, dtype=torch.int32) for b in range(256)]
+    ).contiguous()
+    perm_long = perm_ids.long()
+    U_qweight = U_qweight[perm_long].contiguous()
+    U_scales = U_scales[perm_long].contiguous()
+    U_zeros = U_zeros[perm_long].contiguous()
+
     full_qweight, full_scales, full_zeros = pack_int4_group128(w_bf16, group_size=GROUP_SIZE)
 
     return {
@@ -1200,6 +1217,7 @@ def build_coarse_to_fine_lm_head(
         "U_qweight": U_qweight,
         "U_scales": U_scales,
         "U_zeros": U_zeros,
+        "perm_ids": perm_ids,
         "full_qweight": full_qweight,
         "full_scales": full_scales,
         "full_zeros": full_zeros,
@@ -1407,3 +1425,55 @@ def dequant_e8p_2bit(
 
     w = (coords * signs).reshape(N, n_groups, 64) * scales.to(torch.float32).unsqueeze(-1)
     return w.reshape(N, K).to(out_dtype)
+
+
+# =============================================================================
+# 6. Wave 4 Alien #2: Sparse/Gated Transposed W2 Int4 Packer & Gate Threshold
+# =============================================================================
+
+
+@torch.no_grad()
+def pack_w2_transposed_int4(
+    W2: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Transpose SwiGLU down-projection `W2 (N, K_inter)` -> `W2_T (K_inter, N)` and
+    pack along `N` via `pack_int4_group128` for sparse/gated row-skipping GEMV.
+
+    For LFM3-1.7B (`W2: (2048, 7680)` BF16):
+      - `qweight_w2_t`: torch.int32    `(7680, 256)`
+      - `scales_w2_t`:  torch.bfloat16 `(7680, 16)`
+      - `zeros_w2_t`:   torch.bfloat16 `(7680, 16)`
+    Row `k` of `W2_T` holds the 2048 output weights for intermediate neuron `k`, so
+    when `|silu_gate[k]| < tau`, the entire row `k` (1 KB) is skipped with zero DRAM reads.
+    """
+    if W2.ndim != 2:
+        raise ValueError(f"Expected 2D W2 tensor, got shape {tuple(W2.shape)}")
+    out_features, _ = W2.shape
+    if out_features % group_size != 0:
+        raise ValueError(
+            f"W2 out_features ({out_features}) must be divisible by group_size ({group_size})"
+        )
+    w2_t = W2.detach().transpose(0, 1).contiguous()
+    return pack_int4_group128(w2_t, group_size=group_size)
+
+
+@torch.no_grad()
+def estimate_gate_threshold(
+    silu_vals: torch.Tensor,
+    keep_ratio: float = 0.45,
+) -> float:
+    """Estimate magnitude threshold `tau >= 0` so `keep_ratio` fraction of entries satisfy
+    `|silu_vals| >= tau` (exact kth-order statistic on GPU/CPU, handles any tensor size).
+    """
+    if keep_ratio <= 0.0:
+        return float("inf")
+    if keep_ratio >= 1.0:
+        return 0.0
+    flat = silu_vals.detach().abs().to(torch.float32).reshape(-1)
+    n = flat.numel()
+    if n == 0:
+        return 0.0
+    # kthvalue is 1-indexed; selecting k = round((1 - keep_ratio) * n) leaves ~keep_ratio >= tau
+    k = max(1, min(n, int(round((1.0 - keep_ratio) * n))))
+    return float(flat.kthvalue(k).values.item())

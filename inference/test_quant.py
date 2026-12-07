@@ -19,11 +19,13 @@ from quant_factor import (
     build_coarse_to_fine_lm_head,
     dequant_e8p_2bit,
     dequant_int4_group128,
+    estimate_gate_threshold,
     fwht_block_128,
     get_e8p_codebook_256,
     get_hadamard_matrix,
     interleave_conv_inproj_bcx,
     pack_int4_group128,
+    pack_w2_transposed_int4,
     poly_sigmoid,
     poly_silu,
     quantize_e8p_2bit,
@@ -326,19 +328,20 @@ def test_speculative_decoder(device: torch.device) -> None:
 
 
 def test_coarse_to_fine_lm_head(device: torch.device) -> None:
-    print("\n=== 5. Wave 3: Coarse-to-Fine LM Head (128000 x 2048, rank-64 W4A16) ===")
+    print("\n=== 5. Wave 3/4: Coarse-to-Fine LM Head (128000 x 2048, rank-128 + stride-256 perm) ===")
     torch.manual_seed(2026)
 
-    V, K, R = 128000, 2048, 64
+    V, K, R = 128000, 2048, 128
     # Build realistic LLM unembedding matrix: strong semantic subspace + isotropic tail
     U_sem = torch.randn(V, R, device=device, dtype=torch.bfloat16) * 0.08
     V_sem = torch.randn(K, R, device=device, dtype=torch.bfloat16) * 0.08
     s_decay = torch.linspace(2.5, 0.6, R, device=device, dtype=torch.bfloat16)
     W_lm = (U_sem * s_decay) @ V_sem.T + torch.randn(V, K, device=device, dtype=torch.bfloat16) * 0.015
 
+    # Default coarse_rank=128
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    c2f = build_coarse_to_fine_lm_head(W_lm, coarse_rank=R)
+    c2f = build_coarse_to_fine_lm_head(W_lm)
     torch.cuda.synchronize()
     build_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -347,43 +350,74 @@ def test_coarse_to_fine_lm_head(device: torch.device) -> None:
     assert c2f["U_qweight"].shape == (V, R // 8) and c2f["U_qweight"].dtype == torch.int32
     assert c2f["U_scales"].shape == (V, 1) and c2f["U_scales"].dtype == torch.bfloat16
     assert c2f["U_zeros"].shape == (V, 1) and c2f["U_zeros"].dtype == torch.bfloat16
+    assert c2f["perm_ids"].shape == (V,) and c2f["perm_ids"].dtype == torch.int32
     assert c2f["full_qweight"].shape == (V, K // 8) and c2f["full_qweight"].dtype == torch.int32
     assert c2f["full_scales"].shape == (V, K // 128) and c2f["full_scales"].dtype == torch.bfloat16
     assert c2f["full_zeros"].shape == (V, K // 128) and c2f["full_zeros"].dtype == torch.bfloat16
 
-    # Evaluate Stage-1 Top-512 recall of exact full-2048 Top-1 token on 256 realistic hidden states
-    # Realistic hidden states align with the model's semantic manifold + small residual
-    n_queries = 256
-    z = torch.randn(n_queries, R, device=device, dtype=torch.bfloat16)
-    h = z @ V_sem.T + torch.randn(n_queries, K, device=device, dtype=torch.bfloat16) * 0.05
+    # Verify stride-256 permutation: block b (0..255) holds all tokens v % 256 == b
+    perm_ids = c2f["perm_ids"]
+    assert torch.unique(perm_ids).numel() == V, "perm_ids must be a bijection!"
+    perm_blocks = perm_ids.reshape(256, V // 256)
+    expected_mod = torch.arange(256, device=device, dtype=torch.int32).unsqueeze(1)
+    assert ((perm_blocks % 256) == expected_mod).all(), "Stride-256 block invariant violated!"
 
-    full_logits = h @ W_lm.T  # (256, 128000)
-    exact_top1 = full_logits.argmax(dim=-1)  # (256,)
+    # Also verify explicit coarse_rank=64 remains supported
+    c2f_64 = build_coarse_to_fine_lm_head(W_lm[:4096], coarse_rank=64)
+    assert c2f_64["V_proj"].shape == (K, 64) and c2f_64["U_qweight"].shape == (4096, 8)
+    assert c2f_64["perm_ids"].shape == (4096,)
 
-    U_deq = dequant_int4_group128(
+    U_deq_perm = dequant_int4_group128(
         c2f["U_qweight"], c2f["U_scales"], c2f["U_zeros"], group_size=R, out_dtype=torch.bfloat16
     )
-    h_coarse = h @ c2f["V_proj"]  # (256, 64)
-    coarse_logits = h_coarse @ U_deq.T  # (256, 128000)
-    top512_idx = coarse_logits.topk(512, dim=-1).indices  # (256, 512)
 
-    hits = (top512_idx == exact_top1.unsqueeze(-1)).any(dim=-1).float().mean().item() * 100.0
-    # Verify Stage-2 exact re-scoring on Top-512 candidates recovers Top-1
-    W_full_deq = dequant_int4_group128(
-        c2f["full_qweight"], c2f["full_scales"], c2f["full_zeros"], group_size=128, out_dtype=torch.bfloat16
-    )
-    cand_w = W_full_deq[top512_idx]  # (256, 512, 2048)
-    stage2_logits = torch.bmm(cand_w, h.unsqueeze(-1)).squeeze(-1)  # (256, 512)
-    stage2_top1 = top512_idx.gather(1, stage2_logits.argmax(dim=-1, keepdim=True)).squeeze(-1)
-    stage2_acc = (stage2_top1 == exact_top1).float().mean().item() * 100.0
+    def _stage1_block256_top2_recall(h_batch: torch.Tensor) -> tuple[float, float]:
+        full_logits = h_batch @ W_lm.T  # (Q, V)
+        exact_top1 = full_logits.argmax(dim=-1)  # (Q,)
+        h_coarse = h_batch @ c2f["V_proj"]  # (Q, 128)
+        coarse_perm_logits = h_coarse @ U_deq_perm.T  # (Q, V) in stride-256 permuted order
+        # Exact CUDA Stage-1 kernel logic: 256 blocks of 500 -> Top-2 per block = 512 candidates
+        blk_logits = coarse_perm_logits.reshape(h_batch.shape[0], 256, V // 256)
+        local_top2 = blk_logits.topk(2, dim=-1).indices  # (Q, 256, 2)
+        blk_offsets = (torch.arange(256, device=device) * (V // 256)).view(1, 256, 1)
+        perm_cand_idx = (local_top2 + blk_offsets).reshape(h_batch.shape[0], 512)
+        orig_cand_idx = perm_ids[perm_cand_idx].long()  # (Q, 512) original token IDs
+        top1_recall = (orig_cand_idx == exact_top1.unsqueeze(-1)).any(dim=-1).float().mean().item() * 100.0
+        # Check Top-5 recall too
+        exact_top5 = full_logits.topk(5, dim=-1).indices  # (Q, 5)
+        top5_in_512 = (
+            (orig_cand_idx.unsqueeze(1) == exact_top5.unsqueeze(2)).any(dim=-1).float().mean().item() * 100.0
+        )
+        return top1_recall, top5_in_512
+
+    # 5a. General semantic queries (256 queries)
+    n_queries = 256
+    z = torch.randn(n_queries, R, device=device, dtype=torch.bfloat16)
+    h_gen = z @ V_sem.T + torch.randn(n_queries, K, device=device, dtype=torch.bfloat16) * 0.05
+    rec1_gen, rec5_gen = _stage1_block256_top2_recall(h_gen)
+
+    # 5b. Adversarial hot-BPE clustering test: ALL Top-5 true tokens clustered inside [0..255]!
+    # Construct 256 queries each targeting 5 random distinct hot BPE tokens in [0..255]
+    h_hot_list = []
+    for q_i in range(n_queries):
+        hot5 = torch.randperm(256, device=device)[:5]
+        weights = torch.tensor([1.0, 0.92, 0.85, 0.78, 0.72], device=device, dtype=torch.bfloat16)
+        h_q = (weights.unsqueeze(1) * W_lm[hot5]).sum(dim=0)
+        h_hot_list.append(h_q)
+    h_hot = torch.stack(h_hot_list, dim=0)  # (256, K)
+    # Verify true top-5 really are clustered in [0..255]
+    hot_top5 = (h_hot @ W_lm.T).topk(5, dim=-1).indices
+    pct_in_256 = (hot_top5 < 256).float().mean().item() * 100.0
+    rec1_hot, rec5_hot = _stage1_block256_top2_recall(h_hot)
 
     print(
-        f"  128000x2048 build time: {build_ms:.1f} ms | "
-        f"Stage-1 Top-512 recall of full Top-1: {hits:.2f}% (> 99% target) | "
-        f"Stage-2 W4A16 Top-1 exact match: {stage2_acc:.2f}%"
+        f"  128000x2048 rank-128 build time: {build_ms:.1f} ms\n"
+        f"  General queries  (256-blk Top-2 = 512): Top-1 recall={rec1_gen:.2f}% | Top-5 recall={rec5_gen:.2f}%\n"
+        f"  Clustered [0..255] BPE ({pct_in_256:.1f}% in [0..255]): Top-1 recall={rec1_hot:.2f}% | Top-5 recall={rec5_hot:.2f}%"
     )
-    assert hits > 99.0, f"Stage-1 Top-512 recall too low: {hits:.2f}%"
-    print("  [PASS] Coarse-to-Fine LM Head verified.")
+    assert rec1_gen >= 99.5, f"General Stage-1 Top-1 recall too low: {rec1_gen:.2f}%"
+    assert rec1_hot >= 99.5, f"Clustered [0..255] Stage-1 Top-1 recall too low: {rec1_hot:.2f}%"
+    print("  [PASS] Coarse-to-Fine LM Head (rank-128 + stride-256 perm) verified (>= 99.5% recall).")
 
 
 def test_interleave_conv_inproj_bcx(device: torch.device) -> None:
@@ -471,6 +505,55 @@ def test_e8p_2bit_quantization(device: torch.device) -> None:
     print("  [PASS] E8P 2-bit codebook & quantization verified.")
 
 
+def test_w2_transposed_and_gate_threshold(device: torch.device) -> None:
+    print("\n=== 8. Wave 4: Transposed W2 Int4 Packer & Gate Threshold ===")
+    torch.manual_seed(99)
+
+    N, K_inter = 2048, 7680
+    W2 = (torch.randn(N, K_inter, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    qw_t, sc_t, zr_t = pack_w2_transposed_int4(W2)
+    torch.cuda.synchronize()
+    pack_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert qw_t.shape == (K_inter, N // 8) and qw_t.dtype == torch.int32
+    assert sc_t.shape == (K_inter, N // 128) and sc_t.dtype == torch.bfloat16
+    assert zr_t.shape == (K_inter, N // 128) and zr_t.dtype == torch.bfloat16
+
+    W2_t_deq = dequant_int4_group128(qw_t, sc_t, zr_t, out_dtype=torch.float32)
+    W2_t_ref = W2.transpose(0, 1).float()
+    mse = F.mse_loss(W2_t_deq, W2_t_ref).item()
+    rel_frob = (W2_t_deq - W2_t_ref).norm().item() / W2_t_ref.norm().item()
+
+    # Verify vector-matrix equivalence: act (1, 7680) @ W2_T (7680, 2048) ~= F.linear(act, W2)
+    act = F.silu(torch.randn(1, K_inter, device=device, dtype=torch.bfloat16)) * torch.randn(
+        1, K_inter, device=device, dtype=torch.bfloat16
+    )
+    y_ref = F.linear(act.float(), W2.float())
+    y_t = act.float() @ W2_t_deq
+    out_rel = (y_t - y_ref).norm().item() / y_ref.norm().item()
+
+    # Verify estimate_gate_threshold
+    silu_sample = F.silu(torch.randn(32, K_inter, device=device, dtype=torch.bfloat16)) * torch.randn(
+        32, K_inter, device=device, dtype=torch.bfloat16
+    )
+    tau = estimate_gate_threshold(silu_sample, keep_ratio=0.45)
+    actual_keep = (silu_sample.abs().float() >= tau).float().mean().item()
+    assert abs(actual_keep - 0.45) < 0.005, f"Expected keep_ratio ~0.45, got {actual_keep:.4f}"
+    assert estimate_gate_threshold(silu_sample, keep_ratio=0.0) == float("inf")
+    assert estimate_gate_threshold(silu_sample, keep_ratio=1.0) == 0.0
+
+    print(
+        f"  2048x7680 W2_T pack time: {pack_ms:.2f} ms | "
+        f"W2_T MSE={mse:.3e} | RelFrob={rel_frob:.4f} | Matvec RelErr={out_rel:.4f}"
+    )
+    print(f"  estimate_gate_threshold(keep_ratio=0.45): tau={tau:.5f} -> actual_keep={actual_keep:.4f}")
+    assert rel_frob < 0.12 and out_rel < 0.12
+    print("  [PASS] Transposed W2 Int4 packer & gate threshold verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -482,6 +565,7 @@ def main() -> None:
     test_coarse_to_fine_lm_head(device)
     test_interleave_conv_inproj_bcx(device)
     test_e8p_2bit_quantization(device)
+    test_w2_transposed_and_gate_threshold(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

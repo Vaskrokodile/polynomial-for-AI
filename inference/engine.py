@@ -51,6 +51,11 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 try:
+    import cuda_runtime as _ext_cuda_rt  # type: ignore
+except Exception:
+    _ext_cuda_rt = None
+
+try:
     import kernels as _ext_kernels  # type: ignore
 except Exception:
     _ext_kernels = None
@@ -360,18 +365,26 @@ class _KernelBridge:
         self._has_fused_conv_l7 = self.use_custom and hasattr(self.ext, "fused_conv_inproj_shortconv_l7_w4a16")
         self._has_e8p_ffn = self.use_custom and hasattr(self.ext, "fused_norm_w1w3_swiglu_e8p")
         self._has_sparse_w2 = self.use_custom and hasattr(self.ext, "dynamic_sparse_w2_w4a16")
-        self._has_pin_l2 = self.use_custom and hasattr(self.ext, "pin_l2_window")
+        self._has_pin_l2 = (
+            (_ext_cuda_rt is not None and hasattr(_ext_cuda_rt, "pin_l2_window"))
+            or (self.use_custom and hasattr(self.ext, "pin_l2_window"))
+        )
+        # Wave 4 Alien #2 cascaded Gate-First W1->W3 + K-transposed W2_T megakernels
+        self._has_casc_w1 = self.use_custom and hasattr(self.ext, "cascaded_gate_w1_compact_w4a16")
+        self._has_casc_w3 = self.use_custom and hasattr(self.ext, "conditional_w3_mul_w4a16")
+        self._has_casc_w2t = self.use_custom and hasattr(self.ext, "ktransposed_sparse_w2_w4a16")
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
         self._has_fwht = (self.quant is not None) and hasattr(self.quant, "fwht_block_128")
-        # Wave 3 alien packers
+        # Wave 3/4 alien packers
         self._has_build_c2f = (self.quant is not None) and hasattr(self.quant, "build_coarse_to_fine_lm_head")
         self._has_interleave_bcx = (self.quant is not None) and hasattr(self.quant, "interleave_conv_inproj_bcx")
         self._has_quant_e8p = (self.quant is not None) and hasattr(self.quant, "quantize_e8p_2bit")
         self._has_dequant_e8p = (self.quant is not None) and hasattr(self.quant, "dequantize_e8p_2bit")
+        self._has_pack_w2_t = (self.quant is not None) and hasattr(self.quant, "pack_w2_transposed_int4")
 
-        # Inspect fused_swiglu_bf16 parameter names once to avoid runtime overhead inside CUDAGraph
+        # Inspect fused_swiglu_bf16 & coarse_to_fine_lm_head_argmax params once (zero runtime overhead inside CUDAGraph)
         self._swiglu_takes_use_poly = False
         if self._has_swiglu:
             try:
@@ -379,6 +392,14 @@ class _KernelBridge:
                 self._swiglu_takes_use_poly = "use_poly" in sig.parameters
             except Exception:
                 self._swiglu_takes_use_poly = True
+
+        self._c2f_takes_perm_ids = False
+        if self._has_c2f_lm_head:
+            try:
+                sig = inspect.signature(self.ext.coarse_to_fine_lm_head_argmax)
+                self._c2f_takes_perm_ids = "perm_ids" in sig.parameters
+            except Exception:
+                self._c2f_takes_perm_ids = False
 
     def summary(self) -> Dict[str, bool]:
         return {
@@ -397,11 +418,15 @@ class _KernelBridge:
             "fused_norm_w1w3_swiglu_e8p": self._has_e8p_ffn,
             "dynamic_sparse_w2_w4a16": self._has_sparse_w2,
             "pin_l2_window": self._has_pin_l2,
+            "cascaded_gate_w1_compact_w4a16": self._has_casc_w1,
+            "conditional_w3_mul_w4a16": self._has_casc_w3,
+            "ktransposed_sparse_w2_w4a16": self._has_casc_w2t,
             "pack_int4_group128": self._has_pack_int4,
             "fwht_block_128": self._has_fwht,
             "build_coarse_to_fine_lm_head": self._has_build_c2f,
             "interleave_conv_inproj_bcx": self._has_interleave_bcx,
             "quantize_e8p_2bit": self._has_quant_e8p,
+            "pack_w2_transposed_int4": self._has_pack_w2_t,
         }
 
     def rmsnorm(self, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -554,8 +579,22 @@ class _KernelBridge:
         full_qweight: torch.Tensor,
         full_scales: torch.Tensor,
         full_zeros: torch.Tensor,
+        perm_ids: Optional[torch.Tensor] = None,
         out_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self._c2f_takes_perm_ids:
+            return self.ext.coarse_to_fine_lm_head_argmax(
+                x,
+                v_proj,
+                u_qweight,
+                u_scales,
+                u_zeros,
+                full_qweight,
+                full_scales,
+                full_zeros,
+                perm_ids=perm_ids,
+                out_ids=out_ids,
+            )
         return self.ext.coarse_to_fine_lm_head_argmax(
             x, v_proj, u_qweight, u_scales, u_zeros, full_qweight, full_scales, full_zeros, out_ids=out_ids
         )
@@ -600,15 +639,89 @@ class _KernelBridge:
     ) -> torch.Tensor:
         return self.ext.dynamic_sparse_w2_w4a16(act, qweight, scales, zeros, thresh=thresh, out=out)
 
-    def pin_l2_window(self, tensor: torch.Tensor, hit_ratio: float = 1.0) -> None:
-        if self._has_pin_l2:
+    def pin_l2_window(self, tensor: torch.Tensor, hit_ratio: float = 1.0) -> bool:
+        if not self._has_pin_l2:
+            return False
+        ptr = int(tensor.data_ptr())
+        nbytes = int(tensor.numel() * tensor.element_size())
+        if _ext_cuda_rt is not None and hasattr(_ext_cuda_rt, "pin_l2_window"):
             try:
-                self.ext.pin_l2_window(tensor, hit_ratio)
+                return bool(_ext_cuda_rt.pin_l2_window(ptr, nbytes, hit_ratio))
             except Exception:
-                try:
-                    self.ext.pin_l2_window(tensor)
-                except Exception:
-                    pass
+                return False
+        if self.ext is not None and hasattr(self.ext, "pin_l2_window"):
+            try:
+                return bool(self.ext.pin_l2_window(ptr, nbytes, hit_ratio))
+            except Exception:
+                return False
+        return False
+
+    # Wave 4 Alien #2: Gate-First Cascaded W1->W3 + K-Transposed W2_T
+    def cascaded_gate_w1_compact_w4a16(
+        self,
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        qweight_w1: torch.Tensor,
+        scales_w1: torch.Tensor,
+        zeros_w1: torch.Tensor,
+        gate_thresh: float,
+        active_ids: torch.Tensor,
+        active_silu: torch.Tensor,
+        active_count: torch.Tensor,
+        eps: float = 1e-5,
+        use_poly: bool = True,
+        x_norm_out: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.cascaded_gate_w1_compact_w4a16(
+            x,
+            norm_w,
+            qweight_w1,
+            scales_w1,
+            zeros_w1,
+            float(gate_thresh),
+            active_ids,
+            active_silu,
+            active_count,
+            eps=eps,
+            use_poly=use_poly,
+            x_norm_out=x_norm_out,
+        )
+
+    def conditional_w3_mul_w4a16(
+        self,
+        x_norm: torch.Tensor,
+        active_ids: torch.Tensor,
+        active_silu: torch.Tensor,
+        active_count: torch.Tensor,
+        qweight_w3: torch.Tensor,
+        scales_w3: torch.Tensor,
+        zeros_w3: torch.Tensor,
+        active_act: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.conditional_w3_mul_w4a16(
+            x_norm,
+            active_ids,
+            active_silu,
+            active_count,
+            qweight_w3,
+            scales_w3,
+            zeros_w3,
+            active_act=active_act,
+        )
+
+    def ktransposed_sparse_w2_w4a16(
+        self,
+        active_ids: torch.Tensor,
+        active_act: torch.Tensor,
+        active_count: torch.Tensor,
+        qweight_w2_t: torch.Tensor,
+        scales_w2_t: torch.Tensor,
+        zeros_w2_t: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.ktransposed_sparse_w2_w4a16(
+            active_ids, active_act, active_count, qweight_w2_t, scales_w2_t, zeros_w2_t, out=out
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1166,13 +1279,28 @@ class _E8PWeights:
 
 @dataclass
 class _CoarseToFineLMHead:
-    v_proj: torch.Tensor             # (rank, 2048) BF16
-    u_qweight: torch.Tensor          # packed INT4 (vocab, rank//8) or BF16
+    v_proj: torch.Tensor             # (2048, rank) BF16
+    u_qweight: torch.Tensor          # packed INT4 (vocab, rank//8)
     u_scales: torch.Tensor
     u_zeros: torch.Tensor
     full_qweight: torch.Tensor       # packed INT4 (vocab, 2048//8)
     full_scales: torch.Tensor
     full_zeros: torch.Tensor
+    perm_ids: Optional[torch.Tensor] = None  # optional stride-256 permutation map (vocab,) int32
+
+
+@dataclass
+class _CascadedMLPWeights:
+    """Wave 4 Alien #2: Separate W1, W3 (W4A16) + K-Transposed W2_T (7680 x 2048 coalesced INT4)."""
+    w1_qw: torch.Tensor
+    w1_sc: torch.Tensor
+    w1_zr: torch.Tensor
+    w3_qw: torch.Tensor
+    w3_sc: torch.Tensor
+    w3_zr: torch.Tensor
+    w2_t_qw: torch.Tensor
+    w2_t_sc: torch.Tensor
+    w2_t_zr: torch.Tensor
 
 
 @dataclass
@@ -1184,11 +1312,12 @@ class _ConvLayerWeights:
     in_proj: FusedLinearWeight       # (6144, 2048) standard or interleaved bcx
     conv_weight: torch.Tensor        # (2048, 7) BF16
     out_proj: FusedLinearWeight      # (2048, 2048)
-    w13: FusedLinearWeight           # (15360, 2048)
-    w2: FusedLinearWeight            # (2048, 7680)
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded layers (saves 540 MB VRAM!)
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded layers
     in_proj_interleaved: bool = False
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
+    cascaded_mlp: Optional[_CascadedMLPWeights] = None
 
 
 @dataclass
@@ -1202,10 +1331,11 @@ class _AttnLayerWeights:
     o_proj: FusedLinearWeight        # (2048, 2048)
     q_norm: torch.Tensor             # (128,)
     k_norm: torch.Tensor             # (128,)
-    w13: FusedLinearWeight           # (15360, 2048)
-    w2: FusedLinearWeight            # (2048, 7680)
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded layers
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded layers
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
+    cascaded_mlp: Optional[_CascadedMLPWeights] = None
 
 
 @dataclass
@@ -1428,6 +1558,8 @@ class PolyInferEngine:
         "alien_w4a16",
         "alien_e8p_sparse",
         "alien_speculative",
+        "alien_v4_cascaded",
+        "alien_v4_cascaded_spec",
     )
 
     def __init__(
@@ -1439,21 +1571,34 @@ class PolyInferEngine:
         graph_batch_sizes: Sequence[int] = (1, 4, 16, 32, 64),
         use_custom_kernels: bool = True,
         use_poly_swiglu: Optional[bool] = None,
-        use_hadamard_w4a16: bool = True,
+        use_hadamard_w4a16: Optional[bool] = None,
         sparse_w2_thresh: float = 0.03,
-        coarse_lm_rank: int = 64,
+        cascaded_gate_thresh: float = 0.15,
+        coarse_lm_rank: int = 128,
         device: str = "cuda",
     ) -> None:
         if mode not in self.VALID_MODES:
             raise ValueError(f"Unsupported mode: {mode}. Valid: {self.VALID_MODES}")
 
         self.mode = mode
-        self.is_alien = mode in ("alien_w4a16", "alien_e8p_sparse", "alien_speculative")
+        self.is_alien = mode in (
+            "alien_w4a16",
+            "alien_e8p_sparse",
+            "alien_speculative",
+            "alien_v4_cascaded",
+            "alien_v4_cascaded_spec",
+        )
         self.is_e8p_sparse = mode == "alien_e8p_sparse"
+        self.is_cascaded = mode in ("alien_v4_cascaded", "alien_v4_cascaded_spec")
         self.is_w4a16 = mode != "bf16_megakernel"
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
-        self.use_hadamard_w4a16 = self.is_w4a16 and use_hadamard_w4a16
+        # Default Hadamard OFF in alien_* modes (saves 48 PyTorch matmul launches -> ~0.60 ms/tok!)
+        if use_hadamard_w4a16 is None:
+            self.use_hadamard_w4a16 = self.is_w4a16 and (not self.is_alien)
+        else:
+            self.use_hadamard_w4a16 = self.is_w4a16 and use_hadamard_w4a16
         self.sparse_w2_thresh = float(sparse_w2_thresh)
+        self.cascaded_gate_thresh = float(cascaded_gate_thresh)
         self.coarse_lm_rank = int(coarse_lm_rank)
         self.max_batch = max_batch
         self.max_seq_len = max_seq_len
@@ -1471,6 +1616,19 @@ class PolyInferEngine:
         self._dequant_scratch: Optional[torch.Tensor] = (
             torch.empty((16384 * 2048,), device=self.device, dtype=self.dtype) if self.is_w4a16 else None
         )
+
+        # Wave 4 Alien #2: pre-allocated CUDAGraph-safe cascaded SwiGLU scratch buffers (< 100 KB total!)
+        self._casc_active_count: Optional[torch.Tensor] = None
+        self._casc_active_ids: Optional[torch.Tensor] = None
+        self._casc_active_silu: Optional[torch.Tensor] = None
+        self._casc_active_act: Optional[torch.Tensor] = None
+        self._casc_x_norm: Optional[torch.Tensor] = None
+        if self.is_cascaded:
+            self._casc_active_count = torch.zeros((1,), device=self.device, dtype=torch.int32)
+            self._casc_active_ids = torch.zeros((7680,), device=self.device, dtype=torch.int32)
+            self._casc_active_silu = torch.zeros((7680,), device=self.device, dtype=self.dtype)
+            self._casc_active_act = torch.zeros((7680,), device=self.device, dtype=self.dtype)
+            self._casc_x_norm = torch.zeros((1, 2048), device=self.device, dtype=self.dtype)
 
         self.model_dir = _resolve_model_dir(model_path)
         self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
@@ -1572,6 +1730,7 @@ class PolyInferEngine:
                             full_qweight=c2f_res.get("full_qweight", self.lm_head.qweight),
                             full_scales=c2f_res.get("full_scales", self.lm_head.scales),
                             full_zeros=c2f_res.get("full_zeros", self.lm_head.zeros),
+                            perm_ids=c2f_res.get("perm_ids"),
                         )
                     elif isinstance(c2f_res, (tuple, list)) and len(c2f_res) >= 7:
                         self.c2f_lm_head = _CoarseToFineLMHead(*c2f_res[:7])
@@ -1596,32 +1755,63 @@ class PolyInferEngine:
                 is_inner = 1 <= i <= (self.config.num_hidden_layers - 2)
                 use_e8p_layer = self.is_e8p_sparse and is_inner and self.kb._has_e8p_ffn and self.kb._has_quant_e8p
                 use_sparse_w2_layer = self.is_e8p_sparse and is_inner and self.kb._has_sparse_w2
+                use_cascaded_layer = (
+                    self.is_cascaded
+                    and is_inner
+                    and self.kb._has_casc_w1
+                    and self.kb._has_casc_w3
+                    and self.kb._has_casc_w2t
+                    and self.kb._has_pack_w2_t
+                )
 
                 op_norm = get_t(f"{p}.operator_norm.weight")
                 post_op_norm = get_t(f"{p}.post_operator_norm.weight")
                 ffn_norm = get_t(f"{p}.ffn_norm.weight")
                 post_ffn_norm = get_t(f"{p}.post_ffn_norm.weight")
 
-                # Fuse MLP w1 + w3 -> w13 (15360, 2048) (unrotated so M2 / E8P fused FFN fires!)
+                # Load MLP weights; on cascaded inner layers 1..22, drop dense w13 & w2 to save ~540 MB VRAM!
                 w1 = get_t(f"{p}.feed_forward.w1.weight")
                 w3 = get_t(f"{p}.feed_forward.w3.weight")
-                w13_bf16 = torch.cat([w1, w3], dim=0).contiguous()
-                del w1, w3
                 w2_bf16 = get_t(f"{p}.feed_forward.w2.weight")
 
+                cascaded_mlp: Optional[_CascadedMLPWeights] = None
                 w13_e8p: Optional[_E8PWeights] = None
-                if use_e8p_layer:
-                    e8_res = self.kb.quant.quantize_e8p_2bit(w13_bf16)
-                    if isinstance(e8_res, dict):
-                        w13_e8p = _E8PWeights(e8_res["codes"], e8_res["scales"], e8_res["lut"])
-                    else:
-                        w13_e8p = _E8PWeights(e8_res[0], e8_res[1], e8_res[2])
+                w13: Optional[FusedLinearWeight] = None
+                w2: Optional[FusedLinearWeight] = None
 
-                w13 = FusedLinearWeight.from_bf16(w13_bf16, self.is_w4a16, self.kb, use_hadamard=False)
-                # Keep w2 un-Hadamarded on sparse_w2 layers so natural SwiGLU activation sparsity is preserved!
-                w2_had = self.use_hadamard_w4a16 and (not use_sparse_w2_layer)
-                w2 = FusedLinearWeight.from_bf16(w2_bf16, self.is_w4a16, self.kb, use_hadamard=w2_had)
-                del w13_bf16, w2_bf16
+                if use_cascaded_layer:
+                    w1_qw, w1_sc, w1_zr = self.kb.pack_int4(w1)
+                    w3_qw, w3_sc, w3_zr = self.kb.pack_int4(w3)
+                    w2t_res = self.kb.quant.pack_w2_transposed_int4(w2_bf16)
+                    if isinstance(w2t_res, dict):
+                        w2t_qw, w2t_sc, w2t_zr = w2t_res["qweight"], w2t_res["scales"], w2t_res["zeros"]
+                    else:
+                        w2t_qw, w2t_sc, w2t_zr = w2t_res[0], w2t_res[1], w2t_res[2]
+                    cascaded_mlp = _CascadedMLPWeights(
+                        w1_qw=w1_qw,
+                        w1_sc=w1_sc,
+                        w1_zr=w1_zr,
+                        w3_qw=w3_qw,
+                        w3_sc=w3_sc,
+                        w3_zr=w3_zr,
+                        w2_t_qw=w2t_qw,
+                        w2_t_sc=w2t_sc,
+                        w2_t_zr=w2t_zr,
+                    )
+                    del w1, w3, w2_bf16
+                else:
+                    w13_bf16 = torch.cat([w1, w3], dim=0).contiguous()
+                    del w1, w3
+                    if use_e8p_layer:
+                        e8_res = self.kb.quant.quantize_e8p_2bit(w13_bf16)
+                        if isinstance(e8_res, dict):
+                            w13_e8p = _E8PWeights(e8_res["codes"], e8_res["scales"], e8_res["lut"])
+                        else:
+                            w13_e8p = _E8PWeights(e8_res[0], e8_res[1], e8_res[2])
+                    w13 = FusedLinearWeight.from_bf16(w13_bf16, self.is_w4a16, self.kb, use_hadamard=False)
+                    w2_had = self.use_hadamard_w4a16 and (not use_sparse_w2_layer)
+                    w2 = FusedLinearWeight.from_bf16(w2_bf16, self.is_w4a16, self.kb, use_hadamard=w2_had)
+                    del w13_bf16, w2_bf16
 
                 if ltype == "conv":
                     in_proj_bf16 = get_t(f"{p}.conv.in_proj.weight")
@@ -1653,6 +1843,7 @@ class PolyInferEngine:
                         in_proj_interleaved=use_fused_conv,
                         w13_e8p=w13_e8p,
                         use_sparse_w2=use_sparse_w2_layer,
+                        cascaded_mlp=cascaded_mlp,
                     )
                     del in_proj_bf16, out_proj_bf16
                 else:
@@ -1683,6 +1874,7 @@ class PolyInferEngine:
                         w2=w2,
                         w13_e8p=w13_e8p,
                         use_sparse_w2=use_sparse_w2_layer,
+                        cascaded_mlp=cascaded_mlp,
                     )
                     del qkvg_bf16, o_proj_bf16
 
@@ -1923,9 +2115,23 @@ class PolyInferEngine:
 
             # FFN: pre-norm -> fused w13 -> fused SwiGLU -> w2 -> post-norm + residual
             ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-            gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
-            swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
-            ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+            if layer.w13 is None and layer.cascaded_mlp is not None:
+                # Zero-redundant-VRAM prefill using cascaded W1, W3, and W2_T (7680 x 2048) via shared scratch
+                cm = layer.cascaded_mlp
+                inter = cm.w1_qw.shape[0]
+                hid = cm.w1_qw.shape[1] * 8
+                s_buf = scratch[: inter * hid].view(inter, hid) if (scratch is not None and scratch.numel() >= inter * hid) else None
+                w1_bf16 = self.kb.dequant_int4(cm.w1_qw, cm.w1_sc, cm.w1_zr, out=s_buf)
+                gate = F.linear(ffn_in, w1_bf16)
+                w3_bf16 = self.kb.dequant_int4(cm.w3_qw, cm.w3_sc, cm.w3_zr, out=s_buf)
+                up = F.linear(ffn_in, w3_bf16)
+                swiglu_out = self.kb.swiglu(torch.cat([gate, up], dim=-1), use_poly=self.use_poly_swiglu)
+                w2t_bf16 = self.kb.dequant_int4(cm.w2_t_qw, cm.w2_t_sc, cm.w2_t_zr, out=s_buf)
+                ffn_out = torch.matmul(swiglu_out, w2t_bf16)
+            else:
+                gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
+                swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
         h = self.kb.rmsnorm(h, self.embedding_norm, eps)
@@ -2034,42 +2240,77 @@ class PolyInferEngine:
             # Sandwich post-operator norm + residual
             h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            # FFN: Wave 3 E8P 2-bit megakernel -> Moonshot M2 W4A16 megakernel -> standard fused path
-            if bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn:
-                swiglu_out = self.kb.fused_norm_w1w3_swiglu_e8p(
+            # FFN: Wave 4 Cascaded Gate-First W1->W3 + W2_T -> Wave 3 E8P -> Moonshot M2 -> standard fused
+            if bsz == 1 and layer.cascaded_mlp is not None:
+                cm = layer.cascaded_mlp
+                self.kb.cascaded_gate_w1_compact_w4a16(
                     h,
                     layer.ffn_norm,
-                    layer.w13_e8p.codes,
-                    layer.w13_e8p.scales,
-                    layer.w13_e8p.lut_256,
+                    cm.w1_qw,
+                    cm.w1_sc,
+                    cm.w1_zr,
+                    self.cascaded_gate_thresh,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
                     eps=eps,
                     use_poly=self.use_poly_swiglu,
+                    x_norm_out=self._casc_x_norm,
                 )
-            elif use_m2_ffn and not layer.w13.use_hadamard:
-                swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
-                    h,
-                    layer.ffn_norm,
-                    layer.w13.qweight,
-                    layer.w13.scales,
-                    layer.w13.zeros,
-                    eps=eps,
-                    use_poly=self.use_poly_swiglu,
+                self.kb.conditional_w3_mul_w4a16(
+                    self._casc_x_norm,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
+                    cm.w3_qw,
+                    cm.w3_sc,
+                    cm.w3_zr,
+                    active_act=self._casc_active_act,
+                )
+                ffn_out = self.kb.ktransposed_sparse_w2_w4a16(
+                    self._casc_active_ids,
+                    self._casc_active_act,
+                    self._casc_active_count,
+                    cm.w2_t_qw,
+                    cm.w2_t_sc,
+                    cm.w2_t_zr,
                 )
             else:
-                ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-                gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
-                swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+                if bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn:
+                    swiglu_out = self.kb.fused_norm_w1w3_swiglu_e8p(
+                        h,
+                        layer.ffn_norm,
+                        layer.w13_e8p.codes,
+                        layer.w13_e8p.scales,
+                        layer.w13_e8p.lut_256,
+                        eps=eps,
+                        use_poly=self.use_poly_swiglu,
+                    )
+                elif use_m2_ffn and not layer.w13.use_hadamard:
+                    swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
+                        h,
+                        layer.ffn_norm,
+                        layer.w13.qweight,
+                        layer.w13.scales,
+                        layer.w13.zeros,
+                        eps=eps,
+                        use_poly=self.use_poly_swiglu,
+                    )
+                else:
+                    ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+                    gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
+                    swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
 
-            if bsz == 1 and layer.use_sparse_w2 and self.kb._has_sparse_w2:
-                ffn_out = self.kb.dynamic_sparse_w2_w4a16(
-                    swiglu_out,
-                    layer.w2.qweight,
-                    layer.w2.scales,
-                    layer.w2.zeros,
-                    thresh=self.sparse_w2_thresh,
-                )
-            else:
-                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+                if bsz == 1 and layer.use_sparse_w2 and self.kb._has_sparse_w2:
+                    ffn_out = self.kb.dynamic_sparse_w2_w4a16(
+                        swiglu_out,
+                        layer.w2.qweight,
+                        layer.w2.scales,
+                        layer.w2.zeros,
+                        thresh=self.sparse_w2_thresh,
+                    )
+                else:
+                    ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
         return self.kb.rmsnorm(h, self.embedding_norm, eps)
@@ -2096,6 +2337,7 @@ class PolyInferEngine:
                 c2f.full_qweight,
                 c2f.full_scales,
                 c2f.full_zeros,
+                perm_ids=c2f.perm_ids,
             )
         return self.lm_head.forward_argmax(h, self.kb, scratch=self._dequant_scratch)
 
@@ -2234,8 +2476,8 @@ class PolyInferEngine:
             inp = inp.unsqueeze(0)
         bsz, prompt_len = inp.shape
 
-        # Speculative fast path for B=1 in w4a16_speculative / alien_speculative modes
-        if self.mode == "alien_speculative" and bsz == 1:
+        # Speculative fast path for B=1 in speculative modes
+        if self.mode in ("alien_speculative", "alien_v4_cascaded_spec") and bsz == 1:
             return self._generate_b1_alien_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
         if self.mode == "w4a16_speculative" and bsz == 1:
             return self._generate_b1_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
@@ -2464,17 +2706,32 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state_0 = self.cache.conv_states[c_idx][:1]
-                # Single batched INT4 GEMV for all M tokens (reads weights ONCE!)
-                bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (M, 6144)
-                if layer.in_proj_interleaved:
-                    bcx_3 = bcx.view(m_tok, self.config.hidden_size, 3)
-                    bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
-                y_steps = []
-                for t in range(m_tok):
-                    y_t = self.kb.shortconv_decode(bcx[t : t + 1], conv_state_0, layer.conv_weight)
-                    conv_history[c_idx][t].copy_(conv_state_0[0])
-                    y_steps.append(y_t)
-                y = torch.cat(y_steps, dim=0)
+                # Match B=1 alien_w4a16 kernel path bit-for-bit so speculative verification is 100% EXACT!
+                if layer.in_proj_interleaved and self.kb._has_fused_conv_l7:
+                    y_steps = []
+                    for t in range(m_tok):
+                        y_t = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
+                            h_norm[t : t + 1],
+                            layer.in_proj.qweight,
+                            layer.in_proj.scales,
+                            layer.in_proj.zeros,
+                            conv_state_0,
+                            layer.conv_weight,
+                        )
+                        conv_history[c_idx][t].copy_(conv_state_0[0])
+                        y_steps.append(y_t)
+                    y = torch.cat(y_steps, dim=0)
+                else:
+                    bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (M, 6144)
+                    if layer.in_proj_interleaved:
+                        bcx_3 = bcx.view(m_tok, self.config.hidden_size, 3)
+                        bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
+                    y_steps = []
+                    for t in range(m_tok):
+                        y_t = self.kb.shortconv_decode(bcx[t : t + 1], conv_state_0, layer.conv_weight)
+                        conv_history[c_idx][t].copy_(conv_state_0[0])
+                        y_steps.append(y_t)
+                    y = torch.cat(y_steps, dim=0)
                 op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
             else:
                 qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (M, 3088)
@@ -2518,7 +2775,47 @@ class PolyInferEngine:
 
             h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            if use_m2_ffn and not layer.w13.use_hadamard:
+            if layer.cascaded_mlp is not None:
+                cm = layer.cascaded_mlp
+                ffn_steps = []
+                for t in range(m_tok):
+                    ht = h[t : t + 1]
+                    self.kb.cascaded_gate_w1_compact_w4a16(
+                        ht,
+                        layer.ffn_norm,
+                        cm.w1_qw,
+                        cm.w1_sc,
+                        cm.w1_zr,
+                        self.cascaded_gate_thresh,
+                        self._casc_active_ids,
+                        self._casc_active_silu,
+                        self._casc_active_count,
+                        eps=eps,
+                        use_poly=self.use_poly_swiglu,
+                        x_norm_out=self._casc_x_norm,
+                    )
+                    self.kb.conditional_w3_mul_w4a16(
+                        self._casc_x_norm,
+                        self._casc_active_ids,
+                        self._casc_active_silu,
+                        self._casc_active_count,
+                        cm.w3_qw,
+                        cm.w3_sc,
+                        cm.w3_zr,
+                        active_act=self._casc_active_act,
+                    )
+                    ffn_steps.append(
+                        self.kb.ktransposed_sparse_w2_w4a16(
+                            self._casc_active_ids,
+                            self._casc_active_act,
+                            self._casc_active_count,
+                            cm.w2_t_qw,
+                            cm.w2_t_sc,
+                            cm.w2_t_zr,
+                        )
+                    )
+                ffn_out = torch.cat(ffn_steps, dim=0)
+            elif use_m2_ffn and not layer.w13.use_hadamard:
                 swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
                     h,
                     layer.ffn_norm,
@@ -2528,12 +2825,13 @@ class PolyInferEngine:
                     eps=eps,
                     use_poly=self.use_poly_swiglu,
                 )
+                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             else:
                 ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
                 gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
                 swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
 
-            ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
         h = self.kb.rmsnorm(h, self.embedding_norm, eps)
@@ -2548,6 +2846,7 @@ class PolyInferEngine:
                 c2f.full_qweight,
                 c2f.full_scales,
                 c2f.full_zeros,
+                perm_ids=c2f.perm_ids,
             )
         return self.lm_head.forward_argmax(h, self.kb, scratch=scratch)
 
