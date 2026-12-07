@@ -5107,6 +5107,128 @@ extern "C" __global__ void fused_w1_lo_refine_w3_w4a16_kernel(
         }
     }
 }
+
+// ============================================================================
+// 23. Experiment 5: Zero-Loss Non-MLP Megakernel Fusions (B=1)
+//     1) fused_embed_rope_gather_b1_kernel (1-block Embed + 4x RoPE gather)
+//     2) c2f_proj_128_b1_kernel (1-launch 16-block Split-K BF16 GEMV x @ V_proj)
+//     3) sandwich_norm_residual_b1_2048_kernel (1-block L2-resident epilogue)
+// ============================================================================
+extern "C" __global__ void fused_embed_rope_gather_b1_kernel(
+    const long long* __restrict__ token_id,         // (1,) int64
+    const int* __restrict__ positions,              // (1,) int32
+    const unsigned short* __restrict__ embed_tokens,// (V, 2048) BF16
+    const float* __restrict__ full_cos,             // (max_seq, rope_dim) FP32
+    const float* __restrict__ full_sin,             // (max_seq, rope_dim) FP32
+    const float* __restrict__ slid_cos,             // (max_seq, rope_dim) FP32
+    const float* __restrict__ slid_sin,             // (max_seq, rope_dim) FP32
+    unsigned short* __restrict__ out_h,             // (1, 2048) BF16
+    float* __restrict__ out_fcos,                   // (1, rope_dim) FP32
+    float* __restrict__ out_fsin,                   // (1, rope_dim) FP32
+    float* __restrict__ out_scos,                   // (1, rope_dim) FP32
+    float* __restrict__ out_ssin,                   // (1, rope_dim) FP32
+    int rope_dim
+) {
+    int tid = threadIdx.x;  // 0..255
+    long long tok = token_id[0];
+    ((uint4*)out_h)[tid] = ((const uint4*)(embed_tokens + tok * 2048))[tid];
+
+    if (tid < rope_dim) {
+        int pos = positions[0];
+        long long off = (long long)pos * rope_dim + tid;
+        out_fcos[tid] = full_cos[off];
+        out_fsin[tid] = full_sin[off];
+        out_scos[tid] = slid_cos[off];
+        out_ssin[tid] = slid_sin[off];
+    }
+}
+
+// Pure-NVRTC 1-launch Split-K (16 blocks x 128 threads) BF16 GEMV: q = x (1, 2048) @ V_proj (2048, 128)
+// Deterministic last-block reduction via __threadfence() + self-resetting done_cnt (100% CUDAGraph-safe!)
+extern "C" __global__ void c2f_proj_128_b1_kernel(
+    const unsigned short* __restrict__ x,           // (1, 2048) BF16
+    const unsigned short* __restrict__ V_proj,      // (2048, 128) BF16 row-major
+    unsigned short* __restrict__ q_out,             // (1, 128) BF16
+    float* __restrict__ q_partial,                  // (16, 128) FP32 scratch
+    int* __restrict__ done_cnt                      // (1,) int32 initialized to 0, self-resetting
+) {
+    int tid = threadIdx.x;     // 0..127 -> output column r
+    int bx = blockIdx.x;       // 0..15  -> K slice [bx*128 .. bx*128+127]
+    int k0 = bx * 128;
+
+    __shared__ float sm_x[128];
+    sm_x[tid] = bf16_to_f32(x[k0 + tid]);
+    __syncthreads();
+
+    const unsigned short* v_col = V_proj + (long long)k0 * 128 + tid;
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int k = 0; k < 128; ++k) {
+        acc = fmaf(sm_x[k], bf16_to_f32(__ldg(v_col + k * 128)), acc);
+    }
+
+    q_partial[bx * 128 + tid] = acc;
+    __threadfence();
+    __syncthreads();
+
+    __shared__ int is_last;
+    if (tid == 0) {
+        int prev = atomicAdd(done_cnt, 1);
+        is_last = (prev == 15) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (is_last) {
+        volatile const float* qp_v = (volatile const float*)q_partial;
+        float total = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            total += qp_v[b * 128 + tid];
+        }
+        q_out[tid] = f32_to_bf16(total);
+        __syncthreads();
+        if (tid == 0) done_cnt[0] = 0;
+    }
+}
+
+// 1-block (256 threads x 8 elems = 2048) L2-resident Sandwich Norm + Residual epilogue
+extern "C" __global__ void sandwich_norm_residual_b1_2048_kernel(
+    const unsigned short* __restrict__ op_out,      // (1, 2048) BF16
+    const unsigned short* __restrict__ post_norm_w, // (2048,) BF16
+    const unsigned short* __restrict__ residual,    // (1, 2048) BF16
+    unsigned short* __restrict__ out,               // (1, 2048) BF16
+    float eps
+) {
+    int tid = threadIdx.x;     // 0..255
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem[8];
+
+    float yf[8];
+    unpack_uint4_bf16(((const uint4*)op_out)[tid], yf);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) ss = fmaf(yf[j], yf[j], ss);
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem[warp_id] = ss;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < 8) ? smem[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem[0] = rsqrtf(val / 2048.0f + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem[0];
+
+    float pw[8], rf[8], res_new[8];
+    unpack_uint4_bf16(((const uint4*)post_norm_w)[tid], pw);
+    unpack_uint4_bf16(((const uint4*)residual)[tid], rf);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) res_new[j] = fmaf(yf[j] * inv_rms, pw[j], rf[j]);
+    ((uint4*)out)[tid] = pack_uint4_bf16(res_new);
+}
 """
 
 
@@ -5546,6 +5668,26 @@ def fused_norm_w1w3_swiglu_w4a16(
 
 
 _C2F_SCRATCH: dict = {}
+_C2F_PROJ_SCRATCH: dict = {}
+_GEMV_2048_SCRATCH: dict = {}
+
+
+def _get_c2f_proj_scratch(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    entry = _C2F_PROJ_SCRATCH.get(device)
+    if entry is None:
+        q_partial = torch.empty((16, 128), device=device, dtype=torch.float32)
+        done_cnt = torch.zeros((1,), device=device, dtype=torch.int32)
+        entry = (q_partial, done_cnt)
+        _C2F_PROJ_SCRATCH[device] = entry
+    return entry
+
+
+def _get_gemv_2048_scratch(device: torch.device) -> torch.Tensor:
+    buf = _GEMV_2048_SCRATCH.get(device)
+    if buf is None:
+        buf = torch.empty((1, 2048), device=device, dtype=torch.bfloat16)
+        _GEMV_2048_SCRATCH[device] = buf
+    return buf
 
 
 def _get_c2f_scratch(
@@ -5579,6 +5721,7 @@ def coarse_to_fine_lm_head_argmax(
     if not x.is_contiguous():
         x = x.contiguous()
     B = x.shape[0]
+    K = x.shape[1]
     V = full_qweight.shape[0]
     coarse_rank = int(V_proj.shape[1])
     if out_ids is None:
@@ -5586,11 +5729,16 @@ def coarse_to_fine_lm_head_argmax(
 
     q_buf, cand_ids, cand_scores = _get_c2f_scratch(x.device, B, coarse_rank)
     q = q_buf[:B]
-    torch.matmul(x, V_proj, out=q)
+    mod = _get_module()
+    if B == 1 and K == 2048 and coarse_rank == 128 and V_proj.is_contiguous():
+        q_partial, done_cnt = _get_c2f_proj_scratch(x.device)
+        k0 = mod.get_kernel("c2f_proj_128_b1_kernel")
+        k0.launch((16,), (128,), (x, V_proj, q, q_partial, done_cnt))
+    else:
+        torch.matmul(x, V_proj, out=q)
 
     perm_arg = perm_ids if perm_ids is not None else ctypes.c_uint64(0)
 
-    mod = _get_module()
     # Stage 1: Scan V=128000 rank-64 or rank-128 rows, 256 blocks x Top-2 = 512 candidates
     if coarse_rank == 128:
         k1 = mod.get_kernel("coarse_lm_head_r128_top2_kernel")
@@ -6472,6 +6620,86 @@ def fused_w1_lo_refine_w3_w4a16(
     return active_act
 
 
+def fused_embed_rope_gather_b1(
+    token_id: torch.Tensor,
+    positions: torch.Tensor,
+    embed_tokens: torch.Tensor,
+    full_cos: torch.Tensor,
+    full_sin: torch.Tensor,
+    slid_cos: torch.Tensor,
+    slid_sin: torch.Tensor,
+    out_h: Optional[torch.Tensor] = None,
+    out_fcos: Optional[torch.Tensor] = None,
+    out_fsin: Optional[torch.Tensor] = None,
+    out_scos: Optional[torch.Tensor] = None,
+    out_ssin: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Experiment 5: 1-block fused Embed(2048) + 4x RoPE index_select gather (replaces 5 PyTorch launches)."""
+    rope_dim = int(full_cos.shape[-1])
+    dev = embed_tokens.device
+    if out_h is None:
+        out_h = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    if out_fcos is None:
+        out_fcos = torch.empty((1, rope_dim), device=dev, dtype=torch.float32)
+    if out_fsin is None:
+        out_fsin = torch.empty((1, rope_dim), device=dev, dtype=torch.float32)
+    if out_scos is None:
+        out_scos = torch.empty((1, rope_dim), device=dev, dtype=torch.float32)
+    if out_ssin is None:
+        out_ssin = torch.empty((1, rope_dim), device=dev, dtype=torch.float32)
+
+    k = _get_module().get_kernel("fused_embed_rope_gather_b1_kernel")
+    k.launch(
+        (1,),
+        (256,),
+        (
+            token_id,
+            positions,
+            embed_tokens,
+            full_cos,
+            full_sin,
+            slid_cos,
+            slid_sin,
+            out_h,
+            out_fcos,
+            out_fsin,
+            out_scos,
+            out_ssin,
+            rope_dim,
+        ),
+    )
+    return out_h, out_fcos, out_fsin, out_scos, out_ssin
+
+
+def fused_int4_gemv_2048_sandwich_residual_bf16(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    residual: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    eps: float = 1e-5,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Experiment 5: L2-resident 2-stage (2048x2048 INT4 GEMV + 1-block Sandwich Norm Residual) for B=1."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not residual.is_contiguous():
+        residual = residual.contiguous()
+    if out is None:
+        out = torch.empty((1, 2048), device=x.device, dtype=torch.bfloat16)
+
+    tmp = _get_gemv_2048_scratch(x.device)
+    mod = _get_module()
+    # Stage 1: exact 3-blocks/SM (84 blocks on 28 SMs, 0% SM tail wave) -> writes 4 KB into L2
+    k1 = mod.get_kernel("int4_gemv_bf16_b1_k2048_kernel")
+    k1.launch((84,), (256,), (x, qweight, scales, zeros, tmp, 2048))
+    # Stage 2: 1-block L2-resident Sandwich Norm + Residual epilogue (~2.5 us)
+    k2 = mod.get_kernel("sandwich_norm_residual_b1_2048_kernel")
+    k2.launch((1,), (256,), (tmp, post_norm_w, residual, out, float(eps)))
+    return out
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -6508,5 +6736,7 @@ __all__ = [
     "w3a16_splitplane_gemv_bf16",
     "cascaded_w1_hi_scout_2bit_lop3",
     "fused_w1_lo_refine_w3_w4a16",
+    "fused_embed_rope_gather_b1",
+    "fused_int4_gemv_2048_sandwich_residual_bf16",
     "pin_l2_window",
 ]

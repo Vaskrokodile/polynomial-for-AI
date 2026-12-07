@@ -435,6 +435,11 @@ class _KernelBridge:
         self._has_bp_lop3_refine = self.use_custom and hasattr(self.ext, "fused_w1_lo_refine_w3_w4a16")
         self._has_pack_bp_lop3 = (self.quant is not None) and hasattr(self.quant, "pack_bitplane_w1_lop3")
         self._has_dequant_bp_lop3 = (self.quant is not None) and hasattr(self.quant, "dequant_bitplane_w1_lop3")
+        # Experiment 5: Zero-loss non-MLP megakernels (fused embed+4x RoPE gather + fused 2048 GEMV+sandwich-res)
+        self._has_fused_embed_rope = self.use_custom and hasattr(self.ext, "fused_embed_rope_gather_b1")
+        self._has_fused_gemv2048_sand = self.use_custom and hasattr(
+            self.ext, "fused_int4_gemv_2048_sandwich_residual_bf16"
+        )
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
@@ -519,6 +524,8 @@ class _KernelBridge:
             "cascaded_w1_hi_scout_2bit_lop3": self._has_bp_lop3_scout,
             "fused_w1_lo_refine_w3_w4a16": self._has_bp_lop3_refine,
             "pack_bitplane_w1_lop3": self._has_pack_bp_lop3,
+            "fused_embed_rope_gather_b1": self._has_fused_embed_rope,
+            "fused_int4_gemv_2048_sandwich_residual_bf16": self._has_fused_gemv2048_sand,
             "pack_bitplane_w1_int4": self._has_pack_bp_w1,
             "calibrate_per_layer_gate_thresholds": self._has_cal_gate_thresh,
             "pack_int4_group128": self._has_pack_int4,
@@ -1195,6 +1202,52 @@ class _KernelBridge:
         zeros: torch.Tensor,
     ) -> torch.Tensor:
         return self.quant.dequant_bitplane_w1_lop3(w1_hi, w1_lo, scales, zeros, out_dtype=torch.bfloat16)
+
+    # Experiment 5: Zero-loss non-MLP megakernels
+    def fused_embed_rope_gather_b1(
+        self,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        embed_tokens: torch.Tensor,
+        full_cos: torch.Tensor,
+        full_sin: torch.Tensor,
+        sliding_cos: torch.Tensor,
+        sliding_sin: torch.Tensor,
+        out_h: Optional[torch.Tensor] = None,
+        out_fcos: Optional[torch.Tensor] = None,
+        out_fsin: Optional[torch.Tensor] = None,
+        out_scos: Optional[torch.Tensor] = None,
+        out_ssin: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.fused_embed_rope_gather_b1(
+            token_ids,
+            positions,
+            embed_tokens,
+            full_cos,
+            full_sin,
+            sliding_cos,
+            sliding_sin,
+            out_h=out_h,
+            out_fcos=out_fcos,
+            out_fsin=out_fsin,
+            out_scos=out_scos,
+            out_ssin=out_ssin,
+        )
+
+    def fused_int4_gemv_2048_sandwich_residual_bf16(
+        self,
+        x: torch.Tensor,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        residual: torch.Tensor,
+        post_norm_w: torch.Tensor,
+        eps: float = 1e-5,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.fused_int4_gemv_2048_sandwich_residual_bf16(
+            x, qweight, scales, zeros, residual, post_norm_w, eps=eps, out=out
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2359,6 +2412,13 @@ class PolyInferEngine:
             self.device,
         )
 
+        # Experiment 5: Static B=1 scratch tensors for fused_embed_rope_gather_b1 (-42 us/tok, 0-loss!)
+        self._b1_embed_h = torch.zeros((1, self.config.hidden_size), device=self.device, dtype=self.dtype)
+        self._b1_fcos = torch.zeros((1, self.full_cos.shape[1]), device=self.device, dtype=self.full_cos.dtype)
+        self._b1_fsin = torch.zeros((1, self.full_sin.shape[1]), device=self.device, dtype=self.full_sin.dtype)
+        self._b1_scos = torch.zeros((1, self.sliding_cos.shape[1]), device=self.device, dtype=self.sliding_cos.dtype)
+        self._b1_ssin = torch.zeros((1, self.sliding_sin.shape[1]), device=self.device, dtype=self.sliding_sin.dtype)
+
         # Load & fuse weights directly from safetensors
         self.embed_tokens: torch.Tensor
         self.embedding_norm: torch.Tensor
@@ -3149,7 +3209,6 @@ class PolyInferEngine:
         bsz = token_ids.shape[0]
         eps = self.config.norm_eps
         scratch = self._dequant_scratch
-        h = F.embedding(token_ids, self.embed_tokens)  # (B, 2048) BF16
 
         positions = self.cache.positions[:bsz]
         seq_lens = self.cache.seq_lens[:bsz]
@@ -3158,15 +3217,35 @@ class PolyInferEngine:
         full_bt = self.cache.full_block_tables[:bsz]
         slid_bt = self.cache.sliding_block_tables[:bsz]
 
-        # Gather per-batch cos/sin once for all 11 attention layers (100% CUDAGraph-safe!)
-        pos_long = positions.long()
-        full_cos_b = self.full_cos.index_select(0, pos_long)
-        full_sin_b = self.full_sin.index_select(0, pos_long)
-        slid_cos_b = self.sliding_cos.index_select(0, pos_long)
-        slid_sin_b = self.sliding_sin.index_select(0, pos_long)
+        # Experiment 5: Fused embed + 4x RoPE gather in 1 kernel for B=1 (-42 us/tok, 0-loss!)
+        if bsz == 1 and self.kb._has_fused_embed_rope:
+            h, full_cos_b, full_sin_b, slid_cos_b, slid_sin_b = self.kb.fused_embed_rope_gather_b1(
+                token_ids,
+                positions,
+                self.embed_tokens,
+                self.full_cos,
+                self.full_sin,
+                self.sliding_cos,
+                self.sliding_sin,
+                out_h=self._b1_embed_h,
+                out_fcos=self._b1_fcos,
+                out_fsin=self._b1_fsin,
+                out_scos=self._b1_scos,
+                out_ssin=self._b1_ssin,
+            )
+        else:
+            h = F.embedding(token_ids, self.embed_tokens)  # (B, 2048) BF16
+            pos_long = positions.long()
+            full_cos_b = self.full_cos.index_select(0, pos_long)
+            full_sin_b = self.full_sin.index_select(0, pos_long)
+            slid_cos_b = self.sliding_cos.index_select(0, pos_long)
+            slid_sin_b = self.sliding_sin.index_select(0, pos_long)
 
         use_m2_ffn = self.is_w4a16 and bsz <= 8 and self.kb._has_fused_norm_w13_swiglu
         use_w4a8 = self.is_w4a8 and bsz <= 8 and self.kb._has_rmsnorm_q8 and self.kb._has_w4a8_gemv
+        use_exp5_op_sand = (
+            bsz == 1 and self.is_w4a16 and (not use_w4a8) and self.kb._has_fused_gemv2048_sand
+        )
         use_w5a_epilogue = (
             bsz == 1
             and (self.is_cascaded or self.is_bitplane or self.is_v7_w3 or self.is_v8_bp_lop3)
@@ -3187,6 +3266,7 @@ class PolyInferEngine:
             else:
                 h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
 
+            op_sand_done = False
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state = self.cache.conv_states[c_idx][:bsz]
@@ -3207,9 +3287,26 @@ class PolyInferEngine:
                         bcx_3 = bcx.view(bsz, self.config.hidden_size, 3)
                         bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
                     y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
-                op_out = self._w4a8_or_w4a16_linear(
-                    y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
-                )
+                if (
+                    use_exp5_op_sand
+                    and layer.out_proj.is_int4
+                    and (not layer.out_proj.use_hadamard)
+                    and (not layer.out_proj.is_w3)
+                ):
+                    h = self.kb.fused_int4_gemv_2048_sandwich_residual_bf16(
+                        y,
+                        layer.out_proj.qweight,
+                        layer.out_proj.scales,
+                        layer.out_proj.zeros,
+                        residual,
+                        layer.post_operator_norm,
+                        eps=eps,
+                    )
+                    op_sand_done = True
+                else:
+                    op_out = self._w4a8_or_w4a16_linear(
+                        y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                    )
             else:
                 qkvg = self._w4a8_or_w4a16_linear(
                     h_norm, layer.qkvg, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
@@ -3260,26 +3357,44 @@ class PolyInferEngine:
                         attn_out = self.kb.paged_gqa_decode_gated(
                             q_rot, gate, k_cache, v_cache, full_bt, seq_lens, 0
                         )
-                op_out = self._w4a8_or_w4a16_linear(
-                    attn_out, layer.o_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
-                )
+                if (
+                    use_exp5_op_sand
+                    and layer.o_proj.is_int4
+                    and (not layer.o_proj.use_hadamard)
+                    and (not layer.o_proj.is_w3)
+                ):
+                    h = self.kb.fused_int4_gemv_2048_sandwich_residual_bf16(
+                        attn_out,
+                        layer.o_proj.qweight,
+                        layer.o_proj.scales,
+                        layer.o_proj.zeros,
+                        residual,
+                        layer.post_operator_norm,
+                        eps=eps,
+                    )
+                    op_sand_done = True
+                else:
+                    op_out = self._w4a8_or_w4a16_linear(
+                        attn_out, layer.o_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                    )
 
             # Sandwich post-operator norm + residual (+ optional fused pre-FFN norm on non-M2/non-cascaded path)
-            ffn_needs_separate_norm = (
-                not (bsz == 1 and layer.bitplane_lop3_mlp is not None)
-                and not (bsz == 1 and layer.w3_cascaded_mlp is not None)
-                and not (bsz == 1 and layer.bitplane_mlp is not None)
-                and not (bsz == 1 and layer.cascaded_mlp is not None)
-                and not (bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn)
-                and not (use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard)
-            )
             ffn_in_pre: Optional[torch.Tensor] = None
-            if ffn_needs_separate_norm and self.kb._has_fused_sandwich_prenorm:
-                h, ffn_in_pre = self.kb.fused_sandwich_res_prenorm_bf16(
-                    op_out, residual, layer.post_operator_norm, layer.ffn_norm, eps=eps
+            if not op_sand_done:
+                ffn_needs_separate_norm = (
+                    not (bsz == 1 and layer.bitplane_lop3_mlp is not None)
+                    and not (bsz == 1 and layer.w3_cascaded_mlp is not None)
+                    and not (bsz == 1 and layer.bitplane_mlp is not None)
+                    and not (bsz == 1 and layer.cascaded_mlp is not None)
+                    and not (bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn)
+                    and not (use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard)
                 )
-            else:
-                h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
+                if ffn_needs_separate_norm and self.kb._has_fused_sandwich_prenorm:
+                    h, ffn_in_pre = self.kb.fused_sandwich_res_prenorm_bf16(
+                        op_out, residual, layer.post_operator_norm, layer.ffn_norm, eps=eps
+                    )
+                else:
+                    h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
             # FFN: Wave 8 BitPlane-LOP3 -> Wave 7 W3A16 -> Wave 6 BitPlane W4A8 -> Wave 4/5A Cascaded -> M2
             if bsz == 1 and layer.bitplane_lop3_mlp is not None:

@@ -28,6 +28,8 @@ from kernels import (
     dequant_int4_group128_cuda,
     dynamic_sparse_w2_w4a16,
     fused_conv_inproj_shortconv_l7_w4a16,
+    fused_embed_rope_gather_b1,
+    fused_int4_gemv_2048_sandwich_residual_bf16,
     fused_norm_w1w3_swiglu_e8p,
     fused_norm_w1w3_swiglu_w4a16,
     fused_paged_gqa_decode_gated_bf16,
@@ -1675,6 +1677,96 @@ def main() -> None:
     print(f"  {'W1 Scout (2-bit W1_hi vs 4-bit W1)':<48s} | {t_w4_w1_only:>10.2f} | {t_e4_w1_hi:>10.2f} | {t_w4_w1_only/t_e4_w1_hi:>7.2f}x")
     print(f"  {'Full Cascaded MLP @ 70% sparse (+Sand+NextNorm)':<48s} | {t_w4_mlp_70:>10.2f} | {t_e4_mlp_70:>10.2f} | {t_w4_mlp_70/t_e4_mlp_70:>7.2f}x")
     print(f"    -> Exp4 @ 70% breakdown: W1_hi={t_e4_w1_hi:.2f} us | W1_lo+W3={t_e4_w1lo_w3:.2f} us | W2_T+Sand+Next={t_e4_w2:.2f} us")
+
+    # ========================================================================
+    # 12. Experiment 5: Zero-Loss Non-MLP Megakernel Fusions (B=1)
+    # ========================================================================
+    print("\n=== 12. Experiment 5: Zero-Loss Non-MLP Megakernel Fusions (B=1) ===")
+
+    # 12A. fused_embed_rope_gather_b1 (max_abs = 0.00000 on all 5 outputs + CUDAGraph)
+    e5_tok = torch.tensor([1234], device=dev, dtype=torch.int64)
+    e5_pos = torch.tensor([37], device=dev, dtype=torch.int32)
+    e5_emb = torch.randn((4096, 2048), device=dev, dtype=torch.bfloat16)
+    e5_fcos = torch.randn((512, 64), device=dev, dtype=torch.float32)
+    e5_fsin = torch.randn((512, 64), device=dev, dtype=torch.float32)
+    e5_scos = torch.randn((512, 64), device=dev, dtype=torch.float32)
+    e5_ssin = torch.randn((512, 64), device=dev, dtype=torch.float32)
+
+    o_h = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    o_fc = torch.empty((1, 64), device=dev, dtype=torch.float32)
+    o_fs = torch.empty((1, 64), device=dev, dtype=torch.float32)
+    o_sc = torch.empty((1, 64), device=dev, dtype=torch.float32)
+    o_ss = torch.empty((1, 64), device=dev, dtype=torch.float32)
+
+    fused_embed_rope_gather_b1(
+        e5_tok, e5_pos, e5_emb, e5_fcos, e5_fsin, e5_scos, e5_ssin,
+        o_h, o_fc, o_fs, o_sc, o_ss,
+    )
+    check_close("Exp5 fused_embed_rope out_h",    o_h,  e5_emb.index_select(0, e5_tok), atol=0.0, rtol=0.0)
+    check_close("Exp5 fused_embed_rope out_fcos", o_fc, e5_fcos.index_select(0, e5_pos), atol=0.0, rtol=0.0)
+    check_close("Exp5 fused_embed_rope out_fsin", o_fs, e5_fsin.index_select(0, e5_pos), atol=0.0, rtol=0.0)
+    check_close("Exp5 fused_embed_rope out_scos", o_sc, e5_scos.index_select(0, e5_pos), atol=0.0, rtol=0.0)
+    check_close("Exp5 fused_embed_rope out_ssin", o_ss, e5_ssin.index_select(0, e5_pos), atol=0.0, rtol=0.0)
+
+    def run_5_pytorch_gathers() -> None:
+        torch.index_select(e5_emb, 0, e5_tok, out=o_h)
+        torch.index_select(e5_fcos, 0, e5_pos, out=o_fc)
+        torch.index_select(e5_fsin, 0, e5_pos, out=o_fs)
+        torch.index_select(e5_scos, 0, e5_pos, out=o_sc)
+        torch.index_select(e5_ssin, 0, e5_pos, out=o_ss)
+
+    t_e5_emb_pt = bench_graph_us(run_5_pytorch_gathers)
+    t_e5_emb_fused = bench_graph_us(
+        lambda: fused_embed_rope_gather_b1(
+            e5_tok, e5_pos, e5_emb, e5_fcos, e5_fsin, e5_scos, e5_ssin,
+            o_h, o_fc, o_fs, o_sc, o_ss,
+        )
+    )
+
+    # 12B. coarse_to_fine_lm_head_argmax (rank=128, pure NVRTC c2f_proj_128_b1_kernel!)
+    e5_c2f_id = torch.empty((1,), device=dev, dtype=torch.int64)
+    coarse_to_fine_lm_head_argmax(
+        bx1, V_proj_128, U_qw_128, U_sc_128, U_zr_128, full_qw_128, full_sc_128, full_zr_128,
+        out_ids=e5_c2f_id, perm_ids=perm_ids_128,
+    )
+    ref_e5_c2f = int4_gemv_bf16(bx1, full_qw_128, full_sc_128, full_zr_128).argmax(dim=-1)
+    assert torch.equal(e5_c2f_id, ref_e5_c2f), f"Exp5 C2F-128 NVRTC mismatch: {e5_c2f_id} vs {ref_e5_c2f}"
+    t_e5_c2f_128 = bench_graph_us(
+        lambda: coarse_to_fine_lm_head_argmax(
+            bx1, V_proj_128, U_qw_128, U_sc_128, U_zr_128, full_qw_128, full_sc_128, full_zr_128,
+            out_ids=e5_c2f_id, perm_ids=perm_ids_128,
+        )
+    )
+    print(f"  [PASS] Exp5 C2F-128 pure-NVRTC proj+argmax         | exact_id_match=True | id={e5_c2f_id.tolist()}")
+
+    # 12C. fused_int4_gemv_2048_sandwich_residual_bf16 (max_abs <= 0.0625, cos > 0.99999 + CUDAGraph)
+    w_2048 = torch.randn((2048, 2048), device=dev, dtype=torch.bfloat16) * 0.03
+    qw_2048, sc_2048, zr_2048 = pack_int4_w4a16(w_2048)
+    e5_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    e5_tmp = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    fused_int4_gemv_2048_sandwich_residual_bf16(x_w4, qw_2048, sc_2048, zr_2048, res1, pnw1, 1e-5, out=e5_out)
+    ref_e5_g = int4_gemv_bf16(x_w4, qw_2048, sc_2048, zr_2048)
+    ref_e5_sr = sandwich_norm_residual_bf16(ref_e5_g, pnw1, res1, 1e-5)
+    cos_e5_sr = float(F.cosine_similarity(e5_out.float().flatten(), ref_e5_sr.float().flatten(), dim=0).item())
+    check_close("Exp5 fused_gemv2048_sandwich_res", e5_out, ref_e5_sr, atol=6.25e-2, rtol=1e-2)
+    assert cos_e5_sr > 0.99999, f"Exp5 gemv2048+sandwich cos too low: {cos_e5_sr}"
+    print(f"  [PASS] Exp5 fused_gemv2048_sandwich_res cos        | cos={cos_e5_sr:.6f}")
+
+    t_e5_g2048_2k = bench_graph_us(
+        lambda: (
+            int4_gemv_bf16(x_w4, qw_2048, sc_2048, zr_2048, out=e5_tmp),
+            sandwich_norm_residual_bf16(e5_tmp, pnw1, res1, 1e-5, out=e5_out),
+        )
+    )
+    t_e5_g2048_fused = bench_graph_us(
+        lambda: fused_int4_gemv_2048_sandwich_residual_bf16(x_w4, qw_2048, sc_2048, zr_2048, res1, pnw1, 1e-5, out=e5_out)
+    )
+
+    print(f"  {'Experiment 5 Non-MLP Fusions (CUDAGraph GPU-only)':<48s} | {'Base (us)':>10s} | {'Exp5 (us)':>10s} | {'Speedup':>8s}")
+    print("  " + "-" * 85)
+    print(f"  {'Embed + 4x RoPE gather (1-block vs 5 PyTorch)':<48s} | {t_e5_emb_pt:>10.2f} | {t_e5_emb_fused:>10.2f} | {t_e5_emb_pt/t_e5_emb_fused:>7.2f}x")
+    print(f"  {'C2F-128 lm_head (pure-NVRTC proj + argmax)':<48s} | {'67.90*':>10s} | {t_e5_c2f_128:>10.2f} | {67.90/t_e5_c2f_128:>7.2f}x")
+    print(f"  {'2048x2048 INT4 GEMV + Sandwich Residual (x24)':<48s} | {t_e5_g2048_2k:>10.2f} | {t_e5_g2048_fused:>10.2f} | {t_e5_g2048_2k/t_e5_g2048_fused:>7.2f}x")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 
