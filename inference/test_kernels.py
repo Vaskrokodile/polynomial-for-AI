@@ -18,9 +18,11 @@ from kernels import (
     advance_b1_decode_state_gpu,
     bitplane_w1_lsb2_refine_w3_dp4a,
     bitplane_w1_msb2_predict_dp4a,
+    cascaded_gate_w1_compact_w3a16,
     cascaded_gate_w1_compact_w4a16,
     cascaded_w3_ksparse_w2_t_w4a16,
     coarse_to_fine_lm_head_argmax,
+    conditional_w3_mul_w3a16,
     conditional_w3_mul_w4a16,
     dequant_int4_group128_cuda,
     dynamic_sparse_w2_w4a16,
@@ -34,6 +36,7 @@ from kernels import (
     fused_sandwich_res_prenorm_bf16,
     fused_swiglu_bf16,
     int4_gemv_bf16,
+    ktransposed_sparse_w2_sandwich_residual_w3a16,
     ktransposed_sparse_w2_sandwich_residual_w4a16,
     ktransposed_sparse_w2_w4a16,
     lfm3_shortconv_decode_bf16,
@@ -42,6 +45,7 @@ from kernels import (
     rmsnorm_bf16,
     rmsnorm_quant_int8_g128_bf16,
     sandwich_norm_residual_bf16,
+    w3a16_splitplane_gemv_bf16,
     w4a16_gemv_m_bf16,
     w4a16_lm_head_argmax_bf16,
     w4a8_dp4a_gemv_bf16,
@@ -1426,6 +1430,153 @@ def main() -> None:
         iters=50,
     )
     print(f"  [PASS] CUDAGraph 16-step advance_b1_decode_state   | pos={exp_pos}, sl={exp_sl}, fslot={exp_fslot}, sslot={exp_sslot} (wrap@256!) | {t_adv_us:.2f} us/step")
+
+    # ========================================================================
+    # 10. Experiment 2: W3A16 Split-Plane G64 Cascaded MLP & GEMV (3.0 bpw)
+    # ========================================================================
+    print("\n=== 10. Experiment 2: W3A16 Split-Plane G64 Cascaded MLP & GEMV ===")
+    try:
+        from quant_factor import dequant_w3_splitplane_g64, pack_w3_splitplane_g64
+    except Exception:
+        def pack_w3_splitplane_g64(w_bf16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            R, K = w_bf16.shape
+            wf = w_bf16.float().view(R, K // 64, 64)
+            wmin = wf.amin(dim=-1)
+            wmax = wf.amax(dim=-1)
+            scale = ((wmax - wmin) / 7.0).clamp(min=1e-7)
+            zero = (-wmin / scale).clamp(0.0, 7.0)
+            q = torch.round(wf / scale.unsqueeze(-1) + zero.unsqueeze(-1)).clamp(0, 7).to(torch.int32).view(R, K)
+            lo = q & 3
+            hi = (q >> 2) & 1
+            sh2 = torch.arange(16, device=w_bf16.device, dtype=torch.int32) * 2
+            q_lo = (lo.view(R, K // 16, 16) << sh2).sum(dim=-1).to(torch.int32).contiguous()
+            sh1 = torch.arange(32, device=w_bf16.device, dtype=torch.int32)
+            q_hi = (hi.view(R, K // 32, 32) << sh1).sum(dim=-1).to(torch.int32).contiguous()
+            return q_lo, q_hi, scale.to(torch.bfloat16).contiguous(), zero.to(torch.bfloat16).contiguous()
+
+        def dequant_w3_splitplane_g64(q_lo: torch.Tensor, q_hi: torch.Tensor, sc: torch.Tensor, zr: torch.Tensor) -> torch.Tensor:
+            R = q_lo.shape[0]
+            K = q_lo.shape[1] * 16
+            sh2 = torch.arange(16, device=q_lo.device, dtype=torch.int32) * 2
+            lo = ((q_lo.unsqueeze(-1) >> sh2) & 3).view(R, K)
+            sh1 = torch.arange(32, device=q_lo.device, dtype=torch.int32)
+            hi = ((q_hi.unsqueeze(-1) >> sh1) & 1).view(R, K)
+            q3 = (lo | (hi << 2)).view(R, K // 64, 64).float()
+            return ((q3 - zr.float().unsqueeze(-1)) * sc.float().unsqueeze(-1)).view(R, K)
+
+    w1_src = torch.randn((inter_w4, 2048), device=dev, dtype=torch.bfloat16) * 0.03
+    w3_src = torch.randn((inter_w4, 2048), device=dev, dtype=torch.bfloat16) * 0.03
+    w2t_src = torch.randn((inter_w4, 2048), device=dev, dtype=torch.bfloat16) * 0.03
+
+    w1_lo, w1_hi, w1_sc, w1_zr = pack_w3_splitplane_g64(w1_src)
+    w3_lo, w3_hi, w3_sc, w3_zr = pack_w3_splitplane_g64(w3_src)
+    w2t_lo, w2t_hi, w2t_sc, w2t_zr = pack_w3_splitplane_g64(w2t_src)
+
+    w1_ref_f32 = dequant_w3_splitplane_g64(w1_lo, w1_hi, w1_sc, w1_zr).float()
+    w3_ref_f32 = dequant_w3_splitplane_g64(w3_lo, w3_hi, w3_sc, w3_zr).float()
+    w2t_ref_f32 = dequant_w3_splitplane_g64(w2t_lo, w2t_hi, w2t_sc, w2t_zr).float()
+    del w1_src, w3_src, w2t_src
+
+    # 10A. Verify w3a16_splitplane_gemv_bf16 (K=2048) vs FP32 dequant ref
+    got_w3_gemv = w3a16_splitplane_gemv_bf16(x_w4, w1_lo, w1_hi, w1_sc, w1_zr)
+    ref_w3_gemv = (x_w4.float() @ w1_ref_f32.t()).to(torch.bfloat16)
+    cos_w3_gemv = float(F.cosine_similarity(got_w3_gemv.float().flatten(), ref_w3_gemv.float().flatten(), dim=0).item())
+    check_close("Exp2 w3a16_splitplane_gemv (7680x2048)", got_w3_gemv, ref_w3_gemv, atol=1e-1, rtol=3e-2)
+    assert cos_w3_gemv > 0.999, f"W3 GEMV cos too low: {cos_w3_gemv}"
+    print(f"  [PASS] Exp2 w3a16_splitplane_gemv cos              | cos={cos_w3_gemv:.6f}")
+
+    # 10B. Verify full W3A16 Cascaded MLP (thresh=0.0) + Sandwich Residual + Next PreNorm + self_reset_count
+    e2_ids = torch.empty((inter_w4,), device=dev, dtype=torch.int32)
+    e2_silu = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+    e2_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    e2_xn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    e2_act = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+    e2_res = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    e2_nxn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+
+    cascaded_gate_w1_compact_w3a16(
+        x_w4, nw_m2, w1_lo, w1_hi, w1_sc, w1_zr, 0.0,
+        e2_ids, e2_silu, e2_cnt, eps=1e-5, use_poly=False, x_norm_out=e2_xn, reset_count=True,
+    )
+    assert int(e2_cnt.item()) == inter_w4, f"Expected {inter_w4} active at thresh=0, got {e2_cnt.item()}"
+    conditional_w3_mul_w3a16(e2_xn, e2_ids, e2_silu, e2_cnt, w3_lo, w3_hi, w3_sc, w3_zr, active_act=e2_act)
+    ktransposed_sparse_w2_sandwich_residual_w3a16(
+        e2_ids, e2_act, e2_cnt, w2t_lo, w2t_hi, w2t_sc, w2t_zr, res1, pnw1, eps=1e-5,
+        next_norm_w=nnw1, x_next_norm_out=e2_nxn, out=e2_res, self_reset_count=True,
+    )
+    assert int(e2_cnt.item()) == 0, f"Expected self_reset_count=True to zero active_count, got {e2_cnt.item()}"
+
+    ref_e2_xn = ref_rmsnorm(x_w4, nw_m2, 1e-5).float()
+    ref_e2_g = ref_e2_xn @ w1_ref_f32.t()
+    ref_e2_u = ref_e2_xn @ w3_ref_f32.t()
+    ref_e2_mid = F.silu(ref_e2_g) * ref_e2_u
+    ref_e2_w2 = (ref_e2_mid @ w2t_ref_f32).to(torch.bfloat16)
+    ref_e2_res = ref_sandwich_norm_residual(ref_e2_w2, pnw1, res1, 1e-5)
+    ref_e2_nxn = ref_rmsnorm(ref_e2_res, nnw1, 1e-5)
+    cos_e2_res = float(F.cosine_similarity(e2_res.float().flatten(), ref_e2_res.float().flatten(), dim=0).item())
+    cos_e2_nxn = float(F.cosine_similarity(e2_nxn.float().flatten(), ref_e2_nxn.float().flatten(), dim=0).item())
+    check_close("Exp2 W3A16 Cascaded MLP residual (t=0)", e2_res, ref_e2_res, atol=1.5e-1, rtol=3e-2)
+    check_close("Exp2 W3A16 Cascaded MLP next_norm (t=0)", e2_nxn, ref_e2_nxn, atol=1.5e-1, rtol=3e-2)
+    assert cos_e2_res > 0.999 and cos_e2_nxn > 0.999, f"W3 MLP cos too low: {cos_e2_res}, {cos_e2_nxn}"
+    print(f"  [PASS] Exp2 W3A16 Cascaded MLP cos (thresh=0)      | res_cos={cos_e2_res:.6f} | next_norm_cos={cos_e2_nxn:.6f}")
+
+    # 10C. Calibrate 70% sparsity threshold (matching live LFM3 71.1% sparsity!) & CUDAGraph replay + bench
+    w3_silu_abs = e2_silu.float().abs().sort().values
+    w3_thresh_70 = float(w3_silu_abs[int(inter_w4 * 0.70)].item())
+    w4_thresh_70 = float(silu_vals_abs[int(inter_w4 * 0.70)].item())
+    e2_cnt.zero_()
+    w4_cnt.zero_()
+
+    def run_w3_mlp_70() -> None:
+        cascaded_gate_w1_compact_w3a16(
+            x_w4, nw_m2, w1_lo, w1_hi, w1_sc, w1_zr, w3_thresh_70,
+            e2_ids, e2_silu, e2_cnt, eps=1e-5, use_poly=True, x_norm_out=e2_xn, reset_count=False,
+        )
+        conditional_w3_mul_w3a16(e2_xn, e2_ids, e2_silu, e2_cnt, w3_lo, w3_hi, w3_sc, w3_zr, active_act=e2_act)
+        ktransposed_sparse_w2_sandwich_residual_w3a16(
+            e2_ids, e2_act, e2_cnt, w2t_lo, w2t_hi, w2t_sc, w2t_zr, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=e2_nxn, out=e2_res, self_reset_count=True,
+        )
+
+    def run_w4_mlp_70() -> None:
+        cascaded_gate_w1_compact_w4a16(
+            x_w4, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, w4_thresh_70,
+            w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn, reset_count=False,
+        )
+        conditional_w3_mul_w4a16(w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act)
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=w5_cg_nxn, out=w5_cg_res, self_reset_count=True,
+        )
+
+    t_w3_gemv_7680 = bench_graph_us(lambda: w3a16_splitplane_gemv_bf16(x_w4, w1_lo, w1_hi, w1_sc, w1_zr, out=o1_7680))
+    t_w4_gemv_7680 = bench_graph_us(lambda: int4_gemv_bf16(x_w4, qw_mlp, sc_mlp, zr_mlp, out=o1_7680))
+    t_w3_mlp_70 = bench_graph_us(run_w3_mlp_70)
+    t_w4_mlp_70 = bench_graph_us(run_w4_mlp_70)
+
+    # Breakdown @ 70% sparse
+    t_e2_w1 = bench_graph_us(
+        lambda: cascaded_gate_w1_compact_w3a16(
+            x_w4, nw_m2, w1_lo, w1_hi, w1_sc, w1_zr, w3_thresh_70,
+            e2_ids, e2_silu, e2_cnt, eps=1e-5, use_poly=True, x_norm_out=e2_xn, reset_count=True,
+        )
+    )
+    t_e2_w3 = bench_graph_us(
+        lambda: conditional_w3_mul_w3a16(e2_xn, e2_ids, e2_silu, e2_cnt, w3_lo, w3_hi, w3_sc, w3_zr, active_act=e2_act)
+    )
+    t_e2_w2 = bench_graph_us(
+        lambda: ktransposed_sparse_w2_sandwich_residual_w3a16(
+            e2_ids, e2_act, e2_cnt, w2t_lo, w2t_hi, w2t_sc, w2t_zr, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=e2_nxn, out=e2_res, self_reset_count=False,
+        )
+    )
+    e2_cnt.zero_()
+
+    print(f"  {'Experiment 2 W3A16 vs W4A16 (CUDAGraph GPU-only)':<48s} | {'W4A16 (us)':>10s} | {'W3A16 (us)':>10s} | {'Speedup':>8s}")
+    print("  " + "-" * 85)
+    print(f"  {'GEMV B=1 (7680x2048, -25% GDDR6 bytes)':<48s} | {t_w4_gemv_7680:>10.2f} | {t_w3_gemv_7680:>10.2f} | {t_w4_gemv_7680/t_w3_gemv_7680:>7.2f}x")
+    print(f"  {'Full Cascaded MLP @ 70% sparse (+Sand+NextNorm)':<48s} | {t_w4_mlp_70:>10.2f} | {t_w3_mlp_70:>10.2f} | {t_w4_mlp_70/t_w3_mlp_70:>7.2f}x")
+    print(f"    -> W3A16 @ 70% breakdown: W1={t_e2_w1:.2f} us | W3={t_e2_w3:.2f} us | W2_T+Sand+Next={t_e2_w2:.2f} us")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

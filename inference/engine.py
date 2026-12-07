@@ -419,6 +419,17 @@ class _KernelBridge:
         self._has_advance_b1_state = self.use_custom and hasattr(
             self.ext, "advance_b1_decode_state_gpu"
         )
+        # Experiment 2 & 3: W3A16 3-bit Split-Plane Cascaded MLPs & GEMV
+        self._has_w3_gemv = self.use_custom and hasattr(self.ext, "w3a16_splitplane_gemv_bf16")
+        self._has_casc_w1_w3 = self.use_custom and hasattr(self.ext, "cascaded_gate_w1_compact_w3a16")
+        self._has_casc_w3_w3 = self.use_custom and hasattr(self.ext, "conditional_w3_mul_w3a16")
+        self._has_casc_w2t_w3 = self.use_custom and hasattr(
+            self.ext, "ktransposed_sparse_w2_sandwich_residual_w3a16"
+        )
+        self._has_pack_w3 = (self.quant is not None) and hasattr(self.quant, "pack_w3_splitplane_g64")
+        self._has_pack_w2t_w3 = (self.quant is not None) and hasattr(self.quant, "pack_w2_t_w3_splitplane_g64")
+        self._has_dequant_w3 = (self.quant is not None) and hasattr(self.quant, "dequant_w3_splitplane_g64")
+        self._has_permute_hot = (self.quant is not None) and hasattr(self.quant, "permute_mlp_hot_neurons")
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
@@ -493,6 +504,13 @@ class _KernelBridge:
             "fused_qk_norm_partial_rope_kv_write_int8": self._has_qk_rope_kv_int8,
             "fused_paged_gqa_decode_gated_int8": self._has_paged_gqa_int8,
             "advance_b1_decode_state_gpu": self._has_advance_b1_state,
+            "w3a16_splitplane_gemv_bf16": self._has_w3_gemv,
+            "cascaded_gate_w1_compact_w3a16": self._has_casc_w1_w3,
+            "conditional_w3_mul_w3a16": self._has_casc_w3_w3,
+            "ktransposed_sparse_w2_sandwich_residual_w3a16": self._has_casc_w2t_w3,
+            "pack_w3_splitplane_g64": self._has_pack_w3,
+            "pack_w2_t_w3_splitplane_g64": self._has_pack_w2t_w3,
+            "permute_mlp_hot_neurons": self._has_permute_hot,
             "pack_bitplane_w1_int4": self._has_pack_bp_w1,
             "calibrate_per_layer_gate_thresholds": self._has_cal_gate_thresh,
             "pack_int4_group128": self._has_pack_int4,
@@ -987,6 +1005,119 @@ class _KernelBridge:
             sliding_window,
         )
 
+    # Experiment 2 & 3: W3A16 3-bit Split-Plane kernels & packers
+    def w3a16_splitplane_gemv(
+        self,
+        x: torch.Tensor,
+        q_lo: torch.Tensor,
+        q_hi: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.w3a16_splitplane_gemv_bf16(x, q_lo, q_hi, scales, zeros, out=out)
+
+    def dequant_w3(
+        self,
+        q_lo: torch.Tensor,
+        q_hi: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.quant.dequant_w3_splitplane_g64(q_lo, q_hi, scales, zeros, group_size=64, out_dtype=torch.bfloat16)
+
+    def cascaded_gate_w1_compact_w3a16(
+        self,
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        q_lo: torch.Tensor,
+        q_hi: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        gate_thresh: float,
+        active_ids: torch.Tensor,
+        active_silu: torch.Tensor,
+        active_count: torch.Tensor,
+        eps: float = 1e-5,
+        use_poly: bool = True,
+        x_norm_out: Optional[torch.Tensor] = None,
+        reset_count: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.cascaded_gate_w1_compact_w3a16(
+            x,
+            norm_w,
+            q_lo,
+            q_hi,
+            scales,
+            zeros,
+            float(gate_thresh),
+            active_ids,
+            active_silu,
+            active_count,
+            eps=eps,
+            use_poly=use_poly,
+            x_norm_out=x_norm_out,
+            reset_count=reset_count,
+        )
+
+    def conditional_w3_mul_w3a16(
+        self,
+        x_norm: torch.Tensor,
+        active_ids: torch.Tensor,
+        active_silu: torch.Tensor,
+        active_count: torch.Tensor,
+        q_lo: torch.Tensor,
+        q_hi: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        active_act: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.conditional_w3_mul_w3a16(
+            x_norm,
+            active_ids,
+            active_silu,
+            active_count,
+            q_lo,
+            q_hi,
+            scales,
+            zeros,
+            active_act=active_act,
+        )
+
+    def ktransposed_sparse_w2_sandwich_residual_w3a16(
+        self,
+        active_ids: torch.Tensor,
+        active_act: torch.Tensor,
+        active_count: torch.Tensor,
+        q_lo: torch.Tensor,
+        q_hi: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        residual: torch.Tensor,
+        post_norm_w: torch.Tensor,
+        eps: float = 1e-5,
+        next_norm_w: Optional[torch.Tensor] = None,
+        x_next_norm_out: Optional[torch.Tensor] = None,
+        self_reset_count: bool = True,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.ktransposed_sparse_w2_sandwich_residual_w3a16(
+            active_ids,
+            active_act,
+            active_count,
+            q_lo,
+            q_hi,
+            scales,
+            zeros,
+            residual,
+            post_norm_w,
+            eps=eps,
+            next_norm_w=next_norm_w,
+            x_next_norm_out=x_next_norm_out,
+            out=out,
+            self_reset_count=self_reset_count,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Linear Weight Wrapper (BF16 or W4A16 Group-128 + Optional Block-128 Hadamard)
@@ -1009,15 +1140,23 @@ class FusedLinearWeight:
         zeros: Optional[torch.Tensor] = None,
         gemv_max_batch: int = 8,
         use_hadamard: bool = False,
+        q_lo: Optional[torch.Tensor] = None,
+        q_hi: Optional[torch.Tensor] = None,
     ) -> None:
+        self.is_w3 = q_lo is not None and q_hi is not None
         self.is_int4 = qweight is not None
         self.weight_bf16 = weight_bf16
         self.qweight = qweight
+        self.q_lo = q_lo
+        self.q_hi = q_hi
         self.scales = scales
         self.zeros = zeros
         self.gemv_max_batch = gemv_max_batch
         self.use_hadamard = use_hadamard
-        if qweight is not None:
+        if self.is_w3:
+            self.out_features = int(q_lo.shape[0])
+            self.in_features = int(q_lo.shape[1]) * 16
+        elif qweight is not None:
             self.out_features = int(qweight.shape[0])
             self.in_features = int(qweight.shape[1]) * 8
         elif weight_bf16 is not None:
@@ -1026,6 +1165,11 @@ class FusedLinearWeight:
         else:
             self.out_features = 0
             self.in_features = 0
+
+    @classmethod
+    def from_bf16_w3(cls, weight: torch.Tensor, kb: _KernelBridge) -> "FusedLinearWeight":
+        q_lo, q_hi, sc, zr = kb.quant.pack_w3_splitplane_g64(weight, group_size=64)
+        return cls(weight_bf16=None, q_lo=q_lo, q_hi=q_hi, scales=sc, zeros=zr, use_hadamard=False)
 
     @classmethod
     def from_bf16(
@@ -1054,6 +1198,11 @@ class FusedLinearWeight:
         scratch: Optional[torch.Tensor] = None,
         chunk_rows: int = 16384,
     ) -> torch.Tensor:
+        if self.is_w3:
+            if x.ndim == 2 and x.shape[0] <= self.gemv_max_batch and kb._has_w3_gemv:
+                return kb.w3a16_splitplane_gemv(x, self.q_lo, self.q_hi, self.scales, self.zeros)
+            w_bf16 = kb.dequant_w3(self.q_lo, self.q_hi, self.scales, self.zeros)
+            return F.linear(x, w_bf16)
         if not self.is_int4:
             return F.linear(x, self.weight_bf16)
 
@@ -1666,6 +1815,23 @@ class _BitplaneMLPWeights:
 
 
 @dataclass
+class _W3CascadedMLPWeights:
+    """Experiment 2 & 3: W3A16 3-bit Split-Plane group-64 W1, W3, and K-Transposed W2_T."""
+    w1_qlo: torch.Tensor
+    w1_qhi: torch.Tensor
+    w1_sc: torch.Tensor
+    w1_zr: torch.Tensor
+    w3_qlo: torch.Tensor
+    w3_qhi: torch.Tensor
+    w3_sc: torch.Tensor
+    w3_zr: torch.Tensor
+    w2t_qlo: torch.Tensor
+    w2t_qhi: torch.Tensor
+    w2t_sc: torch.Tensor
+    w2t_zr: torch.Tensor
+
+
+@dataclass
 class _ConvLayerWeights:
     operator_norm: torch.Tensor
     post_operator_norm: torch.Tensor
@@ -1674,13 +1840,14 @@ class _ConvLayerWeights:
     in_proj: FusedLinearWeight       # (6144, 2048) standard or interleaved bcx
     conv_weight: torch.Tensor        # (2048, 7) BF16
     out_proj: FusedLinearWeight      # (2048, 2048)
-    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane layers (saves 540 MB VRAM!)
-    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane layers
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane/w3 layers
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane/w3 layers
     in_proj_interleaved: bool = False
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
     cascaded_mlp: Optional[_CascadedMLPWeights] = None
     bitplane_mlp: Optional[_BitplaneMLPWeights] = None
+    w3_cascaded_mlp: Optional[_W3CascadedMLPWeights] = None
 
 
 @dataclass
@@ -1694,12 +1861,13 @@ class _AttnLayerWeights:
     o_proj: FusedLinearWeight        # (2048, 2048)
     q_norm: torch.Tensor             # (128,)
     k_norm: torch.Tensor             # (128,)
-    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane layers
-    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane layers
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane/w3 layers
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane/w3 layers
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
     cascaded_mlp: Optional[_CascadedMLPWeights] = None
     bitplane_mlp: Optional[_BitplaneMLPWeights] = None
+    w3_cascaded_mlp: Optional[_W3CascadedMLPWeights] = None
 
 
 @dataclass
@@ -1952,6 +2120,8 @@ class PolyInferEngine:
         "alien_v6_bitplane_w4a8",
         "alien_v6_hybrid_cascaded",
         "alien_v6_w4a8_spec",
+        "alien_v7_w3_cascaded",
+        "alien_v7_w3_full_cached",
     )
 
     def __init__(
@@ -1976,6 +2146,8 @@ class PolyInferEngine:
             raise ValueError(f"Unsupported mode: {mode}. Valid: {self.VALID_MODES}")
 
         self.mode = mode
+        self.is_v7_w3 = mode in ("alien_v7_w3_cascaded", "alien_v7_w3_full_cached")
+        self.is_v7_w3_full = mode == "alien_v7_w3_full_cached"
         self.is_v6 = mode in ("alien_v6_bitplane_w4a8", "alien_v6_hybrid_cascaded", "alien_v6_w4a8_spec")
         self.is_bitplane = mode == "alien_v6_bitplane_w4a8"
         self.is_hybrid_cascaded = mode == "alien_v6_hybrid_cascaded"
@@ -1992,6 +2164,8 @@ class PolyInferEngine:
             "alien_v6_bitplane_w4a8",
             "alien_v6_hybrid_cascaded",
             "alien_v6_w4a8_spec",
+            "alien_v7_w3_cascaded",
+            "alien_v7_w3_full_cached",
         )
         self.is_e8p_sparse = mode == "alien_e8p_sparse"
         self.is_cascaded = mode in (
@@ -2001,7 +2175,7 @@ class PolyInferEngine:
             "alien_v6_hybrid_cascaded",
         )
         self.is_w4a16 = mode != "bf16_megakernel"
-        self.use_int8_kv = self.is_v6 if use_int8_kv is None else bool(use_int8_kv)
+        self.use_int8_kv = (self.is_v6 or self.is_v7_w3) if use_int8_kv is None else bool(use_int8_kv)
         self.target_keep_frac = float(target_keep_frac)
         self.draft_target_layers = int(draft_target_layers)
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
@@ -2038,7 +2212,7 @@ class PolyInferEngine:
         self._casc_x_norm: Optional[torch.Tensor] = None
         self._next_op_norm_buf: Optional[torch.Tensor] = None
         self._bp_msb_partial: Optional[torch.Tensor] = None
-        if self.is_cascaded or self.is_bitplane:
+        if self.is_cascaded or self.is_bitplane or self.is_v7_w3:
             self._casc_active_count = torch.zeros((1,), device=self.device, dtype=torch.int32)
             self._casc_active_ids = torch.zeros((7680,), device=self.device, dtype=torch.int32)
             self._casc_active_silu = torch.zeros((7680,), device=self.device, dtype=self.dtype)
@@ -2210,24 +2384,58 @@ class PolyInferEngine:
                     and self.kb._has_bp_w1_msb
                     and self.kb._has_bp_w1_lsb_w3
                 )
+                use_w3_cascaded_layer = (
+                    self.is_v7_w3
+                    and is_inner
+                    and self.kb._has_pack_w3
+                    and self.kb._has_pack_w2t_w3
+                    and self.kb._has_casc_w1_w3
+                    and self.kb._has_casc_w3_w3
+                    and self.kb._has_casc_w2t_w3
+                )
+                use_w3_proj = self.is_v7_w3_full and self.kb._has_pack_w3 and self.kb._has_w3_gemv
 
                 op_norm = get_t(f"{p}.operator_norm.weight")
                 post_op_norm = get_t(f"{p}.post_operator_norm.weight")
                 ffn_norm = get_t(f"{p}.ffn_norm.weight")
                 post_ffn_norm = get_t(f"{p}.post_ffn_norm.weight")
 
-                # Load MLP weights; on cascaded/bitplane inner layers 1..22, drop dense w13 & w2 to save ~540 MB VRAM!
+                # Load MLP weights; on cascaded/bitplane/w3 inner layers 1..22, drop dense w13 & w2 to save ~540 MB VRAM!
                 w1 = get_t(f"{p}.feed_forward.w1.weight")
                 w3 = get_t(f"{p}.feed_forward.w3.weight")
                 w2_bf16 = get_t(f"{p}.feed_forward.w2.weight")
 
                 cascaded_mlp: Optional[_CascadedMLPWeights] = None
                 bitplane_mlp: Optional[_BitplaneMLPWeights] = None
+                w3_cascaded_mlp: Optional[_W3CascadedMLPWeights] = None
                 w13_e8p: Optional[_E8PWeights] = None
                 w13: Optional[FusedLinearWeight] = None
                 w2: Optional[FusedLinearWeight] = None
 
-                if use_bitplane_layer:
+                if use_w3_cascaded_layer:
+                    if self.is_v7_w3_full and self.kb._has_permute_hot:
+                        # Instant zero-pass hotness prior (W1 row L2 norm * W2 col L2 norm) packs hot neurons at rows 0..1023!
+                        hot_prior = w1.float().norm(dim=1) * w2_bf16.float().norm(dim=0)
+                        w1, w3, w2_bf16, _ = self.kb.quant.permute_mlp_hot_neurons(w1, w3, w2_bf16, hot_prior)
+                    w1_qlo, w1_qhi, w1_sc, w1_zr = self.kb.quant.pack_w3_splitplane_g64(w1, group_size=64)
+                    w3_qlo, w3_qhi, w3_sc, w3_zr = self.kb.quant.pack_w3_splitplane_g64(w3, group_size=64)
+                    w2t_qlo, w2t_qhi, w2t_sc, w2t_zr = self.kb.quant.pack_w2_t_w3_splitplane_g64(w2_bf16, group_size=64)
+                    w3_cascaded_mlp = _W3CascadedMLPWeights(
+                        w1_qlo=w1_qlo,
+                        w1_qhi=w1_qhi,
+                        w1_sc=w1_sc,
+                        w1_zr=w1_zr,
+                        w3_qlo=w3_qlo,
+                        w3_qhi=w3_qhi,
+                        w3_sc=w3_sc,
+                        w3_zr=w3_zr,
+                        w2t_qlo=w2t_qlo,
+                        w2t_qhi=w2t_qhi,
+                        w2t_sc=w2t_sc,
+                        w2t_zr=w2t_zr,
+                    )
+                    del w1, w3, w2_bf16
+                elif use_bitplane_layer:
                     w1_hi, w1_lo, w1_sc, w1_zr = self.kb.quant.pack_bitplane_w1_int4(w1)
                     w3_qw, w3_sc, w3_zr = self.kb.pack_int4(w3)
                     w2t_qw, w2t_sc, w2t_zr = self.kb.quant.pack_w2_transposed_int4(w2_bf16)
@@ -2293,6 +2501,13 @@ class PolyInferEngine:
                             in_proj_bf16, self.is_w4a16, self.kb, use_hadamard=False
                         )
 
+                    out_proj_w = (
+                        FusedLinearWeight.from_bf16_w3(out_proj_bf16, self.kb)
+                        if use_w3_proj
+                        else FusedLinearWeight.from_bf16(
+                            out_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                        )
+                    )
                     layer = _ConvLayerWeights(
                         operator_norm=op_norm,
                         post_operator_norm=post_op_norm,
@@ -2300,9 +2515,7 @@ class PolyInferEngine:
                         post_ffn_norm=post_ffn_norm,
                         in_proj=in_proj_w,
                         conv_weight=conv_w,
-                        out_proj=FusedLinearWeight.from_bf16(
-                            out_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
-                        ),
+                        out_proj=out_proj_w,
                         w13=w13,
                         w2=w2,
                         in_proj_interleaved=use_fused_conv,
@@ -2310,6 +2523,7 @@ class PolyInferEngine:
                         use_sparse_w2=use_sparse_w2_layer,
                         cascaded_mlp=cascaded_mlp,
                         bitplane_mlp=bitplane_mlp,
+                        w3_cascaded_mlp=w3_cascaded_mlp,
                     )
                     del in_proj_bf16, out_proj_bf16
                 else:
@@ -2324,16 +2538,26 @@ class PolyInferEngine:
                     q_norm = get_t(f"{p}.self_attn.q_norm.weight")
                     k_norm = get_t(f"{p}.self_attn.k_norm.weight")
 
+                    qkvg_w = (
+                        FusedLinearWeight.from_bf16_w3(qkvg_bf16, self.kb)
+                        if use_w3_proj
+                        else FusedLinearWeight.from_bf16(qkvg_bf16, self.is_w4a16, self.kb, use_hadamard=False)
+                    )
+                    o_proj_w = (
+                        FusedLinearWeight.from_bf16_w3(o_proj_bf16, self.kb)
+                        if use_w3_proj
+                        else FusedLinearWeight.from_bf16(
+                            o_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                        )
+                    )
                     layer = _AttnLayerWeights(
                         layer_type=ltype,
                         operator_norm=op_norm,
                         post_operator_norm=post_op_norm,
                         ffn_norm=ffn_norm,
                         post_ffn_norm=post_ffn_norm,
-                        qkvg=FusedLinearWeight.from_bf16(qkvg_bf16, self.is_w4a16, self.kb, use_hadamard=False),
-                        o_proj=FusedLinearWeight.from_bf16(
-                            o_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
-                        ),
+                        qkvg=qkvg_w,
+                        o_proj=o_proj_w,
                         q_norm=q_norm,
                         k_norm=k_norm,
                         w13=w13,
@@ -2342,6 +2566,7 @@ class PolyInferEngine:
                         use_sparse_w2=use_sparse_w2_layer,
                         cascaded_mlp=cascaded_mlp,
                         bitplane_mlp=bitplane_mlp,
+                        w3_cascaded_mlp=w3_cascaded_mlp,
                     )
                     del qkvg_bf16, o_proj_bf16
 
@@ -2620,7 +2845,22 @@ class PolyInferEngine:
 
             # FFN: pre-norm -> fused w13 -> fused SwiGLU -> w2 -> post-norm + residual
             ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-            if layer.w13 is None and layer.bitplane_mlp is not None:
+            if layer.w13 is None and layer.w3_cascaded_mlp is not None:
+                # Zero-redundant-VRAM prefill using W3A16 split-plane W1, W3, and W2_T
+                wm = layer.w3_cascaded_mlp
+                w1_bf16 = self.kb.dequant_w3(wm.w1_qlo, wm.w1_qhi, wm.w1_sc, wm.w1_zr)
+                gate = F.linear(ffn_in, w1_bf16)
+                if collect_gate_samples is not None:
+                    collect_gate_samples[layer_idx] = F.silu(gate.float()).detach()
+                del w1_bf16
+                w3_bf16 = self.kb.dequant_w3(wm.w3_qlo, wm.w3_qhi, wm.w3_sc, wm.w3_zr)
+                up = F.linear(ffn_in, w3_bf16)
+                del w3_bf16
+                swiglu_out = self.kb.swiglu(torch.cat([gate, up], dim=-1), use_poly=self.use_poly_swiglu)
+                w2t_bf16 = self.kb.dequant_w3(wm.w2t_qlo, wm.w2t_qhi, wm.w2t_sc, wm.w2t_zr)
+                ffn_out = torch.matmul(swiglu_out, w2t_bf16)
+                del w2t_bf16
+            elif layer.w13 is None and layer.bitplane_mlp is not None:
                 # Zero-redundant-VRAM prefill using bitplane W1 (reconstructed from hi+lo), W3, and W2_T via shared scratch
                 bm = layer.bitplane_mlp
                 inter = bm.w3_qw.shape[0]
@@ -2786,8 +3026,8 @@ class PolyInferEngine:
         use_w4a8 = self.is_w4a8 and bsz <= 8 and self.kb._has_rmsnorm_q8 and self.kb._has_w4a8_gemv
         use_w5a_epilogue = (
             bsz == 1
-            and (self.is_cascaded or self.is_bitplane)
-            and self.kb._has_casc_w2t_fused_epilogue
+            and (self.is_cascaded or self.is_bitplane or self.is_v7_w3)
+            and (self.kb._has_casc_w2t_fused_epilogue or self.kb._has_casc_w2t_w3)
             and self.kb._casc_w1_takes_reset_count
         )
         if use_w5a_epilogue and self._casc_active_count is not None:
@@ -2883,7 +3123,8 @@ class PolyInferEngine:
 
             # Sandwich post-operator norm + residual (+ optional fused pre-FFN norm on non-M2/non-cascaded path)
             ffn_needs_separate_norm = (
-                not (bsz == 1 and layer.bitplane_mlp is not None)
+                not (bsz == 1 and layer.w3_cascaded_mlp is not None)
+                and not (bsz == 1 and layer.bitplane_mlp is not None)
                 and not (bsz == 1 and layer.cascaded_mlp is not None)
                 and not (bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn)
                 and not (use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard)
@@ -2896,8 +3137,59 @@ class PolyInferEngine:
             else:
                 h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            # FFN: Wave 6 BitPlane W4A8 -> Wave 4/5A Cascaded -> Wave 3 E8P -> Moonshot M2 -> standard fused
-            if bsz == 1 and layer.bitplane_mlp is not None:
+            # FFN: Wave 7 W3A16 Cascaded -> Wave 6 BitPlane W4A8 -> Wave 4/5A Cascaded -> Wave 3 E8P -> M2
+            if bsz == 1 and layer.w3_cascaded_mlp is not None:
+                wm = layer.w3_cascaded_mlp
+                gate_tau = self.layer_gate_thresh[layer_idx] if self._bitplane_calibrated else self.cascaded_gate_thresh
+                self.kb.cascaded_gate_w1_compact_w3a16(
+                    h,
+                    layer.ffn_norm,
+                    wm.w1_qlo,
+                    wm.w1_qhi,
+                    wm.w1_sc,
+                    wm.w1_zr,
+                    gate_tau,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
+                    eps=eps,
+                    use_poly=self.use_poly_swiglu,
+                    x_norm_out=self._casc_x_norm,
+                    reset_count=False,
+                )
+                self.kb.conditional_w3_mul_w3a16(
+                    self._casc_x_norm,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
+                    wm.w3_qlo,
+                    wm.w3_qhi,
+                    wm.w3_sc,
+                    wm.w3_zr,
+                    active_act=self._casc_active_act,
+                )
+                next_op_norm = (
+                    self.layers[layer_idx + 1].operator_norm if (layer_idx + 1 < num_layers) else None
+                )
+                h = self.kb.ktransposed_sparse_w2_sandwich_residual_w3a16(
+                    self._casc_active_ids,
+                    self._casc_active_act,
+                    self._casc_active_count,
+                    wm.w2t_qlo,
+                    wm.w2t_qhi,
+                    wm.w2t_sc,
+                    wm.w2t_zr,
+                    residual=h,
+                    post_norm_w=layer.post_ffn_norm,
+                    eps=eps,
+                    next_norm_w=next_op_norm,
+                    x_next_norm_out=self._next_op_norm_buf if next_op_norm is not None else None,
+                    self_reset_count=True,
+                )
+                if next_op_norm is not None:
+                    precomputed_op_norm = self._next_op_norm_buf
+                continue
+            elif bsz == 1 and layer.bitplane_mlp is not None:
                 bm = layer.bitplane_mlp
                 xq, xs, xsum = self.kb.rmsnorm_quant_int8_g128(
                     h,

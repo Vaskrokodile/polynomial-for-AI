@@ -4348,6 +4348,512 @@ extern "C" __global__ void advance_b1_decode_state_gpu_kernel(
     int so = sp - sb * block_size;
     sliding_slot_mapping[0] = sliding_block_table[sb] * block_size + so;
 }
+
+// ============================================================================
+// 21. Experiment 2: 3-Bit Split-Plane (W3A16, group_size=64) Megakernels
+//     q_lo: (R, K//16) int32 (16x 2-bit LSBs per uint32)
+//     q_hi: (R, K//32) int32 (32x 1-bit MSBs per uint32)
+//     scales, zeros: (R, K//64) BF16
+//     w = scale * ((lo2 | (hi1 << 2)) - zero) = scale * ((q3 - 4) + (4 - zero))
+// ============================================================================
+__device__ __forceinline__ unsigned int dot_word16_w3_h2(
+    unsigned int lo_w,
+    unsigned int hi_16,
+    uint4 xh0,
+    uint4 xh1,
+    unsigned int acc_h2
+) {
+    const unsigned int MASK_LO = 0x00030003u;
+    const unsigned int MASK_HI = 0x00040004u;
+    const unsigned int BIAS    = 0x64006400u;
+    const unsigned int BIAS_M4 = 0x64046404u;
+    unsigned int hi_p = ((hi_16 & 0x00FFu) << 2) | ((hi_16 & 0xFF00u) << 10);
+
+    unsigned int t, h, q;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w),       "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p),       "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.x), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 2),  "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 1),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.y), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 4),  "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 2),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.z), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 6),  "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 3),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.w), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 8),  "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 4),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.x), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 10), "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 5),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.y), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 12), "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 6),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.z), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_w >> 14), "r"(MASK_LO), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> 7),  "r"(MASK_HI), "r"(t));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.w), "r"(acc_h2));
+    return acc_h2;
+}
+
+__device__ __forceinline__ void stage_x_w3_k2048_smem(
+    const float nf[8],
+    int tid,
+    uint4 sm_x[8][32],
+    float sm_sx[32]
+) {
+    int chunk16 = tid >> 1;
+    int g = chunk16 >> 2;
+    int c = chunk16 & 3;
+    int half = tid & 1;
+
+    float s0 = half ? nf[0] : nf[4];
+    float s1 = half ? nf[1] : nf[5];
+    float s2 = half ? nf[2] : nf[6];
+    float s3 = half ? nf[3] : nf[7];
+
+    float r0 = __shfl_xor_sync(0xffffffffu, s0, 1);
+    float r1 = __shfl_xor_sync(0xffffffffu, s1, 1);
+    float r2 = __shfl_xor_sync(0xffffffffu, s2, 1);
+    float r3 = __shfl_xor_sync(0xffffffffu, s3, 1);
+
+    if (half == 0) {
+        sm_x[c * 2 + 0][g] = make_uint4(
+            pack_f32_to_h2(nf[0], r0), pack_f32_to_h2(nf[1], r1),
+            pack_f32_to_h2(nf[2], r2), pack_f32_to_h2(nf[3], r3)
+        );
+    } else {
+        sm_x[c * 2 + 1][g] = make_uint4(
+            pack_f32_to_h2(r0, nf[4]), pack_f32_to_h2(r1, nf[5]),
+            pack_f32_to_h2(r2, nf[6]), pack_f32_to_h2(r3, nf[7])
+        );
+    }
+
+    float sx = ((nf[0] + nf[1]) + (nf[2] + nf[3])) + ((nf[4] + nf[5]) + (nf[6] + nf[7]));
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 4);
+    if ((tid & 7) == 0) sm_sx[tid >> 3] = sx;
+}
+
+// Kernel 1 (W3A16): RMSNorm(x) -> 3-bit W1 GEMV -> (Poly)SiLU -> atomic compact active neurons
+extern "C" __global__ void cascaded_gate_w1_compact_w3a16_kernel(
+    const unsigned short* __restrict__ x,            // (1, 2048) BF16
+    const unsigned short* __restrict__ norm_w,       // (2048,) BF16
+    const unsigned int* __restrict__ w1_lo,          // (inter, 128) int32
+    const unsigned int* __restrict__ w1_hi,          // (inter, 64) int32
+    const unsigned short* __restrict__ scales_w1,    // (inter, 32) BF16
+    const unsigned short* __restrict__ zeros_w1,     // (inter, 32) BF16
+    int* __restrict__ active_ids,                    // (inter,) int32
+    unsigned short* __restrict__ active_silu,        // (inter,) BF16
+    int* __restrict__ active_count,                  // (1,) int32
+    unsigned short* __restrict__ x_norm_out,         // optional (1, 2048) BF16 (may be NULL)
+    int inter,
+    float eps,
+    float gate_thresh,
+    int use_poly
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_red[8];
+    __shared__ uint4 sm_x[8][32];
+    __shared__ float sm_sx[32];
+
+    const uint4* xv = (const uint4*)x;
+    const uint4* nw = (const uint4*)norm_w;
+    float xf[8];
+    unpack_uint4_bf16(xv[tid], xf);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem_red[warp_id] = ss;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < 8) ? smem_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem_red[0] = rsqrtf(val / 2048.0f + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem_red[0];
+
+    float wf[8], nf[8];
+    unpack_uint4_bf16(nw[tid], wf);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) nf[j] = xf[j] * inv_rms * wf[j];
+
+    if (blockIdx.x == 0 && x_norm_out != 0) {
+        ((uint4*)x_norm_out)[tid] = pack_uint4_bf16(nf);
+    }
+
+    stage_x_w3_k2048_smem(nf, tid, sm_x, sm_sx);
+    __syncthreads();
+
+    int rows_per_blk = (inter + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > inter) r1 = inter;
+
+    float sx_l = sm_sx[lane];
+
+    int n = r0 + warp_id;
+    if (n < r1) {
+        const uint4* lo_row = (const uint4*)(w1_lo + (long long)n * 128);
+        const uint2* hi_row = (const uint2*)(w1_hi + (long long)n * 64);
+        uint4 lo_cur = __ldg(lo_row + lane);
+        uint2 hi_cur = __ldg(hi_row + lane);
+        float s_cur = bf16_to_f32(__ldg(scales_w1 + (long long)n * 32 + lane));
+        float z_cur = bf16_to_f32(__ldg(zeros_w1  + (long long)n * 32 + lane));
+
+        for (; n < r1; n += 8) {
+            int n_nxt = n + 8;
+            uint4 lo_nxt; uint2 hi_nxt;
+            float s_nxt = 0.0f, z_nxt = 0.0f;
+            if (n_nxt < r1) {
+                lo_nxt = __ldg((const uint4*)(w1_lo + (long long)n_nxt * 128) + lane);
+                hi_nxt = __ldg((const uint2*)(w1_hi + (long long)n_nxt * 64)  + lane);
+                s_nxt = bf16_to_f32(__ldg(scales_w1 + (long long)n_nxt * 32 + lane));
+                z_nxt = bf16_to_f32(__ldg(zeros_w1  + (long long)n_nxt * 32 + lane));
+            }
+
+            unsigned int ah0 = 0u, ah1 = 0u;
+            ah0 = dot_word16_w3_h2(lo_cur.x, hi_cur.x & 0xFFFFu, sm_x[0][lane], sm_x[1][lane], ah0);
+            ah0 = dot_word16_w3_h2(lo_cur.y, hi_cur.x >> 16,     sm_x[2][lane], sm_x[3][lane], ah0);
+            ah1 = dot_word16_w3_h2(lo_cur.z, hi_cur.y & 0xFFFFu, sm_x[4][lane], sm_x[5][lane], ah1);
+            ah1 = dot_word16_w3_h2(lo_cur.w, hi_cur.y >> 16,     sm_x[6][lane], sm_x[7][lane], ah1);
+
+            float g_val = s_cur * fmaf(4.0f - z_cur, sx_l, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1));
+            g_val = warp_reduce_sum(g_val);
+            if (lane == 0) {
+                float s_val = use_poly ? poly_silu(g_val) : exact_silu(g_val);
+                if (fabsf(s_val) >= gate_thresh) {
+                    int idx = atomicAdd(active_count, 1);
+                    active_ids[idx] = n;
+                    active_silu[idx] = f32_to_bf16(s_val);
+                }
+            }
+            lo_cur = lo_nxt; hi_cur = hi_nxt; s_cur = s_nxt; z_cur = z_nxt;
+        }
+    }
+}
+
+// Kernel 2 (W3A16): Conditional 3-bit W3 GEMV ONLY on active_ids[0 .. *active_count - 1]!
+extern "C" __global__ void conditional_w3_mul_w3a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const int* __restrict__ active_ids,              // (inter,) int32
+    const unsigned short* __restrict__ active_silu,  // (inter,) BF16
+    const int* __restrict__ active_count,            // (1,) int32
+    const unsigned int* __restrict__ w3_lo,          // (inter, 128) int32
+    const unsigned int* __restrict__ w3_hi,          // (inter, 64) int32
+    const unsigned short* __restrict__ scales_w3,    // (inter, 32) BF16
+    const unsigned short* __restrict__ zeros_w3,     // (inter, 32) BF16
+    unsigned short* __restrict__ active_act          // (inter,) BF16
+) {
+    int count = active_count[0];
+    if (count <= 0) return;
+
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_global = blockIdx.x * 8 + warp_id;
+    int total_warps = gridDim.x * 8;
+
+    __shared__ uint4 sm_x[8][32];
+    __shared__ float sm_sx[32];
+
+    float xf[8];
+    unpack_uint4_bf16(((const uint4*)x_norm)[tid], xf);
+    stage_x_w3_k2048_smem(xf, tid, sm_x, sm_sx);
+    __syncthreads();
+
+    if (warp_global >= count) return;
+
+    float sx_l = sm_sx[lane];
+
+    int j = warp_global;
+    int n_cur = active_ids[j];
+    uint4 lo_cur = __ldg((const uint4*)(w3_lo + (long long)n_cur * 128) + lane);
+    uint2 hi_cur = __ldg((const uint2*)(w3_hi + (long long)n_cur * 64)  + lane);
+    float s_cur = bf16_to_f32(__ldg(scales_w3 + (long long)n_cur * 32 + lane));
+    float z_cur = bf16_to_f32(__ldg(zeros_w3  + (long long)n_cur * 32 + lane));
+
+    for (; j < count; j += total_warps) {
+        int j_nxt = j + total_warps;
+        uint4 lo_nxt; uint2 hi_nxt;
+        float s_nxt = 0.0f, z_nxt = 0.0f;
+        if (j_nxt < count) {
+            int n_nxt = active_ids[j_nxt];
+            lo_nxt = __ldg((const uint4*)(w3_lo + (long long)n_nxt * 128) + lane);
+            hi_nxt = __ldg((const uint2*)(w3_hi + (long long)n_nxt * 64)  + lane);
+            s_nxt = bf16_to_f32(__ldg(scales_w3 + (long long)n_nxt * 32 + lane));
+            z_nxt = bf16_to_f32(__ldg(zeros_w3  + (long long)n_nxt * 32 + lane));
+        }
+
+        unsigned int ah0 = 0u, ah1 = 0u;
+        ah0 = dot_word16_w3_h2(lo_cur.x, hi_cur.x & 0xFFFFu, sm_x[0][lane], sm_x[1][lane], ah0);
+        ah0 = dot_word16_w3_h2(lo_cur.y, hi_cur.x >> 16,     sm_x[2][lane], sm_x[3][lane], ah0);
+        ah1 = dot_word16_w3_h2(lo_cur.z, hi_cur.y & 0xFFFFu, sm_x[4][lane], sm_x[5][lane], ah1);
+        ah1 = dot_word16_w3_h2(lo_cur.w, hi_cur.y >> 16,     sm_x[6][lane], sm_x[7][lane], ah1);
+
+        float u_val = s_cur * fmaf(4.0f - z_cur, sx_l, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1));
+        u_val = warp_reduce_sum(u_val);
+        if (lane == 0) {
+            active_act[j] = f32_to_bf16(bf16_to_f32(active_silu[j]) * u_val);
+        }
+        lo_cur = lo_nxt; hi_cur = hi_nxt; s_cur = s_nxt; z_cur = z_nxt;
+    }
+}
+
+// Kernel 3 Stage 1 (W3A16): K-Transposed 100%-Coalesced Sparse 3-Bit W2_T GEMV!
+// Grid=(4, 14) = 56 blocks (2 blocks/SM on 28 SMs), block=(256,) = 8 warps/block.
+// Each blockIdx.x (0..3) owns 512 output channels = 32 lo uint32s (128B full L1 cache line/warp!),
+// 16 hi uint32s (64B), 8 scales/zeros (16B). Each lane owns 16 channels = 1 full lo_word (ZERO lo_p repack!).
+extern "C" __global__ void ktransposed_sparse_w2_stage1_w3a16_kernel(
+    const int* __restrict__ active_ids,              // (inter,) int32
+    const unsigned short* __restrict__ active_act,   // (inter,) BF16
+    const int* __restrict__ active_count,            // (1,) int32
+    const unsigned int* __restrict__ w2_t_lo,        // (inter, 128) int32
+    const unsigned int* __restrict__ w2_t_hi,        // (inter, 64) int32
+    const unsigned short* __restrict__ scales_w2_t,  // (inter, 32) BF16
+    const unsigned short* __restrict__ zeros_w2_t,   // (inter, 32) BF16
+    float* __restrict__ partial_out                  // (14, 2048) FP32
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int bx = blockIdx.x;       // 0..3 -> owns outputs [bx*512 .. bx*512+511]
+    int by = blockIdx.y;       // 0..13 -> Split-K partition
+
+    int count = active_count[0];
+    int lo_col = bx * 32 + lane;          // 0..127 (32 consecutive uint32s = 128B!)
+    int hi_col = lo_col >> 1;             // 0..63
+    int grp_col = lo_col >> 2;            // 0..31
+    int hi_shift = (lo_col & 1) ? 16 : 0;
+
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    float bias_sum = 0.0f;
+
+    const unsigned int MASK_LO = 0x00030003u;
+    const unsigned int MASK_HI = 0x00040004u;
+    const unsigned int BIAS    = 0x64006400u;
+    const unsigned int BIAS_M4 = 0x64046404u;
+
+    int j_start = by * 8 + warp_id;
+    int j_stride = gridDim.y * 8;
+
+    if (j_start < count) {
+        int k_cur = active_ids[j_start];
+        float a_cur = bf16_to_f32(active_act[j_start]);
+        unsigned int lo_cur = __ldg(w2_t_lo + (long long)k_cur * 128 + lo_col);
+        unsigned int hi_cur = __ldg(w2_t_hi + (long long)k_cur * 64  + hi_col);
+        float s_cur = bf16_to_f32(__ldg(scales_w2_t + (long long)k_cur * 32 + grp_col));
+        float z_cur = bf16_to_f32(__ldg(zeros_w2_t  + (long long)k_cur * 32 + grp_col));
+
+        for (int j = j_start; j < count; j += j_stride) {
+            int j_nxt = j + j_stride;
+            unsigned int lo_nxt = 0u, hi_nxt = 0u;
+            float a_nxt = 0.0f, s_nxt = 0.0f, z_nxt = 0.0f;
+            if (j_nxt < count) {
+                int k_nxt = active_ids[j_nxt];
+                a_nxt = bf16_to_f32(active_act[j_nxt]);
+                lo_nxt = __ldg(w2_t_lo + (long long)k_nxt * 128 + lo_col);
+                hi_nxt = __ldg(w2_t_hi + (long long)k_nxt * 64  + hi_col);
+                s_nxt = bf16_to_f32(__ldg(scales_w2_t + (long long)k_nxt * 32 + grp_col));
+                z_nxt = bf16_to_f32(__ldg(zeros_w2_t  + (long long)k_nxt * 32 + grp_col));
+            }
+
+            float a_s = a_cur * s_cur;
+            bias_sum = fmaf(a_s, 4.0f - z_cur, bias_sum);
+
+            unsigned int hi16 = (hi_cur >> hi_shift) & 0xFFFFu;
+            unsigned int hi_p = ((hi16 & 0x00FFu) << 2) | ((hi16 & 0xFF00u) << 10);
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                unsigned int t, h, q;
+                asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(lo_cur >> (k * 2)), "r"(MASK_LO), "r"(BIAS));
+                asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(hi_p >> k),         "r"(MASK_HI), "r"(t));
+                asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M4));
+                float f_lo, f_hi;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(f_lo) : "h"((unsigned short)(q & 0xFFFFu)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(f_hi) : "h"((unsigned short)(q >> 16)));
+                acc[k]     = fmaf(a_s, f_lo, acc[k]);
+                acc[k + 8] = fmaf(a_s, f_hi, acc[k + 8]);
+            }
+
+            lo_cur = lo_nxt; hi_cur = hi_nxt; a_cur = a_nxt; s_cur = s_nxt; z_cur = z_nxt;
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] += bias_sum;
+
+    __shared__ float sm_out[8][512];
+    int d0 = lane * 16;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) sm_out[warp_id][d0 + i] = acc[i];
+    __syncthreads();
+
+    float sum0 = ((sm_out[0][tid] + sm_out[1][tid]) + (sm_out[2][tid] + sm_out[3][tid])) +
+                 ((sm_out[4][tid] + sm_out[5][tid]) + (sm_out[6][tid] + sm_out[7][tid]));
+    float sum1 = ((sm_out[0][tid + 256] + sm_out[1][tid + 256]) + (sm_out[2][tid + 256] + sm_out[3][tid + 256])) +
+                 ((sm_out[4][tid + 256] + sm_out[5][tid + 256]) + (sm_out[6][tid + 256] + sm_out[7][tid + 256]));
+    partial_out[(long long)by * 2048 + bx * 512 + tid]       = sum0;
+    partial_out[(long long)by * 2048 + bx * 512 + tid + 256] = sum1;
+}
+
+// Kernel 4 (W3A16): Fast 28-SM persistent 3-bit split-plane GEMV for (N, 2048) (any B >= 1)
+extern "C" __global__ void w3a16_splitplane_gemv_k2048_kernel(
+    const unsigned short* __restrict__ x,          // (B, 2048) BF16
+    const unsigned int* __restrict__ q_lo,         // (N, 128) int32
+    const unsigned int* __restrict__ q_hi,         // (N, 64) int32
+    const unsigned short* __restrict__ scales,     // (N, 32) BF16
+    const unsigned short* __restrict__ zeros,      // (N, 32) BF16
+    unsigned short* __restrict__ out,              // (B, N) BF16
+    int N
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+
+    __shared__ uint4 sm_x[8][32];
+    __shared__ float sm_sx[32];
+
+    float xf[8];
+    unpack_uint4_bf16(((const uint4*)(x + (long long)b * 2048))[tid], xf);
+    stage_x_w3_k2048_smem(xf, tid, sm_x, sm_sx);
+    __syncthreads();
+
+    int rows_per_blk = (N + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > N) r1 = N;
+
+    float sx_l = sm_sx[lane];
+
+    int n = r0 + warp_id;
+    if (n < r1) {
+        uint4 lo_cur = __ldg((const uint4*)(q_lo + (long long)n * 128) + lane);
+        uint2 hi_cur = __ldg((const uint2*)(q_hi + (long long)n * 64)  + lane);
+        float s_cur = bf16_to_f32(__ldg(scales + (long long)n * 32 + lane));
+        float z_cur = bf16_to_f32(__ldg(zeros  + (long long)n * 32 + lane));
+
+        for (; n < r1; n += 8) {
+            int n_nxt = n + 8;
+            uint4 lo_nxt; uint2 hi_nxt;
+            float s_nxt = 0.0f, z_nxt = 0.0f;
+            if (n_nxt < r1) {
+                lo_nxt = __ldg((const uint4*)(q_lo + (long long)n_nxt * 128) + lane);
+                hi_nxt = __ldg((const uint2*)(q_hi + (long long)n_nxt * 64)  + lane);
+                s_nxt = bf16_to_f32(__ldg(scales + (long long)n_nxt * 32 + lane));
+                z_nxt = bf16_to_f32(__ldg(zeros  + (long long)n_nxt * 32 + lane));
+            }
+
+            unsigned int ah0 = 0u, ah1 = 0u;
+            ah0 = dot_word16_w3_h2(lo_cur.x, hi_cur.x & 0xFFFFu, sm_x[0][lane], sm_x[1][lane], ah0);
+            ah0 = dot_word16_w3_h2(lo_cur.y, hi_cur.x >> 16,     sm_x[2][lane], sm_x[3][lane], ah0);
+            ah1 = dot_word16_w3_h2(lo_cur.z, hi_cur.y & 0xFFFFu, sm_x[4][lane], sm_x[5][lane], ah1);
+            ah1 = dot_word16_w3_h2(lo_cur.w, hi_cur.y >> 16,     sm_x[6][lane], sm_x[7][lane], ah1);
+
+            float acc = s_cur * fmaf(4.0f - z_cur, sx_l, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1));
+            acc = warp_reduce_sum(acc);
+            if (lane == 0) {
+                out[(long long)b * N + n] = f32_to_bf16(acc);
+            }
+            lo_cur = lo_nxt; hi_cur = hi_nxt; s_cur = s_nxt; z_cur = z_nxt;
+        }
+    }
+}
+
+// Generic K % 64 == 0 3-bit split-plane GEMV fallback
+extern "C" __global__ void w3a16_splitplane_gemv_generic_kernel(
+    const unsigned short* __restrict__ x,          // (B, K) BF16
+    const unsigned int* __restrict__ q_lo,         // (N, K//16) int32
+    const unsigned int* __restrict__ q_hi,         // (N, K//32) int32
+    const unsigned short* __restrict__ scales,     // (N, K//64) BF16
+    const unsigned short* __restrict__ zeros,      // (N, K//64) BF16
+    unsigned short* __restrict__ out,              // (B, N) BF16
+    int N,
+    int K
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+    int num_g = K >> 6;
+
+    int rows_per_blk = (N + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > N) r1 = N;
+
+    const uint4* xv = (const uint4*)(x + (long long)b * K);
+
+    for (int n = r0 + warp_id; n < r1; n += 8) {
+        const uint4* lo_row = (const uint4*)(q_lo + (long long)n * (K >> 4));
+        const uint2* hi_row = (const uint2*)(q_hi + (long long)n * (K >> 5));
+        const unsigned short* sc_row = scales + (long long)n * num_g;
+        const unsigned short* zr_row = zeros  + (long long)n * num_g;
+
+        float acc = 0.0f;
+        for (int g = lane; g < num_g; g += 32) {
+            uint4 lo = __ldg(lo_row + g);
+            uint2 hi = __ldg(hi_row + g);
+            float s = bf16_to_f32(__ldg(sc_row + g));
+            float z = bf16_to_f32(__ldg(zr_row + g));
+
+            unsigned int lo_arr[4] = {lo.x, lo.y, lo.z, lo.w};
+            unsigned int hi_arr[4] = {hi.x & 0xFFFFu, hi.x >> 16, hi.y & 0xFFFFu, hi.y >> 16};
+            unsigned int ah0 = 0u, ah1 = 0u;
+            float sx = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float a0[8], a1[8];
+                unpack_uint4_bf16(xv[g * 8 + c * 2 + 0], a0);
+                unpack_uint4_bf16(xv[g * 8 + c * 2 + 1], a1);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) sx += a0[j] + a1[j];
+                uint4 xh0 = make_uint4(
+                    pack_f32_to_h2(a0[0], a1[0]), pack_f32_to_h2(a0[1], a1[1]),
+                    pack_f32_to_h2(a0[2], a1[2]), pack_f32_to_h2(a0[3], a1[3])
+                );
+                uint4 xh1 = make_uint4(
+                    pack_f32_to_h2(a0[4], a1[4]), pack_f32_to_h2(a0[5], a1[5]),
+                    pack_f32_to_h2(a0[6], a1[6]), pack_f32_to_h2(a0[7], a1[7])
+                );
+                if (c < 2) ah0 = dot_word16_w3_h2(lo_arr[c], hi_arr[c], xh0, xh1, ah0);
+                else       ah1 = dot_word16_w3_h2(lo_arr[c], hi_arr[c], xh0, xh1, ah1);
+            }
+            acc = fmaf(s, fmaf(4.0f - z, sx, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1)), acc);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            out[(long long)b * N + n] = f32_to_bf16(acc);
+        }
+    }
+}
 """
 
 
@@ -5453,6 +5959,180 @@ def advance_b1_decode_state_gpu(
     )
 
 
+def cascaded_gate_w1_compact_w3a16(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    w1_lo: torch.Tensor,
+    w1_hi: torch.Tensor,
+    scales_w1: torch.Tensor,
+    zeros_w1: torch.Tensor,
+    gate_thresh: float,
+    active_ids: torch.Tensor,
+    active_silu: torch.Tensor,
+    active_count: torch.Tensor,
+    eps: float = 1e-5,
+    use_poly: bool = True,
+    x_norm_out: Optional[torch.Tensor] = None,
+    reset_count: bool = True,
+) -> None:
+    """Experiment 2 (W3A16): RMSNorm -> 3-bit Split-Plane W1 GEMV -> (Poly)SiLU -> atomic compact."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    inter = w1_lo.shape[0]
+    mod = _get_module()
+    if reset_count:
+        mod.get_kernel("zero_int32_kernel").launch((1,), (1,), (active_count,))
+
+    xn_arg = x_norm_out if x_norm_out is not None else ctypes.c_uint64(0)
+    k = mod.get_kernel("cascaded_gate_w1_compact_w3a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x,
+            norm_w,
+            w1_lo,
+            w1_hi,
+            scales_w1,
+            zeros_w1,
+            active_ids,
+            active_silu,
+            active_count,
+            xn_arg,
+            inter,
+            float(eps),
+            float(gate_thresh),
+            int(bool(use_poly)),
+        ),
+    )
+
+
+def conditional_w3_mul_w3a16(
+    x_norm: torch.Tensor,
+    active_ids: torch.Tensor,
+    active_silu: torch.Tensor,
+    active_count: torch.Tensor,
+    w3_lo: torch.Tensor,
+    w3_hi: torch.Tensor,
+    scales_w3: torch.Tensor,
+    zeros_w3: torch.Tensor,
+    active_act: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Experiment 2 (W3A16): Conditional 3-bit Split-Plane W3 GEMV ONLY on active_ids[0..count-1]."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    inter = w3_lo.shape[0]
+    if active_act is None:
+        active_act = _get_w4_scratch(x_norm.device, inter)[0]
+    k = _get_module().get_kernel("conditional_w3_mul_w3a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x_norm,
+            active_ids,
+            active_silu,
+            active_count,
+            w3_lo,
+            w3_hi,
+            scales_w3,
+            zeros_w3,
+            active_act,
+        ),
+    )
+    return active_act
+
+
+def ktransposed_sparse_w2_sandwich_residual_w3a16(
+    active_ids: torch.Tensor,
+    active_act: torch.Tensor,
+    active_count: torch.Tensor,
+    w2_t_lo: torch.Tensor,
+    w2_t_hi: torch.Tensor,
+    scales_w2_t: torch.Tensor,
+    zeros_w2_t: torch.Tensor,
+    residual: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    eps: float = 1e-5,
+    next_norm_w: Optional[torch.Tensor] = None,
+    x_next_norm_out: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    self_reset_count: bool = True,
+) -> torch.Tensor:
+    """Experiment 2 (W3A16): K-Transposed Sparse 3-bit W2_T + 1-block fused Sandwich Residual + Next PreNorm + self-reset."""
+    inter = w2_t_lo.shape[0]
+    if out is None:
+        out = torch.empty((1, 2048), device=active_act.device, dtype=torch.bfloat16)
+    partial_out = _get_w4_scratch(active_act.device, inter)[1]
+
+    mod = _get_module()
+    k1 = mod.get_kernel("ktransposed_sparse_w2_stage1_w3a16_kernel")
+    k1.launch(
+        (4, 14),
+        (256,),
+        (
+            active_ids,
+            active_act,
+            active_count,
+            w2_t_lo,
+            w2_t_hi,
+            scales_w2_t,
+            zeros_w2_t,
+            partial_out,
+        ),
+    )
+
+    nw_arg = next_norm_w if (next_norm_w is not None and x_next_norm_out is not None) else ctypes.c_uint64(0)
+    xn_arg = x_next_norm_out if (next_norm_w is not None and x_next_norm_out is not None) else ctypes.c_uint64(0)
+    k2 = mod.get_kernel("ktransposed_sparse_w2_sandwich_epilogue_kernel")
+    k2.launch(
+        (1,),
+        (256,),
+        (
+            partial_out,
+            residual,
+            post_norm_w,
+            nw_arg,
+            out,
+            xn_arg,
+            active_count,
+            14,
+            float(eps),
+            int(bool(self_reset_count)),
+        ),
+    )
+    return out
+
+
+def w3a16_splitplane_gemv_bf16(
+    x: torch.Tensor,
+    q_lo: torch.Tensor,
+    q_hi: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Experiment 2 (W3A16): Fast 28-SM persistent 3-bit split-plane GEMV for (N, K) (optimized for K=2048)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    orig_shape = x.shape[:-1]
+    K = x.shape[-1]
+    B = x.numel() // K
+    N = q_lo.shape[0]
+    if out is None:
+        out = torch.empty((*orig_shape, N), device=x.device, dtype=torch.bfloat16)
+
+    mod = _get_module()
+    grid_x = min(112, (N + 7) // 8)
+    if K == 2048:
+        k = mod.get_kernel("w3a16_splitplane_gemv_k2048_kernel")
+        k.launch((grid_x, B), (256,), (x, q_lo, q_hi, scales, zeros, out, N))
+    else:
+        k = mod.get_kernel("w3a16_splitplane_gemv_generic_kernel")
+        k.launch((grid_x, B), (256,), (x, q_lo, q_hi, scales, zeros, out, N, K))
+    return out
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -5483,5 +6163,9 @@ __all__ = [
     "fused_qk_norm_partial_rope_kv_write_int8",
     "fused_paged_gqa_decode_gated_int8",
     "advance_b1_decode_state_gpu",
+    "cascaded_gate_w1_compact_w3a16",
+    "conditional_w3_mul_w3a16",
+    "ktransposed_sparse_w2_sandwich_residual_w3a16",
+    "w3a16_splitplane_gemv_bf16",
     "pin_l2_window",
 ]
