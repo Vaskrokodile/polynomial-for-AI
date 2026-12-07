@@ -21,6 +21,7 @@ from quant_factor import (
     calibrate_per_layer_gate_thresholds,
     dequant_e8p_2bit,
     dequant_int4_group128,
+    dequant_w3_splitplane_g64,
     estimate_gate_threshold,
     fwht_block_128,
     get_e8p_codebook_256,
@@ -29,7 +30,10 @@ from quant_factor import (
     pack_bitplane_w1_int4,
     pack_fused_qkv_int4,
     pack_int4_group128,
+    pack_w2_t_w3_splitplane_g64,
     pack_w2_transposed_int4,
+    pack_w3_splitplane_g64,
+    permute_mlp_hot_neurons,
     poly_sigmoid,
     poly_silu,
     quantize_e8p_2bit,
@@ -707,6 +711,102 @@ def test_wave6_bitplane_w1_and_gate_calibration(device: torch.device) -> None:
     print("  [PASS] Wave 6 BitPlane W1 (__dp4a) & per-layer gate calibration verified.")
 
 
+def test_exp2_w3_splitplane_and_hot_neuron_permute(device: torch.device) -> None:
+    print("\n=== 11. Exp 2/3: Zero-Cross-Word W3 Split-Plane (g64) & Hot-Neuron Permutation ===")
+    for sym in (
+        "pack_w3_splitplane_g64",
+        "dequant_w3_splitplane_g64",
+        "pack_w2_t_w3_splitplane_g64",
+        "permute_mlp_hot_neurons",
+    ):
+        assert sym in quant_factor.__all__, f"{sym} missing from __all__"
+
+    torch.manual_seed(2027)
+
+    # 11a. Bit-exact integer round-trip on q3 in {0..7} (including bit 31 of q_lo & q_hi)
+    R0, K0 = 128, 256
+    q3_exact = torch.randint(0, 8, (R0, K0 // 64, 64), device=device, dtype=torch.int32)
+    q3_exact[..., 0] = 0
+    q3_exact[..., 1] = 7
+    # Force bit 31 in both q_lo (elem 15 -> value 7 has lo=3) and q_hi (elem 31 -> value 7 has hi=1)
+    q3_exact[..., 15] = 7
+    q3_exact[..., 31] = 7
+    q3_exact = q3_exact.reshape(R0, K0)
+    sc0 = torch.full((R0, K0 // 64), 0.25, device=device, dtype=torch.bfloat16)
+    zr0 = torch.full((R0, K0 // 64), 3.5, device=device, dtype=torch.bfloat16)
+    w0 = (
+        (q3_exact.reshape(R0, K0 // 64, 64).float() - zr0.float().unsqueeze(-1))
+        * sc0.float().unsqueeze(-1)
+    ).reshape(R0, K0)
+
+    q_lo0, q_hi0, sc0_out, zr0_out = pack_w3_splitplane_g64(w0, group_size=64)
+    assert q_lo0.shape == (R0, K0 // 16) and q_lo0.dtype == torch.int32
+    assert q_hi0.shape == (R0, K0 // 32) and q_hi0.dtype == torch.int32
+    assert sc0_out.shape == (R0, K0 // 64) and sc0_out.dtype == torch.bfloat16
+    assert zr0_out.shape == (R0, K0 // 64) and zr0_out.dtype == torch.bfloat16
+
+    # Manual bit-unpack check: q3 = lo2 + (hi1 << 2)
+    shifts_lo = torch.arange(0, 32, 2, device=device, dtype=torch.int32)
+    shifts_hi = torch.arange(0, 32, 1, device=device, dtype=torch.int32)
+    lo2 = ((q_lo0.unsqueeze(-1) >> shifts_lo) & 0x3).reshape(R0, K0)
+    hi1 = ((q_hi0.unsqueeze(-1) >> shifts_hi) & 0x1).reshape(R0, K0)
+    q3_rec = lo2 + (hi1 << 2)
+    int_max_abs = (q3_rec - q3_exact).abs().max().item()
+    assert int_max_abs == 0, f"W3 split-plane integer unpack mismatch: {int_max_abs}"
+
+    w0_rec = dequant_w3_splitplane_g64(q_lo0, q_hi0, sc0_out, zr0_out, group_size=64, out_dtype=torch.float32)
+    grid_max_abs = (w0_rec - w0).abs().max().item()
+    assert grid_max_abs == 0.0, f"W3 split-plane exact-grid dequant mismatch: {grid_max_abs}"
+
+    # 11b. Full (7680, 2048) MLP weight cosine & speed
+    R, K = 7680, 2048
+    W = (torch.randn(R, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    _ = pack_w3_splitplane_g64(W[:256], group_size=64)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    q_lo, q_hi, sc, zr = pack_w3_splitplane_g64(W, group_size=64)
+    torch.cuda.synchronize()
+    pack_ms = (time.perf_counter() - t0) * 1000.0
+
+    W_rec = dequant_w3_splitplane_g64(q_lo, q_hi, sc, zr, group_size=64, out_dtype=torch.float32)
+    cos_w3 = F.cosine_similarity(W_rec.reshape(1, -1), W.float().reshape(1, -1)).item()
+    bpw_payload = (q_lo.numel() * 4 + q_hi.numel() * 4) * 8.0 / (R * K)
+    assert abs(bpw_payload - 3.0) < 1e-6
+    assert cos_w3 >= 0.980, f"W3 g64 cosine too low: {cos_w3:.6f}"
+
+    # 11c. pack_w2_t_w3_splitplane_g64 on (2048, 7680)
+    W2 = (torch.randn(2048, 7680, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    q_lo_w2, q_hi_w2, sc_w2, zr_w2 = pack_w2_t_w3_splitplane_g64(W2, group_size=64)
+    assert q_lo_w2.shape == (7680, 2048 // 16) and q_hi_w2.shape == (7680, 2048 // 32)
+    assert sc_w2.shape == (7680, 2048 // 64) and zr_w2.shape == (7680, 2048 // 64)
+    W2_t_rec = dequant_w3_splitplane_g64(q_lo_w2, q_hi_w2, sc_w2, zr_w2, group_size=64, out_dtype=torch.float32)
+    cos_w2_t = F.cosine_similarity(W2_t_rec.reshape(1, -1), W2.T.float().reshape(1, -1)).item()
+    assert cos_w2_t >= 0.980, f"W2_T W3 g64 cosine too low: {cos_w2_t:.6f}"
+
+    # 11d. permute_mlp_hot_neurons exact SwiGLU invariance
+    w1_f = torch.randn(7680, 2048, device=device, dtype=torch.float32) * 0.02
+    w3_f = torch.randn(7680, 2048, device=device, dtype=torch.float32) * 0.02
+    w2_f = torch.randn(2048, 7680, device=device, dtype=torch.float32) * 0.02
+    freq = torch.randint(0, 10000, (7680,), device=device, dtype=torch.int64)
+
+    w1_p, w3_p, w2_p, perm = permute_mlp_hot_neurons(w1_f, w3_f, w2_f, freq)
+    freq_sorted = freq[perm]
+    assert (freq_sorted[:-1] >= freq_sorted[1:]).all(), "Hot neurons not sorted descending!"
+
+    x = torch.randn(4, 2048, device=device, dtype=torch.float32)
+    y_orig = F.linear(F.silu(F.linear(x, w1_f)) * F.linear(x, w3_f), w2_f)
+    y_perm = F.linear(F.silu(F.linear(x, w1_p)) * F.linear(x, w3_p), w2_p)
+    perm_max_abs = (y_perm - y_orig).abs().max().item()
+    assert perm_max_abs < 1e-4, f"Hot-neuron permutation broke MLP invariance: {perm_max_abs}"
+
+    print(
+        f"  W3 g64 integer round-trip max_abs={int_max_abs:.1f} | grid max_abs={grid_max_abs:.1e} | payload={bpw_payload:.2f} bpw\n"
+        f"  7680x2048 W3 g64 pack={pack_ms:.2f} ms | cos={cos_w3:.6f} (>= 0.980) | W2_T cos={cos_w2_t:.6f}\n"
+        f"  permute_mlp_hot_neurons exact SwiGLU invariance max_abs={perm_max_abs:.2e} (< 1e-4)"
+    )
+    print("  [PASS] Exp 2/3 W3 split-plane (g64) & hot-neuron permutation verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -721,6 +821,7 @@ def main() -> None:
     test_w2_transposed_and_gate_threshold(device)
     test_wave5_fused_qkv_and_layer_skip(device)
     test_wave6_bitplane_w1_and_gate_calibration(device)
+    test_exp2_w3_splitplane_and_hot_neuron_permute(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

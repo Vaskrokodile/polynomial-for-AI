@@ -1673,6 +1673,172 @@ def calibrate_per_layer_gate_thresholds(
     return thresholds
 
 
+# =============================================================================
+# 9. Experiment 2 & 3: Zero-Cross-Word W3 Split-Plane (g64) & Hot-Neuron Permute
+# =============================================================================
+
+
+@torch.no_grad()
+def pack_w3_splitplane_g64(
+    weight: torch.Tensor,
+    group_size: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Asymmetric 3-bit (`q3 in {0..7}`) Zero-Cross-Word Split-Plane Packer (3.00 bpw payload).
+
+    Layout (exact 12 bytes per 32 weights, zero cross-word bit-straddling):
+      - `q_lo`:   torch.int32    `(R, K // 16)` holding 2 LSBs (`q3 & 3`) of 16 consecutive
+                  weights per uint32 (`elem k` at bits `2*k .. 2*k+1`).
+      - `q_hi`:   torch.int32    `(R, K // 32)` holding 1 MSB (`(q3 >> 2) & 1`) of 32 consecutive
+                  weights per uint32 (`elem k` at bit `k`).
+      - `scales`: torch.bfloat16 `(R, K // group_size)`
+      - `zeros`:  torch.bfloat16 `(R, K // group_size)` (`-min / scale`)
+    Exact dequant: `q3 = lo2 + (hi1 << 2); w = (q3.float() - zeros.float()) * scales.float()`.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    R, K = weight.shape
+    if group_size % 32 != 0:
+        raise ValueError(f"group_size must be a multiple of 32, got {group_size}")
+    if K % group_size != 0 or K % 32 != 0:
+        raise ValueError(f"in_features ({K}) must be divisible by group_size ({group_size}) and 32")
+
+    n_groups = K // group_size
+    w_f32 = weight.detach().to(torch.float32).reshape(R, n_groups, group_size)
+
+    w_min = w_f32.amin(dim=-1)
+    w_max = w_f32.amax(dim=-1)
+    span = w_max - w_min
+
+    is_const = span < 1e-8
+    scale_f32 = torch.where(is_const, w_min.abs().clamp_min(1e-6), span / 7.0)
+    zero_f32 = -w_min / scale_f32
+
+    scales = scale_f32.to(torch.bfloat16).contiguous()
+    zeros = zero_f32.to(torch.bfloat16).contiguous()
+
+    inv_scale = 1.0 / scales.float().unsqueeze(-1)
+    zero_b = zeros.float().unsqueeze(-1)
+    q3 = torch.round(w_f32 * inv_scale + zero_b).clamp_(0.0, 7.0).to(torch.int32).reshape(R, K)
+
+    # Low plane: 16 x 2-bit values per int32 (elem k at bits 2*k .. 2*k+1)
+    lo16 = (q3 & 3).reshape(R, K // 16, 16)
+    q_lo = (
+        lo16[..., 0]
+        | (lo16[..., 1] << 2)
+        | (lo16[..., 2] << 4)
+        | (lo16[..., 3] << 6)
+        | (lo16[..., 4] << 8)
+        | (lo16[..., 5] << 10)
+        | (lo16[..., 6] << 12)
+        | (lo16[..., 7] << 14)
+        | (lo16[..., 8] << 16)
+        | (lo16[..., 9] << 18)
+        | (lo16[..., 10] << 20)
+        | (lo16[..., 11] << 22)
+        | (lo16[..., 12] << 24)
+        | (lo16[..., 13] << 26)
+        | (lo16[..., 14] << 28)
+        | (lo16[..., 15] << 30)
+    ).contiguous()
+
+    # High plane: 32 x 1-bit values per int32 (elem k at bit k)
+    hi4x8 = ((q3 >> 2) & 1).reshape(R, K // 32, 4, 8)
+    bytes_4 = (
+        hi4x8[..., 0]
+        | (hi4x8[..., 1] << 1)
+        | (hi4x8[..., 2] << 2)
+        | (hi4x8[..., 3] << 3)
+        | (hi4x8[..., 4] << 4)
+        | (hi4x8[..., 5] << 5)
+        | (hi4x8[..., 6] << 6)
+        | (hi4x8[..., 7] << 7)
+    )
+    q_hi = (
+        bytes_4[..., 0]
+        | (bytes_4[..., 1] << 8)
+        | (bytes_4[..., 2] << 16)
+        | (bytes_4[..., 3] << 24)
+    ).contiguous()
+
+    return q_lo, q_hi, scales, zeros
+
+
+@torch.no_grad()
+def dequant_w3_splitplane_g64(
+    q_lo: torch.Tensor,
+    q_hi: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    group_size: int = 64,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Reference BF16/FP32 dequantizer for `pack_w3_splitplane_g64`."""
+    R, n_lo = q_lo.shape
+    K = n_lo * 16
+    n_groups = K // group_size
+    dev = q_lo.device
+
+    shifts_lo = torch.arange(0, 32, 2, device=dev, dtype=torch.int32)
+    lo = ((q_lo.unsqueeze(-1) >> shifts_lo) & 0x3).reshape(R, K)
+
+    shifts_hi = torch.arange(0, 32, 1, device=dev, dtype=torch.int32)
+    hi = ((q_hi.unsqueeze(-1) >> shifts_hi) & 0x1).reshape(R, K)
+
+    q3 = lo + (hi << 2)
+    w = (
+        q3.reshape(R, n_groups, group_size).to(torch.float32)
+        - zeros.to(torch.float32).unsqueeze(-1)
+    ) * scales.to(torch.float32).unsqueeze(-1)
+    return w.reshape(R, K).to(out_dtype)
+
+
+@torch.no_grad()
+def pack_w2_t_w3_splitplane_g64(
+    weight_w2: torch.Tensor,
+    group_size: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Transpose `W2 (N, K_inter)` -> `W2_T (K_inter, N)` and pack with `pack_w3_splitplane_g64`
+    so active rows stream 100%-coalesced at 3.00 bpw payload.
+    """
+    if weight_w2.ndim != 2:
+        raise ValueError(f"Expected 2D weight_w2 tensor, got shape {tuple(weight_w2.shape)}")
+    w2_t = weight_w2.detach().transpose(0, 1).contiguous()
+    return pack_w3_splitplane_g64(w2_t, group_size=group_size)
+
+
+@torch.no_grad()
+def permute_mlp_hot_neurons(
+    w1: torch.Tensor,
+    w3: torch.Tensor,
+    w2: torch.Tensor,
+    freq_counts: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """100% mathematically lossless MLP neuron permutation sorting by descending `freq_counts`
+    so hot neurons sit contiguously at rows `0..1023` for L2 cache-line packing.
+
+    Preserves `W2 @ (silu(W1 @ x) * (W3 @ x))` identically:
+        `(W2[:, perm]) @ (silu(W1[perm] @ x) * (W3[perm] @ x)) == W2 @ (silu(W1 @ x) * (W3 @ x))`.
+
+    Returns:
+        `(w1_perm, w3_perm, w2_perm, perm)`
+    """
+    if w1.ndim != 2 or w3.ndim != 2 or w2.ndim != 2:
+        raise ValueError("Expected 2D tensors for w1, w3, w2")
+    K_inter = w1.shape[0]
+    if w3.shape[0] != K_inter or w2.shape[1] != K_inter or freq_counts.numel() != K_inter:
+        raise ValueError(
+            f"Intermediate dimension mismatch: w1={w1.shape}, w3={w3.shape}, "
+            f"w2={w2.shape}, freq_counts={tuple(freq_counts.shape)}"
+        )
+    perm = torch.argsort(
+        freq_counts.detach().to(w1.device).reshape(-1), descending=True, stable=True
+    )
+    w1_p = w1.detach()[perm].contiguous()
+    w3_p = w3.detach()[perm].contiguous()
+    w2_p = w2.detach()[:, perm].contiguous()
+    return w1_p, w3_p, w2_p, perm
+
+
 __all__ = [
     "GROUP_SIZE",
     "DEFAULT_SVD_SENSITIVE_NAMES",
@@ -1704,4 +1870,8 @@ __all__ = [
     "select_layer_skip_draft_layers",
     "pack_bitplane_w1_int4",
     "calibrate_per_layer_gate_thresholds",
+    "pack_w3_splitplane_g64",
+    "dequant_w3_splitplane_g64",
+    "pack_w2_t_w3_splitplane_g64",
+    "permute_mlp_hot_neurons",
 ]

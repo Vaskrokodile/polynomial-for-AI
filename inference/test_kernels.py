@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cuda_runtime import pin_l2_window
 from kernels import (
+    advance_b1_decode_state_gpu,
     bitplane_w1_lsb2_refine_w3_dp4a,
     bitplane_w1_msb2_predict_dp4a,
     cascaded_gate_w1_compact_w4a16,
@@ -1357,6 +1358,74 @@ def main() -> None:
     print(f"  {'rmsnorm_quant_int8_g128 B=1 (K=2048)':<48s} | {t_rnq_2048_b1:>10.2f} | {'0-extra-pass':>16s}")
     print(f"  {'Full BitPlane MLP @ 55% sparse (+Sand+NextNorm)':<48s} | {t_bp_mlp_55:>10.2f} | {f'{t_dense/t_bp_mlp_55:.2f}x vs Dense!':>16s}")
     print(f"  {'INT8 Paged GQA vs BF16 Paged GQA (B=4, L=64)':<48s} | {t_gqa_i8:>10.2f} | {f'{t_gqa_bf16/t_gqa_i8:.2f}x vs {t_gqa_bf16:.1f}us':>16s}")
+
+    # ========================================================================
+    # 9. Experiment 1: advance_b1_decode_state_gpu (16-step unrolled CUDAGraph)
+    # ========================================================================
+    print("\n=== 9. Experiment 1: advance_b1_decode_state_gpu (16-Step CUDAGraph) ===")
+    U_steps = 16
+    start_pos_e1 = 248  # crosses sliding_window=256 wraparound!
+    adv_next_tok = torch.tensor([1000], device=dev, dtype=torch.int64)
+    adv_g_tok = torch.tensor([0], device=dev, dtype=torch.int64)
+    adv_out_buf = torch.zeros((U_steps,), device=dev, dtype=torch.int64)
+    adv_pos = torch.tensor([start_pos_e1], device=dev, dtype=torch.int32)
+    adv_sl = torch.tensor([start_pos_e1 + 1], device=dev, dtype=torch.int32)
+    adv_fslot = torch.zeros((1,), device=dev, dtype=torch.int32)
+    adv_sslot = torch.zeros((1,), device=dev, dtype=torch.int32)
+    # Non-trivial physical block tables (128 full blocks -> 2048 positions safe for bench_graph_us)
+    adv_fbt = ((torch.arange(128, device=dev, dtype=torch.int32) + 1) * 10).view(1, 128)
+    adv_sbt = torch.tensor([[5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6]], device=dev, dtype=torch.int32)
+    step_toks = torch.arange(500, 500 + U_steps, device=dev, dtype=torch.int64)
+
+    def run_16_adv_steps() -> None:
+        for s_idx in range(U_steps):
+            adv_next_tok.copy_(step_toks[s_idx : s_idx + 1])
+            advance_b1_decode_state_gpu(
+                adv_next_tok, adv_g_tok, adv_out_buf, adv_pos, adv_sl,
+                adv_fslot, adv_sslot, adv_fbt, adv_sbt, s_idx, block_size=16, sliding_window=256,
+            )
+
+    s_e1 = torch.cuda.Stream()
+    s_e1.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_e1):
+        run_16_adv_steps()
+    torch.cuda.current_stream().wait_stream(s_e1)
+
+    g_e1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_e1):
+        run_16_adv_steps()
+
+    # Reset state cleanly before replay
+    adv_pos.fill_(start_pos_e1)
+    adv_sl.fill_(start_pos_e1 + 1)
+    adv_out_buf.zero_()
+    g_e1.replay()
+    torch.cuda.synchronize()
+
+    exp_pos = start_pos_e1 + U_steps  # 264
+    exp_sl = exp_pos + 1              # 265
+    exp_fslot = int(adv_fbt[0, exp_pos // 16].item()) * 16 + (exp_pos % 16)
+    exp_sp = exp_pos % 256            # 8 (wrapped around 256!)
+    exp_sslot = int(adv_sbt[0, exp_sp // 16].item()) * 16 + (exp_sp % 16)
+
+    assert int(adv_pos.item()) == exp_pos, f"pos mismatch: {adv_pos.item()} vs {exp_pos}"
+    assert int(adv_sl.item()) == exp_sl, f"seq_len mismatch: {adv_sl.item()} vs {exp_sl}"
+    assert int(adv_fslot.item()) == exp_fslot, f"full_slot mismatch: {adv_fslot.item()} vs {exp_fslot}"
+    assert int(adv_sslot.item()) == exp_sslot, f"sliding_slot mismatch: {adv_sslot.item()} vs {exp_sslot}"
+    assert int(adv_g_tok.item()) == int(step_toks[-1].item())
+    assert torch.equal(adv_out_buf, step_toks), f"out_tokens_buf mismatch: {adv_out_buf.tolist()}"
+
+    # Reset pos inside a tiny 1-step timing check (keep pos bounded)
+    adv_pos.fill_(0)
+    t_adv_us = bench_graph_us(
+        lambda: advance_b1_decode_state_gpu(
+            adv_next_tok, adv_g_tok, adv_out_buf, adv_pos, adv_sl,
+            adv_fslot, adv_sslot, adv_fbt, adv_sbt, 0, block_size=16, sliding_window=256,
+        ),
+        reps=10,
+        iters=50,
+    )
+    print(f"  [PASS] CUDAGraph 16-step advance_b1_decode_state   | pos={exp_pos}, sl={exp_sl}, fslot={exp_fslot}, sslot={exp_sslot} (wrap@256!) | {t_adv_us:.2f} us/step")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

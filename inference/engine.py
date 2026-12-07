@@ -415,6 +415,10 @@ class _KernelBridge:
         self._has_paged_gqa_int8 = self.use_custom and hasattr(
             self.ext, "fused_paged_gqa_decode_gated_int8"
         )
+        # Experiment 1: Zero-Python U=16 Autonomous GPU-Feedback CUDAGraph
+        self._has_advance_b1_state = self.use_custom and hasattr(
+            self.ext, "advance_b1_decode_state_gpu"
+        )
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
@@ -488,6 +492,7 @@ class _KernelBridge:
             "bitplane_w1_lsb2_refine_w3_dp4a": self._has_bp_w1_lsb_w3,
             "fused_qk_norm_partial_rope_kv_write_int8": self._has_qk_rope_kv_int8,
             "fused_paged_gqa_decode_gated_int8": self._has_paged_gqa_int8,
+            "advance_b1_decode_state_gpu": self._has_advance_b1_state,
             "pack_bitplane_w1_int4": self._has_pack_bp_w1,
             "calibrate_per_layer_gate_thresholds": self._has_cal_gate_thresh,
             "pack_int4_group128": self._has_pack_int4,
@@ -951,6 +956,36 @@ class _KernelBridge:
         scale = (abs_max / 127.0).to(torch.bfloat16)
         q = torch.round(kv.float() / scale.float()).clamp(-127, 127).to(torch.int8)
         return q.contiguous(), scale.squeeze(-1).contiguous()
+
+    def advance_b1_decode_state_gpu(
+        self,
+        next_tok: torch.Tensor,
+        g_token_ids: torch.Tensor,
+        g_out_tokens: torch.Tensor,
+        positions: torch.Tensor,
+        seq_lens: torch.Tensor,
+        full_slot_mapping: torch.Tensor,
+        sliding_slot_mapping: torch.Tensor,
+        full_block_tables: torch.Tensor,
+        sliding_block_tables: torch.Tensor,
+        step_u: int,
+        block_size: int = 16,
+        sliding_window: int = 256,
+    ) -> None:
+        self.ext.advance_b1_decode_state_gpu(
+            next_tok,
+            g_token_ids,
+            g_out_tokens,
+            positions,
+            seq_lens,
+            full_slot_mapping,
+            sliding_slot_mapping,
+            full_block_tables,
+            sliding_block_tables,
+            step_u,
+            block_size,
+            sliding_window,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1524,6 +1559,40 @@ class HybridPagedCacheManager:
             torch.tensor(len_list, dtype=torch.int32, device=self.device), non_blocking=True
         )
 
+    def preallocate_decode_blocks(self, slot: int, num_new_tokens: int) -> None:
+        """Pre-allocate all full & sliding KV blocks for `num_new_tokens` future decode steps on `slot`.
+
+        Also initializes GPU metadata (`positions`, `seq_lens`, `full_slot_mapping`, `sliding_slot_mapping`)
+        for the FIRST decode step (`pos = slot_seq_lens[slot]`) so an unrolled GPU-feedback CUDAGraph
+        can execute `num_new_tokens` steps with ZERO Python overhead!
+        """
+        start_pos = self.slot_seq_lens[slot]
+        end_pos = start_pos + num_new_tokens + 1  # +1 safety margin for post-final-step lookahead
+        if end_pos > self.max_seq_len:
+            end_pos = self.max_seq_len
+
+        start_lb = start_pos // self.block_size
+        end_lb = (end_pos - 1) // self.block_size
+
+        for lb in range(start_lb, end_lb + 1):
+            while len(self.slot_full_blocks[slot]) <= lb:
+                phys = self._alloc_full_block()
+                self.slot_full_blocks[slot].append(phys)
+                self.full_block_tables[slot, len(self.slot_full_blocks[slot]) - 1] = phys
+            if lb not in self.slot_sliding_blocks[slot]:
+                slid_phys = self._alloc_sliding_block()
+                self.slot_sliding_blocks[slot][lb] = slid_phys
+                self.sliding_block_tables[slot, lb] = slid_phys
+
+        # Seed GPU metadata for the first decode step (pos = start_pos)
+        off = start_pos % self.block_size
+        full_slot_0 = self.slot_full_blocks[slot][start_lb] * self.block_size + off
+        slid_slot_0 = self.slot_sliding_blocks[slot][start_lb] * self.block_size + off
+        self.positions[slot] = start_pos
+        self.seq_lens[slot] = start_pos + 1
+        self.full_slot_mapping[slot] = full_slot_0
+        self.sliding_slot_mapping[slot] = slid_slot_0
+
     def rollback_slot(self, slot: int, new_seq_len: int) -> None:
         """Roll back a sequence length (used by speculative decoding rejection)."""
         old_len = self.slot_seq_lens[slot]
@@ -1640,6 +1709,15 @@ class _CUDAGraphBucket:
     token_ids: torch.Tensor          # (B,) int64
     next_tokens: torch.Tensor        # (B,) int64
     logits: Optional[torch.Tensor] = None  # None when fused lm_head_argmax skips 128k logits!
+
+
+@dataclass
+class _UnrolledB1GraphBucket:
+    """Zero-Python U-step Autonomous GPU-Feedback B=1 CUDAGraph."""
+    unroll: int
+    graph: torch.cuda.CUDAGraph
+    token_ids: torch.Tensor          # (1,) int64 — seeded before replay, updated in-place on GPU
+    out_tokens: torch.Tensor         # (unroll,) int64 — collects all U generated tokens on GPU
 
 
 @dataclass
@@ -2030,9 +2108,10 @@ class PolyInferEngine:
             for cs in self.cache.conv_states:
                 self.kb.pin_l2_window(cs[:1])
 
-        # CUDAGraph pools (decode buckets + M=4/5 parallel verify graphs + Wave 5B self-drafter graph)
+        # CUDAGraph pools (decode buckets + U=16 autonomous B=1 graphs + M=4/5 verify + Wave 5B self-drafter)
         self.graph_batch_sizes = tuple(sorted(b for b in graph_batch_sizes if b <= max_batch))
         self.graphs: Dict[int, _CUDAGraphBucket] = {}
+        self.unrolled_graphs: Dict[int, _UnrolledB1GraphBucket] = {}
         self.verify_graphs: Dict[int, _VerifyGraphBucket] = {}
         self.draft_graph: Optional[_DraftGraphBucket] = None
 
@@ -2639,6 +2718,7 @@ class PolyInferEngine:
         self._bitplane_calibrated = True
         # Invalidate any previously captured graphs so new thresholds are baked into CUDAGraph
         self.graphs.clear()
+        self.unrolled_graphs.clear()
         self.verify_graphs.clear()
         return list(self.layer_gate_thresh)
 
@@ -3086,6 +3166,104 @@ class PolyInferEngine:
         for b in self.graph_batch_sizes:
             self.capture_graph(b)
 
+    @torch.inference_mode()
+    def capture_unrolled_b1_graph(self, unroll: int = 16) -> _UnrolledB1GraphBucket:
+        """Capture ONE Zero-Python CUDAGraph executing `unroll` consecutive B=1 decode steps on GPU."""
+        if unroll in self.unrolled_graphs:
+            return self.unrolled_graphs[unroll]
+
+        # Save active cache metadata & conv states; point safely to scratch block 0 during warmup + capture
+        saved_fbt = self.cache.full_block_tables[:1].clone()
+        saved_sbt = self.cache.sliding_block_tables[:1].clone()
+        saved_fsm = self.cache.full_slot_mapping[:1].clone()
+        saved_ssm = self.cache.sliding_slot_mapping[:1].clone()
+        saved_pos = self.cache.positions[:1].clone()
+        saved_len = self.cache.seq_lens[:1].clone()
+        saved_conv = [cs[:1].clone() for cs in self.cache.conv_states]
+
+        self.cache.full_block_tables[:1].zero_()
+        self.cache.sliding_block_tables[:1].zero_()
+        self.cache.full_slot_mapping[:1].zero_()
+        self.cache.sliding_slot_mapping[:1].zero_()
+        self.cache.positions[:1].fill_(0)
+        self.cache.seq_lens[:1].fill_(1)
+
+        g_token_ids = torch.zeros((1,), device=self.device, dtype=torch.long)
+        g_out_tokens = torch.zeros((unroll,), device=self.device, dtype=torch.long)
+
+        # Warmup on side stream before capture
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                self.cache.positions[:1].fill_(0)
+                self.cache.seq_lens[:1].fill_(1)
+                self.cache.full_slot_mapping[:1].zero_()
+                self.cache.sliding_slot_mapping[:1].zero_()
+                next_tok = self._decode_forward_static_greedy(g_token_ids)
+                self.kb.advance_b1_decode_state_gpu(
+                    next_tok,
+                    g_token_ids,
+                    g_out_tokens,
+                    self.cache.positions,
+                    self.cache.seq_lens,
+                    self.cache.full_slot_mapping,
+                    self.cache.sliding_slot_mapping,
+                    self.cache.full_block_tables,
+                    self.cache.sliding_block_tables,
+                    0,
+                    self.cache.block_size,
+                    self.config.sliding_window,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        # Reset scratch state to pos=0 before capturing all `unroll` steps
+        self.cache.positions[:1].fill_(0)
+        self.cache.seq_lens[:1].fill_(1)
+        self.cache.full_slot_mapping[:1].zero_()
+        self.cache.sliding_slot_mapping[:1].zero_()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for u in range(unroll):
+                next_tok = self._decode_forward_static_greedy(g_token_ids)
+                self.kb.advance_b1_decode_state_gpu(
+                    next_tok,
+                    g_token_ids,
+                    g_out_tokens,
+                    self.cache.positions,
+                    self.cache.seq_lens,
+                    self.cache.full_slot_mapping,
+                    self.cache.sliding_slot_mapping,
+                    self.cache.full_block_tables,
+                    self.cache.sliding_block_tables,
+                    u,
+                    self.cache.block_size,
+                    self.config.sliding_window,
+                )
+
+        torch.cuda.synchronize(self.device)
+
+        # Restore original active cache metadata & conv states
+        self.cache.full_block_tables[:1].copy_(saved_fbt)
+        self.cache.sliding_block_tables[:1].copy_(saved_sbt)
+        self.cache.full_slot_mapping[:1].copy_(saved_fsm)
+        self.cache.sliding_slot_mapping[:1].copy_(saved_ssm)
+        self.cache.positions[:1].copy_(saved_pos)
+        self.cache.seq_lens[:1].copy_(saved_len)
+        for cs, sc in zip(self.cache.conv_states, saved_conv):
+            cs[:1].copy_(sc)
+
+        bucket = _UnrolledB1GraphBucket(
+            unroll=unroll,
+            graph=graph,
+            token_ids=g_token_ids,
+            out_tokens=g_out_tokens,
+        )
+        self.unrolled_graphs[unroll] = bucket
+        return bucket
+
     def _select_graph_bucket(self, b_act: int) -> int:
         for b in self.graph_batch_sizes:
             if b >= b_act:
@@ -3139,6 +3317,7 @@ class PolyInferEngine:
         max_new_tokens: int = 64,
         use_cuda_graph: bool = True,
         ignore_eos: bool = True,
+        unroll_b1: int = 16,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Generate `max_new_tokens` for a batch of uniform-length token-ID prompts.
 
@@ -3164,8 +3343,18 @@ class PolyInferEngine:
         if self.mode == "w4a16_speculative" and bsz == 1:
             return self._generate_b1_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
 
+        use_unrolled_b1 = (
+            bsz == 1
+            and use_cuda_graph
+            and unroll_b1 > 1
+            and (max_new_tokens - 1) >= unroll_b1
+            and self.kb._has_advance_b1_state
+        )
+
         if use_cuda_graph:
             self.capture_graph(self._select_graph_bucket(bsz))
+            if use_unrolled_b1:
+                u_bkt = self.capture_unrolled_b1_graph(unroll_b1)
 
         self.cache.reset_all(clear_prefix_cache=True)
         slots = list(range(bsz))
@@ -3184,9 +3373,25 @@ class PolyInferEngine:
 
         # Decode remaining max_new_tokens - 1 tokens with CUDAGraph
         t_dec0 = time.perf_counter()
-        for step in range(1, max_new_tokens):
-            next_tok = self.decode_step_slots(next_tok, slots, use_cuda_graph=use_cuda_graph)
-            out_tokens[:, prompt_len + step] = next_tok
+        if use_unrolled_b1:
+            rem_steps = max_new_tokens - 1
+            n_chunks = rem_steps // unroll_b1
+            self.cache.preallocate_decode_blocks(0, rem_steps)
+            u_bkt.token_ids.copy_(next_tok, non_blocking=True)
+            cursor = prompt_len + 1
+            for _ in range(n_chunks):
+                u_bkt.graph.replay()
+                out_tokens[0, cursor : cursor + unroll_b1].copy_(u_bkt.out_tokens, non_blocking=True)
+                cursor += unroll_b1
+            self.cache.slot_seq_lens[0] += n_chunks * unroll_b1
+            next_tok = u_bkt.token_ids
+            for step in range(1 + n_chunks * unroll_b1, max_new_tokens):
+                next_tok = self.decode_step_slots(next_tok, slots, use_cuda_graph=True)
+                out_tokens[:, prompt_len + step] = next_tok
+        else:
+            for step in range(1, max_new_tokens):
+                next_tok = self.decode_step_slots(next_tok, slots, use_cuda_graph=use_cuda_graph)
+                out_tokens[:, prompt_len + step] = next_tok
         torch.cuda.synchronize(self.device)
         decode_s = max(1e-6, time.perf_counter() - t_dec0)
 
