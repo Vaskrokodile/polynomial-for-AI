@@ -232,6 +232,11 @@ class _CudaDriverApi:
             dll.cuCtxSetLimit.argtypes = [ctypes.c_int, ctypes.c_size_t]
             dll.cuCtxSetLimit.restype = ctypes.c_int
 
+        self._has_func_attr = hasattr(dll, "cuFuncSetAttribute")
+        if self._has_func_attr:
+            dll.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            dll.cuFuncSetAttribute.restype = ctypes.c_int
+
     def check(self, status: int, context: str = "") -> None:
         if status != 0:
             name_p = ctypes.c_char_p()
@@ -308,6 +313,16 @@ class CudaKernel:
         self._func = func_handle
         self._driver = get_cuda_driver()
         self._cuLaunchKernel = self._driver.dll.cuLaunchKernel
+        self._max_dyn_smem = 49152
+
+    def ensure_dynamic_smem(self, smem_bytes: int) -> None:
+        if smem_bytes > self._max_dyn_smem and self._driver._has_func_attr:
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+            status = self._driver.dll.cuFuncSetAttribute(
+                self._func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, int(smem_bytes)
+            )
+            if status == 0:
+                self._max_dyn_smem = int(smem_bytes)
 
     def launch(
         self,
@@ -317,6 +332,8 @@ class CudaKernel:
         smem: int = 0,
         stream: Optional[int] = None,
     ) -> None:
+        if smem > self._max_dyn_smem:
+            self.ensure_dynamic_smem(smem)
         gx, gy, gz = _normalize_dim3(grid)
         bx, by, bz = _normalize_dim3(block)
         c_args = [_pack_arg(a) for a in args]

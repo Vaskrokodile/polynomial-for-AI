@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cuda_runtime import pin_l2_window
 from kernels import (
+    bitplane_w1_lsb2_refine_w3_dp4a,
+    bitplane_w1_msb2_predict_dp4a,
     cascaded_gate_w1_compact_w4a16,
     cascaded_w3_ksparse_w2_t_w4a16,
     coarse_to_fine_lm_head_argmax,
@@ -25,7 +27,9 @@ from kernels import (
     fused_norm_w1w3_swiglu_e8p,
     fused_norm_w1w3_swiglu_w4a16,
     fused_paged_gqa_decode_gated_bf16,
+    fused_paged_gqa_decode_gated_int8,
     fused_qk_norm_partial_rope_kv_write_bf16,
+    fused_qk_norm_partial_rope_kv_write_int8,
     fused_sandwich_res_prenorm_bf16,
     fused_swiglu_bf16,
     int4_gemv_bf16,
@@ -33,10 +37,13 @@ from kernels import (
     ktransposed_sparse_w2_w4a16,
     lfm3_shortconv_decode_bf16,
     pin_l2_window as kernels_pin_l2_window,
+    quant_int8_g128_pack_bf16,
     rmsnorm_bf16,
+    rmsnorm_quant_int8_g128_bf16,
     sandwich_norm_residual_bf16,
     w4a16_gemv_m_bf16,
     w4a16_lm_head_argmax_bf16,
+    w4a8_dp4a_gemv_bf16,
 )
 
 
@@ -1197,6 +1204,159 @@ def main() -> None:
     print(f"  {'int4_gemv_bf16 (2048x7680 W2, 0-ULP exact)':<48s} | {t_w2_b1:>9.2f} | {t_w2_b5:>9.2f} | {t_w2_b5/t_w2_b1:>7.2f}x")
     print(f"  {'fused_norm_w1w3_swiglu_w4a16 (15360x2048)':<48s} | {t_ffn_b1:>9.2f} | {t_ffn_b5:>9.2f} | {t_ffn_b5/t_ffn_b1:>7.2f}x")
     print(f"  {'fused_sandwich_res_prenorm vs 2-kern (B=1)':<48s} | {t_sr_fused:>9.2f} | {t_sr_2k:>9.2f} | {t_sr_2k/t_sr_fused:>7.2f}x faster")
+
+    # ========================================================================
+    # 8. Wave 6 Alien-Tech: W4A8 __dp4a + BitPlane W1/W3 + Native INT8 KV Cache
+    # ========================================================================
+    print("\n=== 8. Wave 6 Alien-Tech: W4A8 __dp4a + BitPlane W1/W3 + Native INT8 KV ===")
+
+    # 8A. W4A8 __dp4a GEMV accuracy (cos > 0.999 vs W4A16) + 0-ULP B=5 vs 5x B=1!
+    xq8_5_k2048, xsc_5_k2048, xsm_5_k2048 = quant_int8_g128_pack_bf16(x5_k2048)
+    got_dp4a_5 = w4a8_dp4a_gemv_bf16(xq8_5_k2048, xsc_5_k2048, xsm_5_k2048, qw_mlp, sc_mlp, zr_mlp)
+    ref_dp4a_5x1 = torch.cat(
+        [w4a8_dp4a_gemv_bf16(xq8_5_k2048[i:i+1], xsc_5_k2048[i:i+1], xsm_5_k2048[i:i+1], qw_mlp, sc_mlp, zr_mlp) for i in range(5)],
+        dim=0,
+    )
+    check_close("Wave6 w4a8_dp4a B=5 vs 5xB=1 (7680x2048)", got_dp4a_5, ref_dp4a_5x1, atol=0.0, rtol=0.0)
+    cos_w4a8_2048 = float(F.cosine_similarity(got_dp4a_5.float().flatten(), ref_g5_k2048.float().flatten(), dim=0).item())
+    assert cos_w4a8_2048 > 0.999, f"W4A8 cos too low: {cos_w4a8_2048}"
+    print(f"  [PASS] Wave6 w4a8_dp4a vs W4A16 (7680x2048)        | cos={cos_w4a8_2048:.6f}")
+
+    xq8_5_k7680, xsc_5_k7680, xsm_5_k7680 = quant_int8_g128_pack_bf16(x5_k7680)
+    got_dp4a_w2_5 = w4a8_dp4a_gemv_bf16(xq8_5_k7680, xsc_5_k7680, xsm_5_k7680, qw_w2, sc_w2, zr_w2)
+    ref_dp4a_w2_5x1 = torch.cat(
+        [w4a8_dp4a_gemv_bf16(xq8_5_k7680[i:i+1], xsc_5_k7680[i:i+1], xsm_5_k7680[i:i+1], qw_w2, sc_w2, zr_w2) for i in range(5)],
+        dim=0,
+    )
+    check_close("Wave6 w4a8_dp4a B=5 vs 5xB=1 (2048x7680)", got_dp4a_w2_5, ref_dp4a_w2_5x1, atol=0.0, rtol=0.0)
+    cos_w4a8_7680 = float(F.cosine_similarity(got_dp4a_w2_5.float().flatten(), ref_g5_k7680.float().flatten(), dim=0).item())
+    assert cos_w4a8_7680 > 0.999, f"W4A8 W2 cos too low: {cos_w4a8_7680}"
+    print(f"  [PASS] Wave6 w4a8_dp4a vs W4A16 (2048x7680 W2)     | cos={cos_w4a8_7680:.6f}")
+
+    # 8B. Verify rmsnorm_quant_int8_g128_bf16 vs rmsnorm_bf16 + quant_int8_g128_pack_bf16
+    rn_q8, rn_sc, rn_sm = rmsnorm_quant_int8_g128_bf16(x_w4, nw_m2, eps=1e-5)
+    ref_rn_bf16 = rmsnorm_bf16(x_w4, nw_m2, eps=1e-5)
+    ref_q8, ref_sc, ref_sm = quant_int8_g128_pack_bf16(ref_rn_bf16)
+    got_rn_gemv = w4a8_dp4a_gemv_bf16(rn_q8, rn_sc, rn_sm, qw_w1_sep, sc_w1_sep, zr_w1_sep)
+    ref_rn_gemv = w4a8_dp4a_gemv_bf16(ref_q8, ref_sc, ref_sm, qw_w1_sep, sc_w1_sep, zr_w1_sep)
+    cos_rn = float(F.cosine_similarity(got_rn_gemv.float().flatten(), ref_rn_gemv.float().flatten(), dim=0).item())
+    assert cos_rn > 0.9995, f"rmsnorm_quant_int8 cos too low: {cos_rn}"
+    print(f"  [PASS] Wave6 rmsnorm_quant_int8_g128_bf16          | cos={cos_rn:.6f}")
+
+    # 8C. BitPlane W1 (2-bit MSB Predict -> 2-bit LSB Bit-Exact Refine + Conditional W3)
+    def pack_bitplane_from_qweight(qw_i32: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Split (N, K//8) int32 W4A16 qweight into 4-lane byte-interleaved 2-bit (w_hi, w_lo) (N, K//16) int32."""
+        Nn, K8 = qw_i32.shape
+        Kk = K8 * 8
+        sh4 = torch.arange(8, device=qw_i32.device, dtype=torch.int32) * 4
+        q4 = ((qw_i32.unsqueeze(-1) >> sh4) & 0xF).view(Nn, Kk)  # (N, K) in 0..15
+        hi = (q4 >> 2) & 3
+        lo = q4 & 3
+        # Each uint32 packs 16 2-bit weights: byte b (0..3), lane k (0..3) at bit (8*b + 2*k) -> elem 4*b + k
+        def pack2(bits2: torch.Tensor) -> torch.Tensor:
+            v = bits2.view(Nn, Kk // 16, 4, 4)  # (N, K/16, byte_b=4, lane_k=4)
+            byte_vals = (v[..., 0] | (v[..., 1] << 2) | (v[..., 2] << 4) | (v[..., 3] << 6))
+            return (byte_vals[..., 0] | (byte_vals[..., 1] << 8) | (byte_vals[..., 2] << 16) | (byte_vals[..., 3] << 24)).to(torch.int32).contiguous()
+        return pack2(hi), pack2(lo)
+
+    w1_hi_q2, w1_lo_q2 = pack_bitplane_from_qweight(qw_w1_sep)
+    bp_ids = torch.empty((inter_w4,), device=dev, dtype=torch.int32)
+    bp_ymsb = torch.empty((inter_w4,), device=dev, dtype=torch.float32)
+    bp_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    bp_act = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+
+    # Exact dense test at gate_thresh=0.0 vs full 4-bit W4A8 W1 & W3!
+    bitplane_w1_msb2_predict_dp4a(
+        rn_q8, rn_sc, rn_sm, w1_hi_q2, sc_w1_sep, zr_w1_sep, 0.0,
+        bp_ids, bp_ymsb, bp_cnt, use_poly=False, reset_count=True,
+    )
+    assert int(bp_cnt.item()) == inter_w4
+    bitplane_w1_lsb2_refine_w3_dp4a(
+        rn_q8, rn_sc, rn_sm, bp_ids, bp_ymsb, bp_cnt, w1_lo_q2, sc_w1_sep,
+        qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=bp_act, use_poly=False,
+    )
+    bp_mid_ord = torch.zeros(inter_w4, device=dev, dtype=torch.bfloat16)
+    bp_mid_ord[bp_ids.long()] = bp_act
+    ref_bp_w1 = w4a8_dp4a_gemv_bf16(rn_q8, rn_sc, rn_sm, qw_w1_sep, sc_w1_sep, zr_w1_sep)[0]
+    ref_bp_w3 = w4a8_dp4a_gemv_bf16(rn_q8, rn_sc, rn_sm, qw_w3_sep, sc_w3_sep, zr_w3_sep)[0]
+    ref_bp_mid = (F.silu(ref_bp_w1.float()) * ref_bp_w3.float()).to(torch.bfloat16)
+    check_close("Wave6 BitPlane W1(hi+lo)+W3 exact (t=0)", bp_mid_ord, ref_bp_mid, atol=2e-2, rtol=2e-2)
+
+    # Calibrate 55% sparsity threshold on MSB-2 predictions
+    bp_silu_abs = F.silu(bp_ymsb).abs().sort().values
+    bp_thresh_55 = float(bp_silu_abs[int(inter_w4 * 0.55)].item())
+
+    # 8D. Native On-the-Fly INT8 Paged KV Cache + INT8 Paged GQA Decode (cos >= 0.998 vs BF16!)
+    B_kv = 4
+    num_blk_kv = 64
+    max_blk_kv = 16
+    kc_bf16 = torch.zeros((num_blk_kv, block_size, n_kvh, hd), device=dev, dtype=torch.bfloat16)
+    vc_bf16 = torch.zeros((num_blk_kv, block_size, n_kvh, hd), device=dev, dtype=torch.bfloat16)
+    kc_i8 = torch.zeros((num_blk_kv, block_size, n_kvh, hd), device=dev, dtype=torch.int8)
+    vc_i8 = torch.zeros((num_blk_kv, block_size, n_kvh, hd), device=dev, dtype=torch.int8)
+    k_sc_i8 = torch.zeros((num_blk_kv, block_size, n_kvh), device=dev, dtype=torch.bfloat16)
+    v_sc_i8 = torch.zeros((num_blk_kv, block_size, n_kvh), device=dev, dtype=torch.bfloat16)
+
+    bt_kv = torch.arange(B_kv * max_blk_kv, device=dev, dtype=torch.int32).view(B_kv, max_blk_kv)
+    seq_kv = 64
+    # Populate 64 tokens via both BF16 and INT8 kv_write kernels
+    for step in range(seq_kv):
+        qkv_s = torch.randn((B_kv, n_qh * hd + 2 * n_kvh * hd + n_qh), device=dev, dtype=torch.bfloat16) * 0.5
+        slots_s = (bt_kv[:, step // block_size] * block_size + (step % block_size)).to(torch.int32)
+        q_bf, g_bf = fused_qk_norm_partial_rope_kv_write_bf16(
+            qkv_s, q_nw, k_nw, cos[:B_kv], sin[:B_kv], kc_bf16, vc_bf16, slots_s, 1e-5, n_qh, n_kvh, hd
+        )
+        q_i8, g_i8 = fused_qk_norm_partial_rope_kv_write_int8(
+            qkv_s, q_nw, k_nw, cos[:B_kv], sin[:B_kv], kc_i8, vc_i8, k_sc_i8, v_sc_i8, slots_s, 1e-5, n_qh, n_kvh, hd
+        )
+    check_close("Wave6 INT8 KV write q_out vs BF16", q_i8, q_bf, atol=0.0, rtol=0.0)
+    sl_kv = torch.full((B_kv,), seq_kv, device=dev, dtype=torch.int32)
+    out_gqa_bf16 = fused_paged_gqa_decode_gated_bf16(q_bf, kc_bf16, vc_bf16, bt_kv, sl_kv, g_bf, sliding_window=0, block_size=block_size)
+    out_gqa_i8 = fused_paged_gqa_decode_gated_int8(q_i8, g_i8, kc_i8, vc_i8, k_sc_i8, v_sc_i8, bt_kv, sl_kv, sliding_window=0)
+    cos_gqa_i8 = float(F.cosine_similarity(out_gqa_i8.float().flatten(), out_gqa_bf16.float().flatten(), dim=0).item())
+    assert cos_gqa_i8 >= 0.998, f"INT8 paged GQA cos too low: {cos_gqa_i8}"
+    print(f"  [PASS] Wave6 INT8 Paged GQA vs BF16 (L=64)         | cos={cos_gqa_i8:.6f}")
+
+    # 8E. CUDAGraph Replay + Benchmarks for Wave 6
+    bp_res_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    bp_nxn_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    bp_cnt.zero_()
+
+    def run_bitplane_mlp_55() -> None:
+        rmsnorm_quant_int8_g128_bf16(x_w4, nw_m2, 1e-5, rn_q8, rn_sc, rn_sm)
+        bitplane_w1_msb2_predict_dp4a(
+            rn_q8, rn_sc, rn_sm, w1_hi_q2, sc_w1_sep, zr_w1_sep, bp_thresh_55,
+            bp_ids, bp_ymsb, bp_cnt, use_poly=True, reset_count=False,
+        )
+        bitplane_w1_lsb2_refine_w3_dp4a(
+            rn_q8, rn_sc, rn_sm, bp_ids, bp_ymsb, bp_cnt, w1_lo_q2, sc_w1_sep,
+            qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=bp_act, use_poly=True,
+        )
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            bp_ids, bp_act, bp_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, 1e-5,
+            next_norm_w=nnw1, x_next_norm_out=bp_nxn_out, out=bp_res_out, self_reset_count=True,
+        )
+
+    t_dp4a_2048_b1 = bench_graph_us(lambda: w4a8_dp4a_gemv_bf16(xq8_5_k2048[:1], xsc_5_k2048[:1], xsm_5_k2048[:1], qw_mlp, sc_mlp, zr_mlp, out=o1_7680))
+    t_dp4a_2048_b5 = bench_graph_us(lambda: w4a8_dp4a_gemv_bf16(xq8_5_k2048, xsc_5_k2048, xsm_5_k2048, qw_mlp, sc_mlp, zr_mlp, out=o5_7680))
+    t_dp4a_w2_b1 = bench_graph_us(lambda: w4a8_dp4a_gemv_bf16(xq8_5_k7680[:1], xsc_5_k7680[:1], xsm_5_k7680[:1], qw_w2, sc_w2, zr_w2, out=o1_2048))
+    t_dp4a_w2_b5 = bench_graph_us(lambda: w4a8_dp4a_gemv_bf16(xq8_5_k7680, xsc_5_k7680, xsm_5_k7680, qw_w2, sc_w2, zr_w2, out=o5_2048))
+    t_quant_7680_b5 = bench_graph_us(lambda: quant_int8_g128_pack_bf16(x5_k7680, xq8_5_k7680, xsc_5_k7680, xsm_5_k7680))
+    t_rnq_2048_b1 = bench_graph_us(lambda: rmsnorm_quant_int8_g128_bf16(x_w4, nw_m2, 1e-5, rn_q8, rn_sc, rn_sm))
+    t_bp_mlp_55 = bench_graph_us(run_bitplane_mlp_55)
+    t_gqa_bf16 = bench_graph_us(lambda: fused_paged_gqa_decode_gated_bf16(q_bf, kc_bf16, vc_bf16, bt_kv, sl_kv, g_bf, sliding_window=0, block_size=block_size, out=out_gqa_bf16))
+    t_gqa_i8 = bench_graph_us(lambda: fused_paged_gqa_decode_gated_int8(q_i8, g_i8, kc_i8, vc_i8, k_sc_i8, v_sc_i8, bt_kv, sl_kv, sliding_window=0, out=out_gqa_i8))
+
+    print(f"  {'Wave 6 CUDAGraph GPU-Only Benchmark':<48s} | {'Time (us)':>10s} | {'Compare':>16s}")
+    print("  " + "-" * 82)
+    print(f"  {'w4a8_dp4a_gemv B=1 (7680x2048)':<48s} | {t_dp4a_2048_b1:>10.2f} | {'vs W4A16 38.6 us':>16s}")
+    print(f"  {'w4a8_dp4a_gemv B=5 (7680x2048, 0-ULP exact)':<48s} | {t_dp4a_2048_b5:>10.2f} | {f'{t_dp4a_2048_b5/t_dp4a_2048_b1:.2f}x of B=1':>16s}")
+    print(f"  {'w4a8_dp4a_gemv B=1 (2048x7680 W2)':<48s} | {t_dp4a_w2_b1:>10.2f} | {'vs W4A16 49.4 us':>16s}")
+    print(f"  {'w4a8_dp4a_gemv B=5 (2048x7680 W2, 0-ULP!)':<48s} | {t_dp4a_w2_b5:>10.2f} | {f'{t_w2_b5/t_dp4a_w2_b5:.2f}x vs Wave5!':>16s}")
+    print(f"  {'quant_int8_g128_pack B=5 (K=7680)':<48s} | {t_quant_7680_b5:>10.2f} | {'~2.5 us target':>16s}")
+    print(f"  {'rmsnorm_quant_int8_g128 B=1 (K=2048)':<48s} | {t_rnq_2048_b1:>10.2f} | {'0-extra-pass':>16s}")
+    print(f"  {'Full BitPlane MLP @ 55% sparse (+Sand+NextNorm)':<48s} | {t_bp_mlp_55:>10.2f} | {f'{t_dense/t_bp_mlp_55:.2f}x vs Dense!':>16s}")
+    print(f"  {'INT8 Paged GQA vs BF16 Paged GQA (B=4, L=64)':<48s} | {t_gqa_i8:>10.2f} | {f'{t_gqa_bf16/t_gqa_i8:.2f}x vs {t_gqa_bf16:.1f}us':>16s}")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

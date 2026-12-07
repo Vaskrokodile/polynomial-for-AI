@@ -341,6 +341,29 @@ def _pt_int4_gemv_bf16(
     return F.linear(x, w_bf16)
 
 
+def _dequant_bitplane_w1(
+    w1_hi_q2: torch.Tensor,
+    w1_lo_q2: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Reconstruct exact BF16 W1 (R, K) from 4-lane __dp4a 2-bit MSB + LSB planes."""
+    r, k16 = w1_hi_q2.shape
+    k = k16 * 16
+    dev = w1_hi_q2.device
+    byte_shifts = torch.tensor([0, 8, 16, 24], device=dev, dtype=torch.int32).view(1, 1, 4, 1)
+    lane_shifts = torch.tensor([0, 2, 4, 6], device=dev, dtype=torch.int32).view(1, 1, 1, 4)
+    hi = ((w1_hi_q2.unsqueeze(-1).unsqueeze(-1) >> byte_shifts) >> lane_shifts) & 3
+    lo = ((w1_lo_q2.unsqueeze(-1).unsqueeze(-1) >> byte_shifts) >> lane_shifts) & 3
+    q4 = ((hi << 2) | lo).reshape(r, k // 128, 128).float()
+    w = ((q4 - zeros.float().unsqueeze(-1)) * scales.float().unsqueeze(-1)).reshape(r, k).to(torch.bfloat16)
+    if out is not None:
+        out.copy_(w)
+        return out
+    return w
+
+
 class _KernelBridge:
     """Clean dispatcher binding inference/kernels.py & inference/quant_factor.py with safe fallbacks."""
 
@@ -380,11 +403,23 @@ class _KernelBridge:
         self._has_fused_sandwich_prenorm = self.use_custom and hasattr(
             self.ext, "fused_sandwich_res_prenorm_bf16"
         )
+        # Wave 6: W4A8 __dp4a + Bitplane W1 + Native INT8 KV Cache
+        self._has_rmsnorm_q8 = self.use_custom and hasattr(self.ext, "rmsnorm_quant_int8_g128_bf16")
+        self._has_quant_q8 = self.use_custom and hasattr(self.ext, "quant_int8_g128_pack_bf16")
+        self._has_w4a8_gemv = self.use_custom and hasattr(self.ext, "w4a8_dp4a_gemv_bf16")
+        self._has_bp_w1_msb = self.use_custom and hasattr(self.ext, "bitplane_w1_msb2_predict_dp4a")
+        self._has_bp_w1_lsb_w3 = self.use_custom and hasattr(self.ext, "bitplane_w1_lsb2_refine_w3_dp4a")
+        self._has_qk_rope_kv_int8 = self.use_custom and hasattr(
+            self.ext, "fused_qk_norm_partial_rope_kv_write_int8"
+        )
+        self._has_paged_gqa_int8 = self.use_custom and hasattr(
+            self.ext, "fused_paged_gqa_decode_gated_int8"
+        )
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
         self._has_fwht = (self.quant is not None) and hasattr(self.quant, "fwht_block_128")
-        # Wave 3/4/5 alien packers
+        # Wave 3/4/5/6 alien packers
         self._has_build_c2f = (self.quant is not None) and hasattr(self.quant, "build_coarse_to_fine_lm_head")
         self._has_interleave_bcx = (self.quant is not None) and hasattr(self.quant, "interleave_conv_inproj_bcx")
         self._has_quant_e8p = (self.quant is not None) and hasattr(self.quant, "quantize_e8p_2bit")
@@ -393,6 +428,11 @@ class _KernelBridge:
         self._has_select_draft_layers = (self.quant is not None) and hasattr(
             self.quant, "select_layer_skip_draft_layers"
         )
+        self._has_pack_bp_w1 = (self.quant is not None) and hasattr(self.quant, "pack_bitplane_w1_int4")
+        self._has_cal_gate_thresh = (self.quant is not None) and hasattr(
+            self.quant, "calibrate_per_layer_gate_thresholds"
+        )
+        self._has_quant_kv_i8 = (self.quant is not None) and hasattr(self.quant, "quantize_kv_head_int8")
 
         # Inspect optional kwargs once (zero runtime overhead inside CUDAGraph)
         self._swiglu_takes_use_poly = False
@@ -441,6 +481,15 @@ class _KernelBridge:
             "ktransposed_sparse_w2_w4a16": self._has_casc_w2t,
             "ktransposed_sparse_w2_sandwich_residual_w4a16": self._has_casc_w2t_fused_epilogue,
             "fused_sandwich_res_prenorm_bf16": self._has_fused_sandwich_prenorm,
+            "rmsnorm_quant_int8_g128_bf16": self._has_rmsnorm_q8,
+            "quant_int8_g128_pack_bf16": self._has_quant_q8,
+            "w4a8_dp4a_gemv_bf16": self._has_w4a8_gemv,
+            "bitplane_w1_msb2_predict_dp4a": self._has_bp_w1_msb,
+            "bitplane_w1_lsb2_refine_w3_dp4a": self._has_bp_w1_lsb_w3,
+            "fused_qk_norm_partial_rope_kv_write_int8": self._has_qk_rope_kv_int8,
+            "fused_paged_gqa_decode_gated_int8": self._has_paged_gqa_int8,
+            "pack_bitplane_w1_int4": self._has_pack_bp_w1,
+            "calibrate_per_layer_gate_thresholds": self._has_cal_gate_thresh,
             "pack_int4_group128": self._has_pack_int4,
             "fwht_block_128": self._has_fwht,
             "build_coarse_to_fine_lm_head": self._has_build_c2f,
@@ -810,6 +859,99 @@ class _KernelBridge:
         step = max(1, (n - 1) / max(1, target_layers - 1))
         return sorted(set([0, n - 1] + [int(round(i * step)) for i in range(target_layers)]))[:target_layers]
 
+    # Wave 6: W4A8 __dp4a + Bitplane W1 + Native INT8 KV Cache bridges
+    def rmsnorm_quant_int8_g128(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float = 1e-5,
+        out_q8: Optional[torch.Tensor] = None,
+        out_scales: Optional[torch.Tensor] = None,
+        out_sums: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.rmsnorm_quant_int8_g128_bf16(
+            x, weight, eps=eps, out_q8=out_q8, out_scales=out_scales, out_sums=out_sums
+        )
+
+    def quant_int8_g128_pack(
+        self,
+        x: torch.Tensor,
+        out_q8: Optional[torch.Tensor] = None,
+        out_scales: Optional[torch.Tensor] = None,
+        out_sums: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.quant_int8_g128_pack_bf16(x, out_q8=out_q8, out_scales=out_scales, out_sums=out_sums)
+
+    def w4a8_dp4a_gemv(
+        self,
+        x_q8: torch.Tensor,
+        x_scales: torch.Tensor,
+        x_sums: torch.Tensor,
+        qweight: torch.Tensor,
+        w_scales: torch.Tensor,
+        w_zeros: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.w4a8_dp4a_gemv_bf16(x_q8, x_scales, x_sums, qweight, w_scales, w_zeros, out=out)
+
+    def bitplane_w1_msb2_predict_dp4a(self, *args: Any, **kwargs: Any) -> Any:
+        return self.ext.bitplane_w1_msb2_predict_dp4a(*args, **kwargs)
+
+    def bitplane_w1_lsb2_refine_w3_dp4a(self, *args: Any, **kwargs: Any) -> Any:
+        return self.ext.bitplane_w1_lsb2_refine_w3_dp4a(*args, **kwargs)
+
+    def qk_norm_rope_kv_write_int8(
+        self,
+        qkvg: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        cos_b: torch.Tensor,
+        sin_b: torch.Tensor,
+        k_cache_i8: torch.Tensor,
+        v_cache_i8: torch.Tensor,
+        k_scales: torch.Tensor,
+        v_scales: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        eps: float = 1e-5,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.ext.fused_qk_norm_partial_rope_kv_write_int8(
+            qkvg, q_norm_w, k_norm_w, cos_b, sin_b, k_cache_i8, v_cache_i8, k_scales, v_scales, slot_mapping, eps=eps
+        )
+
+    def paged_gqa_decode_gated_int8(
+        self,
+        q: torch.Tensor,
+        gate: torch.Tensor,
+        k_cache_i8: torch.Tensor,
+        v_cache_i8: torch.Tensor,
+        k_scales: torch.Tensor,
+        v_scales: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_size: int = 0,
+    ) -> torch.Tensor:
+        return self.ext.fused_paged_gqa_decode_gated_int8(
+            q,
+            gate,
+            k_cache_i8,
+            v_cache_i8,
+            k_scales,
+            v_scales,
+            block_tables,
+            seq_lens,
+            sliding_window=window_size,
+            block_size=16,
+        )
+
+    def quantize_kv_head_int8(self, kv: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-head symmetric INT8 quantization for prefill KV cache writes: (N, H, D) -> (int8, bf16 scale)."""
+        if self._has_quant_kv_i8:
+            return self.quant.quantize_kv_head_int8(kv)
+        abs_max = kv.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+        scale = (abs_max / 127.0).to(torch.bfloat16)
+        q = torch.round(kv.float() / scale.float()).clamp(-127, 127).to(torch.int8)
+        return q.contiguous(), scale.squeeze(-1).contiguous()
+
 
 # ---------------------------------------------------------------------------
 # Linear Weight Wrapper (BF16 or W4A16 Group-128 + Optional Block-128 Hadamard)
@@ -981,6 +1123,7 @@ class HybridPagedCacheManager:
         block_size: int = 16,
         num_full_blocks: Optional[int] = None,
         num_sliding_blocks: Optional[int] = None,
+        use_int8_kv: bool = False,
         device: torch.device = torch.device("cuda"),
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
@@ -988,6 +1131,7 @@ class HybridPagedCacheManager:
         self.max_batch = max_batch
         self.max_seq_len = max_seq_len
         self.block_size = block_size
+        self.use_int8_kv = bool(use_int8_kv)
         self.sliding_window = config.sliding_window
         self.max_active_sliding_blocks = (self.sliding_window // block_size) + 1  # 17 blocks
         self.max_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
@@ -1014,23 +1158,70 @@ class HybridPagedCacheManager:
         n_kv = config.num_key_value_heads
         hd = config.head_dim
 
-        # Allocate paged KV cache tensors on GPU
-        self.full_k_cache: List[torch.Tensor] = [
-            torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
-            for _ in self.full_layer_indices
-        ]
-        self.full_v_cache: List[torch.Tensor] = [
-            torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
-            for _ in self.full_layer_indices
-        ]
-        self.sliding_k_cache: List[torch.Tensor] = [
-            torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
-            for _ in self.sliding_layer_indices
-        ]
-        self.sliding_v_cache: List[torch.Tensor] = [
-            torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
-            for _ in self.sliding_layer_indices
-        ]
+        # Allocate paged KV cache tensors on GPU (BF16 or Native INT8 2x smaller!)
+        self.full_k_cache: List[torch.Tensor] = []
+        self.full_v_cache: List[torch.Tensor] = []
+        self.sliding_k_cache: List[torch.Tensor] = []
+        self.sliding_v_cache: List[torch.Tensor] = []
+        self.full_k_cache_i8: List[torch.Tensor] = []
+        self.full_v_cache_i8: List[torch.Tensor] = []
+        self.full_k_scales: List[torch.Tensor] = []
+        self.full_v_scales: List[torch.Tensor] = []
+        self.sliding_k_cache_i8: List[torch.Tensor] = []
+        self.sliding_v_cache_i8: List[torch.Tensor] = []
+        self.sliding_k_scales: List[torch.Tensor] = []
+        self.sliding_v_scales: List[torch.Tensor] = []
+
+        if self.use_int8_kv:
+            self.full_k_cache_i8 = [
+                torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=torch.int8)
+                for _ in self.full_layer_indices
+            ]
+            self.full_v_cache_i8 = [
+                torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=torch.int8)
+                for _ in self.full_layer_indices
+            ]
+            self.full_k_scales = [
+                torch.ones((self.num_full_blocks, block_size, n_kv), device=device, dtype=torch.bfloat16)
+                for _ in self.full_layer_indices
+            ]
+            self.full_v_scales = [
+                torch.ones((self.num_full_blocks, block_size, n_kv), device=device, dtype=torch.bfloat16)
+                for _ in self.full_layer_indices
+            ]
+            self.sliding_k_cache_i8 = [
+                torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=torch.int8)
+                for _ in self.sliding_layer_indices
+            ]
+            self.sliding_v_cache_i8 = [
+                torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=torch.int8)
+                for _ in self.sliding_layer_indices
+            ]
+            self.sliding_k_scales = [
+                torch.ones((self.num_sliding_blocks, block_size, n_kv), device=device, dtype=torch.bfloat16)
+                for _ in self.sliding_layer_indices
+            ]
+            self.sliding_v_scales = [
+                torch.ones((self.num_sliding_blocks, block_size, n_kv), device=device, dtype=torch.bfloat16)
+                for _ in self.sliding_layer_indices
+            ]
+        else:
+            self.full_k_cache = [
+                torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+                for _ in self.full_layer_indices
+            ]
+            self.full_v_cache = [
+                torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+                for _ in self.full_layer_indices
+            ]
+            self.sliding_k_cache = [
+                torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+                for _ in self.sliding_layer_indices
+            ]
+            self.sliding_v_cache = [
+                torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+                for _ in self.sliding_layer_indices
+            ]
 
         # Compact conv state pool: 13 layers x (max_batch, 2048, 7) BF16
         self.conv_states: List[torch.Tensor] = [
@@ -1391,6 +1582,21 @@ class _CascadedMLPWeights:
 
 
 @dataclass
+class _BitplaneMLPWeights:
+    """Wave 6 Alien #4: Bitplane-Split W1 (MSB-2 + LSB-2) + W3 (INT4) + K-Transposed W2_T (INT4)."""
+    w1_hi_q2: torch.Tensor
+    w1_lo_q2: torch.Tensor
+    w1_sc: torch.Tensor
+    w1_zr: torch.Tensor
+    w3_qw: torch.Tensor
+    w3_sc: torch.Tensor
+    w3_zr: torch.Tensor
+    w2_t_qw: torch.Tensor
+    w2_t_sc: torch.Tensor
+    w2_t_zr: torch.Tensor
+
+
+@dataclass
 class _ConvLayerWeights:
     operator_norm: torch.Tensor
     post_operator_norm: torch.Tensor
@@ -1399,12 +1605,13 @@ class _ConvLayerWeights:
     in_proj: FusedLinearWeight       # (6144, 2048) standard or interleaved bcx
     conv_weight: torch.Tensor        # (2048, 7) BF16
     out_proj: FusedLinearWeight      # (2048, 2048)
-    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded layers (saves 540 MB VRAM!)
-    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded layers
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane layers (saves 540 MB VRAM!)
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane layers
     in_proj_interleaved: bool = False
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
     cascaded_mlp: Optional[_CascadedMLPWeights] = None
+    bitplane_mlp: Optional[_BitplaneMLPWeights] = None
 
 
 @dataclass
@@ -1418,11 +1625,12 @@ class _AttnLayerWeights:
     o_proj: FusedLinearWeight        # (2048, 2048)
     q_norm: torch.Tensor             # (128,)
     k_norm: torch.Tensor             # (128,)
-    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded layers
-    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded layers
+    w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane layers
+    w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane layers
     w13_e8p: Optional[_E8PWeights] = None
     use_sparse_w2: bool = False
     cascaded_mlp: Optional[_CascadedMLPWeights] = None
+    bitplane_mlp: Optional[_BitplaneMLPWeights] = None
 
 
 @dataclass
@@ -1663,6 +1871,9 @@ class PolyInferEngine:
         "alien_v4_cascaded",
         "alien_v4_cascaded_spec",
         "alien_v5_self_spec",
+        "alien_v6_bitplane_w4a8",
+        "alien_v6_hybrid_cascaded",
+        "alien_v6_w4a8_spec",
     )
 
     def __init__(
@@ -1677,14 +1888,22 @@ class PolyInferEngine:
         use_hadamard_w4a16: Optional[bool] = None,
         sparse_w2_thresh: float = 0.03,
         cascaded_gate_thresh: float = 0.15,
+        target_keep_frac: float = 0.42,
         coarse_lm_rank: int = 128,
         draft_target_layers: int = 6,
+        use_int8_kv: Optional[bool] = None,
         device: str = "cuda",
     ) -> None:
         if mode not in self.VALID_MODES:
             raise ValueError(f"Unsupported mode: {mode}. Valid: {self.VALID_MODES}")
 
         self.mode = mode
+        self.is_v6 = mode in ("alien_v6_bitplane_w4a8", "alien_v6_hybrid_cascaded", "alien_v6_w4a8_spec")
+        self.is_bitplane = mode == "alien_v6_bitplane_w4a8"
+        self.is_hybrid_cascaded = mode == "alien_v6_hybrid_cascaded"
+        # Full W4A8 (K=2048 + K=7680) only for bitplane mode; hybrid_cascaded & w4a8_spec use LOP3 on K=2048 and __dp4a ONLY on W2 (K=7680)!
+        self.is_w4a8 = mode == "alien_v6_bitplane_w4a8"
+        self.is_w4a8_w2_only = mode in ("alien_v6_hybrid_cascaded", "alien_v6_w4a8_spec")
         self.is_alien = mode in (
             "alien_w4a16",
             "alien_e8p_sparse",
@@ -1692,10 +1911,20 @@ class PolyInferEngine:
             "alien_v4_cascaded",
             "alien_v4_cascaded_spec",
             "alien_v5_self_spec",
+            "alien_v6_bitplane_w4a8",
+            "alien_v6_hybrid_cascaded",
+            "alien_v6_w4a8_spec",
         )
         self.is_e8p_sparse = mode == "alien_e8p_sparse"
-        self.is_cascaded = mode in ("alien_v4_cascaded", "alien_v4_cascaded_spec", "alien_v5_self_spec")
+        self.is_cascaded = mode in (
+            "alien_v4_cascaded",
+            "alien_v4_cascaded_spec",
+            "alien_v5_self_spec",
+            "alien_v6_hybrid_cascaded",
+        )
         self.is_w4a16 = mode != "bf16_megakernel"
+        self.use_int8_kv = self.is_v6 if use_int8_kv is None else bool(use_int8_kv)
+        self.target_keep_frac = float(target_keep_frac)
         self.draft_target_layers = int(draft_target_layers)
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
         # Default Hadamard OFF in alien_* modes (saves 48 PyTorch matmul launches -> ~0.60 ms/tok!)
@@ -1723,20 +1952,41 @@ class PolyInferEngine:
             torch.empty((16384 * 2048,), device=self.device, dtype=self.dtype) if self.is_w4a16 else None
         )
 
-        # Wave 4/5 Alien #2: pre-allocated CUDAGraph-safe cascaded SwiGLU scratch buffers (< 100 KB total!)
+        # Wave 4/5/6: pre-allocated CUDAGraph-safe cascaded/bitplane & W4A8 INT8 activation buffers (< 200 KB!)
         self._casc_active_count: Optional[torch.Tensor] = None
         self._casc_active_ids: Optional[torch.Tensor] = None
         self._casc_active_silu: Optional[torch.Tensor] = None
         self._casc_active_act: Optional[torch.Tensor] = None
         self._casc_x_norm: Optional[torch.Tensor] = None
         self._next_op_norm_buf: Optional[torch.Tensor] = None
-        if self.is_cascaded:
+        self._bp_msb_partial: Optional[torch.Tensor] = None
+        if self.is_cascaded or self.is_bitplane:
             self._casc_active_count = torch.zeros((1,), device=self.device, dtype=torch.int32)
             self._casc_active_ids = torch.zeros((7680,), device=self.device, dtype=torch.int32)
             self._casc_active_silu = torch.zeros((7680,), device=self.device, dtype=self.dtype)
             self._casc_active_act = torch.zeros((7680,), device=self.device, dtype=self.dtype)
             self._casc_x_norm = torch.zeros((1, 2048), device=self.device, dtype=self.dtype)
             self._next_op_norm_buf = torch.zeros((1, 2048), device=self.device, dtype=self.dtype)
+            if self.is_bitplane:
+                self._bp_msb_partial = torch.zeros((7680,), device=self.device, dtype=torch.float32)
+
+        # Wave 6 W4A8 __dp4a packed INT8 activation buffers (supports B <= 8!)
+        self._q8_2048: Optional[torch.Tensor] = None
+        self._q8_sc_2048: Optional[torch.Tensor] = None
+        self._q8_sum_2048: Optional[torch.Tensor] = None
+        self._q8_7680: Optional[torch.Tensor] = None
+        self._q8_sc_7680: Optional[torch.Tensor] = None
+        self._q8_sum_7680: Optional[torch.Tensor] = None
+        if self.is_w4a8 or self.is_w4a8_w2_only:
+            self._q8_2048 = torch.zeros((8, 2048 // 4), device=self.device, dtype=torch.int32)
+            self._q8_sc_2048 = torch.zeros((8, 2048 // 128), device=self.device, dtype=torch.float32)
+            self._q8_sum_2048 = torch.zeros((8, 2048 // 128), device=self.device, dtype=torch.int32)
+            self._q8_7680 = torch.zeros((8, 7680 // 4), device=self.device, dtype=torch.int32)
+            self._q8_sc_7680 = torch.zeros((8, 7680 // 128), device=self.device, dtype=torch.float32)
+            self._q8_sum_7680 = torch.zeros((8, 7680 // 128), device=self.device, dtype=torch.int32)
+
+        self.layer_gate_thresh: List[float] = [self.cascaded_gate_thresh] * 24
+        self._bitplane_calibrated: bool = False
 
         self.model_dir = _resolve_model_dir(model_path)
         self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
@@ -1765,11 +2015,12 @@ class PolyInferEngine:
         self.layers: List[_ConvLayerWeights | _AttnLayerWeights] = []
         self._load_and_fuse_weights()
 
-        # Allocate Hybrid Paged KV + Conv state cache manager
+        # Allocate Hybrid Paged KV + Conv state cache manager (Native INT8 KV for Wave 6!)
         self.cache = HybridPagedCacheManager(
             config=self.config,
             max_batch=max_batch,
             max_seq_len=max_seq_len,
+            use_int8_kv=self.use_int8_kv and self.kb._has_qk_rope_kv_int8 and self.kb._has_paged_gqa_int8,
             device=self.device,
             dtype=self.dtype,
         )
@@ -1872,23 +2123,49 @@ class PolyInferEngine:
                     and self.kb._has_casc_w2t
                     and self.kb._has_pack_w2_t
                 )
+                use_bitplane_layer = (
+                    self.is_bitplane
+                    and is_inner
+                    and self.kb._has_pack_bp_w1
+                    and self.kb._has_pack_w2_t
+                    and self.kb._has_bp_w1_msb
+                    and self.kb._has_bp_w1_lsb_w3
+                )
 
                 op_norm = get_t(f"{p}.operator_norm.weight")
                 post_op_norm = get_t(f"{p}.post_operator_norm.weight")
                 ffn_norm = get_t(f"{p}.ffn_norm.weight")
                 post_ffn_norm = get_t(f"{p}.post_ffn_norm.weight")
 
-                # Load MLP weights; on cascaded inner layers 1..22, drop dense w13 & w2 to save ~540 MB VRAM!
+                # Load MLP weights; on cascaded/bitplane inner layers 1..22, drop dense w13 & w2 to save ~540 MB VRAM!
                 w1 = get_t(f"{p}.feed_forward.w1.weight")
                 w3 = get_t(f"{p}.feed_forward.w3.weight")
                 w2_bf16 = get_t(f"{p}.feed_forward.w2.weight")
 
                 cascaded_mlp: Optional[_CascadedMLPWeights] = None
+                bitplane_mlp: Optional[_BitplaneMLPWeights] = None
                 w13_e8p: Optional[_E8PWeights] = None
                 w13: Optional[FusedLinearWeight] = None
                 w2: Optional[FusedLinearWeight] = None
 
-                if use_cascaded_layer:
+                if use_bitplane_layer:
+                    w1_hi, w1_lo, w1_sc, w1_zr = self.kb.quant.pack_bitplane_w1_int4(w1)
+                    w3_qw, w3_sc, w3_zr = self.kb.pack_int4(w3)
+                    w2t_qw, w2t_sc, w2t_zr = self.kb.quant.pack_w2_transposed_int4(w2_bf16)
+                    bitplane_mlp = _BitplaneMLPWeights(
+                        w1_hi_q2=w1_hi,
+                        w1_lo_q2=w1_lo,
+                        w1_sc=w1_sc,
+                        w1_zr=w1_zr,
+                        w3_qw=w3_qw,
+                        w3_sc=w3_sc,
+                        w3_zr=w3_zr,
+                        w2_t_qw=w2t_qw,
+                        w2_t_sc=w2t_sc,
+                        w2_t_zr=w2t_zr,
+                    )
+                    del w1, w3, w2_bf16
+                elif use_cascaded_layer:
                     w1_qw, w1_sc, w1_zr = self.kb.pack_int4(w1)
                     w3_qw, w3_sc, w3_zr = self.kb.pack_int4(w3)
                     w2t_res = self.kb.quant.pack_w2_transposed_int4(w2_bf16)
@@ -1953,6 +2230,7 @@ class PolyInferEngine:
                         w13_e8p=w13_e8p,
                         use_sparse_w2=use_sparse_w2_layer,
                         cascaded_mlp=cascaded_mlp,
+                        bitplane_mlp=bitplane_mlp,
                     )
                     del in_proj_bf16, out_proj_bf16
                 else:
@@ -1984,6 +2262,7 @@ class PolyInferEngine:
                         w13_e8p=w13_e8p,
                         use_sparse_w2=use_sparse_w2_layer,
                         cascaded_mlp=cascaded_mlp,
+                        bitplane_mlp=bitplane_mlp,
                     )
                     del qkvg_bf16, o_proj_bf16
 
@@ -2093,6 +2372,7 @@ class PolyInferEngine:
         slid_slot_t: torch.Tensor,
         has_prefix: bool,
         return_all_logits: bool,
+        collect_gate_samples: Optional[Dict[int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         bsz, seq_len = input_ids.shape
         h = F.embedding(input_ids, self.embed_tokens)  # (B, T, 2048) BF16
@@ -2178,31 +2458,68 @@ class PolyInferEngine:
                 q = (q.float() * cos + _pt_rotate_half(q.float()) * sin).to(self.dtype)
                 k = (k.float() * cos + _pt_rotate_half(k.float()) * sin).to(self.dtype)
 
-                # Write K, V into paged cache
-                if is_sliding:
-                    s_idx = self.cache.layer_to_sliding_idx[layer_idx]
-                    k_cache = self.cache.sliding_k_cache[s_idx]
-                    v_cache = self.cache.sliding_v_cache[s_idx]
-                    flat_slots = slid_slot_t
-                    bt = self.cache.sliding_block_tables
-                else:
-                    f_idx = self.cache.layer_to_full_idx[layer_idx]
-                    k_cache = self.cache.full_k_cache[f_idx]
-                    v_cache = self.cache.full_v_cache[f_idx]
-                    flat_slots = full_slot_t
-                    bt = self.cache.full_block_tables
+                # Write K, V into paged cache (Native INT8 or BF16!)
+                if self.cache.use_int8_kv:
+                    if is_sliding:
+                        s_idx = self.cache.layer_to_sliding_idx[layer_idx]
+                        k_cache_i8 = self.cache.sliding_k_cache_i8[s_idx]
+                        v_cache_i8 = self.cache.sliding_v_cache_i8[s_idx]
+                        k_scales = self.cache.sliding_k_scales[s_idx]
+                        v_scales = self.cache.sliding_v_scales[s_idx]
+                        flat_slots = slid_slot_t
+                        bt = self.cache.sliding_block_tables
+                    else:
+                        f_idx = self.cache.layer_to_full_idx[layer_idx]
+                        k_cache_i8 = self.cache.full_k_cache_i8[f_idx]
+                        v_cache_i8 = self.cache.full_v_cache_i8[f_idx]
+                        k_scales = self.cache.full_k_scales[f_idx]
+                        v_scales = self.cache.full_v_scales[f_idx]
+                        flat_slots = full_slot_t
+                        bt = self.cache.full_block_tables
 
-                k_cache.view(-1, 4, 128).index_copy_(0, flat_slots, k.transpose(1, 2).reshape(-1, 4, 128))
-                v_cache.view(-1, 4, 128).index_copy_(0, flat_slots, v.reshape(-1, 4, 128))
+                    k_q8, k_sc = self.kb.quantize_kv_head_int8(k.transpose(1, 2).reshape(-1, 4, 128))
+                    v_q8, v_sc = self.kb.quantize_kv_head_int8(v.reshape(-1, 4, 128))
+                    k_cache_i8.view(-1, 4, 128).index_copy_(0, flat_slots, k_q8)
+                    v_cache_i8.view(-1, 4, 128).index_copy_(0, flat_slots, v_q8)
+                    k_scales.view(-1, 4).index_copy_(0, flat_slots, k_sc)
+                    v_scales.view(-1, 4).index_copy_(0, flat_slots, v_sc)
 
-                # If prefix-cached, gather full K/V up to total_len from paged cache; otherwise use current K/V directly
-                if has_prefix:
-                    n_blks = (total_len + self.cache.block_size - 1) // self.cache.block_size
-                    bt_slice = bt.index_select(0, slot_idx_t)[:, :n_blks].clamp(min=0).long()
-                    k_all = k_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
-                    v_all = v_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
+                    if has_prefix:
+                        n_blks = (total_len + self.cache.block_size - 1) // self.cache.block_size
+                        bt_slice = bt.index_select(0, slot_idx_t)[:, :n_blks].clamp(min=0).long()
+                        k_i8_all = k_cache_i8[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len]
+                        k_sc_all = k_scales[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 1)[:, :total_len]
+                        v_i8_all = v_cache_i8[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len]
+                        v_sc_all = v_scales[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 1)[:, :total_len]
+                        k_all = (k_i8_all.to(self.dtype) * k_sc_all).transpose(1, 2)
+                        v_all = (v_i8_all.to(self.dtype) * v_sc_all).transpose(1, 2)
+                    else:
+                        k_all, v_all = k, v_t
                 else:
-                    k_all, v_all = k, v_t
+                    if is_sliding:
+                        s_idx = self.cache.layer_to_sliding_idx[layer_idx]
+                        k_cache = self.cache.sliding_k_cache[s_idx]
+                        v_cache = self.cache.sliding_v_cache[s_idx]
+                        flat_slots = slid_slot_t
+                        bt = self.cache.sliding_block_tables
+                    else:
+                        f_idx = self.cache.layer_to_full_idx[layer_idx]
+                        k_cache = self.cache.full_k_cache[f_idx]
+                        v_cache = self.cache.full_v_cache[f_idx]
+                        flat_slots = full_slot_t
+                        bt = self.cache.full_block_tables
+
+                    k_cache.view(-1, 4, 128).index_copy_(0, flat_slots, k.transpose(1, 2).reshape(-1, 4, 128))
+                    v_cache.view(-1, 4, 128).index_copy_(0, flat_slots, v.reshape(-1, 4, 128))
+
+                    # If prefix-cached, gather full K/V up to total_len from paged cache; otherwise use current K/V directly
+                    if has_prefix:
+                        n_blks = (total_len + self.cache.block_size - 1) // self.cache.block_size
+                        bt_slice = bt.index_select(0, slot_idx_t)[:, :n_blks].clamp(min=0).long()
+                        k_all = k_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
+                        v_all = v_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
+                    else:
+                        k_all, v_all = k, v_t
 
                 # GQA repeat 4 -> 16
                 k_rep = k_all.unsqueeze(2).expand(bsz, 4, 4, total_len, 128).reshape(bsz, 16, total_len, 128)
@@ -2224,7 +2541,23 @@ class PolyInferEngine:
 
             # FFN: pre-norm -> fused w13 -> fused SwiGLU -> w2 -> post-norm + residual
             ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-            if layer.w13 is None and layer.cascaded_mlp is not None:
+            if layer.w13 is None and layer.bitplane_mlp is not None:
+                # Zero-redundant-VRAM prefill using bitplane W1 (reconstructed from hi+lo), W3, and W2_T via shared scratch
+                bm = layer.bitplane_mlp
+                inter = bm.w3_qw.shape[0]
+                hid = bm.w3_qw.shape[1] * 8
+                s_buf = scratch[: inter * hid].view(inter, hid) if (scratch is not None and scratch.numel() >= inter * hid) else None
+                # Reconstruct 4-bit W1 from hi_q2 + lo_q2 (16 weights per int32 word)
+                w1_bf16 = _dequant_bitplane_w1(bm.w1_hi_q2, bm.w1_lo_q2, bm.w1_sc, bm.w1_zr, out=s_buf)
+                gate = F.linear(ffn_in, w1_bf16)
+                if collect_gate_samples is not None:
+                    collect_gate_samples[layer_idx] = F.silu(gate.float()).detach()
+                w3_bf16 = self.kb.dequant_int4(bm.w3_qw, bm.w3_sc, bm.w3_zr, out=s_buf)
+                up = F.linear(ffn_in, w3_bf16)
+                swiglu_out = self.kb.swiglu(torch.cat([gate, up], dim=-1), use_poly=self.use_poly_swiglu)
+                w2t_bf16 = self.kb.dequant_int4(bm.w2_t_qw, bm.w2_t_sc, bm.w2_t_zr, out=s_buf)
+                ffn_out = torch.matmul(swiglu_out, w2t_bf16)
+            elif layer.w13 is None and layer.cascaded_mlp is not None:
                 # Zero-redundant-VRAM prefill using cascaded W1, W3, and W2_T (7680 x 2048) via shared scratch
                 cm = layer.cascaded_mlp
                 inter = cm.w1_qw.shape[0]
@@ -2232,6 +2565,8 @@ class PolyInferEngine:
                 s_buf = scratch[: inter * hid].view(inter, hid) if (scratch is not None and scratch.numel() >= inter * hid) else None
                 w1_bf16 = self.kb.dequant_int4(cm.w1_qw, cm.w1_sc, cm.w1_zr, out=s_buf)
                 gate = F.linear(ffn_in, w1_bf16)
+                if collect_gate_samples is not None:
+                    collect_gate_samples[layer_idx] = F.silu(gate.float()).detach()
                 w3_bf16 = self.kb.dequant_int4(cm.w3_qw, cm.w3_sc, cm.w3_zr, out=s_buf)
                 up = F.linear(ffn_in, w3_bf16)
                 swiglu_out = self.kb.swiglu(torch.cat([gate, up], dim=-1), use_poly=self.use_poly_swiglu)
@@ -2248,6 +2583,92 @@ class PolyInferEngine:
             return self.lm_head.forward(h, self.kb, scratch=scratch)
         last_h = h[:, -1, :].contiguous()  # (B, 2048)
         return self.lm_head.forward(last_h, self.kb, scratch=scratch)
+
+    @torch.inference_mode()
+    def calibrate_bitplane_thresholds(
+        self,
+        sample_ids: torch.Tensor,
+        target_keep_frac: Optional[float] = None,
+    ) -> List[float]:
+        """Calibrate per-layer MSB-2bit gate thresholds on real prompt activations (< 0.3s)."""
+        keep_frac = self.target_keep_frac if target_keep_frac is None else float(target_keep_frac)
+        if sample_ids.ndim == 1:
+            sample_ids = sample_ids.unsqueeze(0)
+        inp = sample_ids.to(self.device, dtype=torch.long)
+        bsz, seq_len = inp.shape
+
+        self.cache.reset_all(clear_prefix_cache=True)
+        full_slots_all: List[List[int]] = []
+        slid_slots_all: List[List[int]] = []
+        for s_idx in range(bsz):
+            fs, ss, _ = self.cache.allocate_prefill_tokens(s_idx, seq_len)
+            full_slots_all.append(fs)
+            slid_slots_all.append(ss)
+
+        gate_samples: Dict[int, torch.Tensor] = {}
+        _ = self._prefill_forward(
+            input_ids=inp,
+            start_pos=0,
+            slots=list(range(bsz)),
+            slot_idx_t=torch.arange(bsz, device=self.device, dtype=torch.long),
+            full_slot_t=torch.tensor(full_slots_all, device=self.device, dtype=torch.long).reshape(-1),
+            slid_slot_t=torch.tensor(slid_slots_all, device=self.device, dtype=torch.long).reshape(-1),
+            has_prefix=False,
+            return_all_logits=False,
+            collect_gate_samples=gate_samples,
+        )
+        self.cache.reset_all(clear_prefix_cache=True)
+
+        if gate_samples and self.kb._has_cal_gate_thresh:
+            cal_map = self.kb.quant.calibrate_per_layer_gate_thresholds(
+                gate_samples,
+                target_keep_frac=keep_frac,
+                dense_layers=(0, self.config.num_hidden_layers - 1),
+            )
+            for l_idx, tau in cal_map.items():
+                self.layer_gate_thresh[l_idx] = float(tau)
+        elif gate_samples:
+            for l_idx, samp in gate_samples.items():
+                if l_idx in (0, self.config.num_hidden_layers - 1):
+                    self.layer_gate_thresh[l_idx] = 0.0
+                else:
+                    flat = samp.abs().float().flatten()
+                    k = max(1, min(flat.numel(), int(round((1.0 - keep_frac) * flat.numel()))))
+                    self.layer_gate_thresh[l_idx] = float(flat.kthvalue(k).values.item())
+
+        self._bitplane_calibrated = True
+        # Invalidate any previously captured graphs so new thresholds are baked into CUDAGraph
+        self.graphs.clear()
+        self.verify_graphs.clear()
+        return list(self.layer_gate_thresh)
+
+    def _w4a8_or_w4a16_linear(
+        self,
+        x: torch.Tensor,
+        weight: FusedLinearWeight,
+        q8_buf: Optional[torch.Tensor],
+        sc_buf: Optional[torch.Tensor],
+        sum_buf: Optional[torch.Tensor],
+        is_w2: bool = False,
+    ) -> torch.Tensor:
+        """Run W4A8 __dp4a GEMV for B <= 8 when enabled (full W4A8 or W2-only hybrid), else LOP3 W4A16."""
+        bsz = x.shape[0]
+        use_dp4a = self.is_w4a8 or (self.is_w4a8_w2_only and is_w2)
+        if (
+            use_dp4a
+            and weight.is_int4
+            and not weight.use_hadamard
+            and x.ndim == 2
+            and bsz <= 8
+            and self.kb._has_quant_q8
+            and self.kb._has_w4a8_gemv
+            and q8_buf is not None
+        ):
+            xq, xs, xsum = self.kb.quant_int8_g128_pack(
+                x, out_q8=q8_buf[:bsz], out_scales=sc_buf[:bsz], out_sums=sum_buf[:bsz]
+            )
+            return self.kb.w4a8_dp4a_gemv(xq, xs, xsum, weight.qweight, weight.scales, weight.zeros)
+        return weight.forward(x, self.kb, scratch=self._dequant_scratch)
 
     # -----------------------------------------------------------------------
     # Single-Step Decode Forward (CUDAGraph-Capturable, Zero Allocation!)
@@ -2282,9 +2703,10 @@ class PolyInferEngine:
         slid_sin_b = self.sliding_sin.index_select(0, pos_long)
 
         use_m2_ffn = self.is_w4a16 and bsz <= 8 and self.kb._has_fused_norm_w13_swiglu
+        use_w4a8 = self.is_w4a8 and bsz <= 8 and self.kb._has_rmsnorm_q8 and self.kb._has_w4a8_gemv
         use_w5a_epilogue = (
             bsz == 1
-            and self.is_cascaded
+            and (self.is_cascaded or self.is_bitplane)
             and self.kb._has_casc_w2t_fused_epilogue
             and self.kb._casc_w1_takes_reset_count
         )
@@ -2305,7 +2727,7 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state = self.cache.conv_states[c_idx][:bsz]
-                if layer.in_proj_interleaved and bsz == 1 and self.kb._has_fused_conv_l7:
+                if layer.in_proj_interleaved and bsz == 1 and self.kb._has_fused_conv_l7 and not use_w4a8:
                     y = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
                         h_norm,
                         layer.in_proj.qweight,
@@ -2315,55 +2737,74 @@ class PolyInferEngine:
                         layer.conv_weight,
                     )
                 else:
-                    bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (B, 6144)
+                    bcx = self._w4a8_or_w4a16_linear(
+                        h_norm, layer.in_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                    )
                     if layer.in_proj_interleaved:
                         bcx_3 = bcx.view(bsz, self.config.hidden_size, 3)
                         bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
                     y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
-                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
+                op_out = self._w4a8_or_w4a16_linear(
+                    y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
             else:
-                qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (B, 3088)
+                qkvg = self._w4a8_or_w4a16_linear(
+                    h_norm, layer.qkvg, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
                 if layer.layer_type == "sliding_attention":
                     s_idx = self.cache.layer_to_sliding_idx[layer_idx]
-                    k_cache = self.cache.sliding_k_cache[s_idx]
-                    v_cache = self.cache.sliding_v_cache[s_idx]
-                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
-                        qkvg,
-                        layer.q_norm,
-                        layer.k_norm,
-                        slid_cos_b,
-                        slid_sin_b,
-                        k_cache,
-                        v_cache,
-                        slid_slots,
-                        eps,
-                    )
-                    attn_out = self.kb.paged_gqa_decode_gated(
-                        q_rot, gate, k_cache, v_cache, slid_bt, seq_lens, self.config.sliding_window
-                    )
+                    if self.cache.use_int8_kv:
+                        k_ci8 = self.cache.sliding_k_cache_i8[s_idx]
+                        v_ci8 = self.cache.sliding_v_cache_i8[s_idx]
+                        k_sc = self.cache.sliding_k_scales[s_idx]
+                        v_sc = self.cache.sliding_v_scales[s_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write_int8(
+                            qkvg, layer.q_norm, layer.k_norm, slid_cos_b, slid_sin_b,
+                            k_ci8, v_ci8, k_sc, v_sc, slid_slots, eps,
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated_int8(
+                            q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, slid_bt, seq_lens, self.config.sliding_window
+                        )
+                    else:
+                        k_cache = self.cache.sliding_k_cache[s_idx]
+                        v_cache = self.cache.sliding_v_cache[s_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                            qkvg, layer.q_norm, layer.k_norm, slid_cos_b, slid_sin_b, k_cache, v_cache, slid_slots, eps
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated(
+                            q_rot, gate, k_cache, v_cache, slid_bt, seq_lens, self.config.sliding_window
+                        )
                 else:
                     f_idx = self.cache.layer_to_full_idx[layer_idx]
-                    k_cache = self.cache.full_k_cache[f_idx]
-                    v_cache = self.cache.full_v_cache[f_idx]
-                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
-                        qkvg,
-                        layer.q_norm,
-                        layer.k_norm,
-                        full_cos_b,
-                        full_sin_b,
-                        k_cache,
-                        v_cache,
-                        full_slots,
-                        eps,
-                    )
-                    attn_out = self.kb.paged_gqa_decode_gated(
-                        q_rot, gate, k_cache, v_cache, full_bt, seq_lens, 0
-                    )
-                op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
+                    if self.cache.use_int8_kv:
+                        k_ci8 = self.cache.full_k_cache_i8[f_idx]
+                        v_ci8 = self.cache.full_v_cache_i8[f_idx]
+                        k_sc = self.cache.full_k_scales[f_idx]
+                        v_sc = self.cache.full_v_scales[f_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write_int8(
+                            qkvg, layer.q_norm, layer.k_norm, full_cos_b, full_sin_b,
+                            k_ci8, v_ci8, k_sc, v_sc, full_slots, eps,
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated_int8(
+                            q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, full_bt, seq_lens, 0
+                        )
+                    else:
+                        k_cache = self.cache.full_k_cache[f_idx]
+                        v_cache = self.cache.full_v_cache[f_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                            qkvg, layer.q_norm, layer.k_norm, full_cos_b, full_sin_b, k_cache, v_cache, full_slots, eps
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated(
+                            q_rot, gate, k_cache, v_cache, full_bt, seq_lens, 0
+                        )
+                op_out = self._w4a8_or_w4a16_linear(
+                    attn_out, layer.o_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
 
             # Sandwich post-operator norm + residual (+ optional fused pre-FFN norm on non-M2/non-cascaded path)
             ffn_needs_separate_norm = (
-                not (bsz == 1 and layer.cascaded_mlp is not None)
+                not (bsz == 1 and layer.bitplane_mlp is not None)
+                and not (bsz == 1 and layer.cascaded_mlp is not None)
                 and not (bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn)
                 and not (use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard)
             )
@@ -2375,16 +2816,86 @@ class PolyInferEngine:
             else:
                 h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            # FFN: Wave 4/5A Cascaded Gate-First W1->W3 + W2_T -> Wave 3 E8P -> Moonshot M2 -> standard fused
-            if bsz == 1 and layer.cascaded_mlp is not None:
+            # FFN: Wave 6 BitPlane W4A8 -> Wave 4/5A Cascaded -> Wave 3 E8P -> Moonshot M2 -> standard fused
+            if bsz == 1 and layer.bitplane_mlp is not None:
+                bm = layer.bitplane_mlp
+                xq, xs, xsum = self.kb.rmsnorm_quant_int8_g128(
+                    h,
+                    layer.ffn_norm,
+                    eps=eps,
+                    out_q8=self._q8_2048[:1],
+                    out_scales=self._q8_sc_2048[:1],
+                    out_sums=self._q8_sum_2048[:1],
+                )
+                self.kb.bitplane_w1_msb2_predict_dp4a(
+                    xq,
+                    xs,
+                    xsum,
+                    bm.w1_hi_q2,
+                    bm.w1_sc,
+                    bm.w1_zr,
+                    self.layer_gate_thresh[layer_idx],
+                    self._casc_active_ids,
+                    self._bp_msb_partial,
+                    self._casc_active_count,
+                    reset_count=(not use_w5a_epilogue),
+                )
+                self.kb.bitplane_w1_lsb2_refine_w3_dp4a(
+                    xq,
+                    xs,
+                    xsum,
+                    self._casc_active_ids,
+                    self._bp_msb_partial,
+                    self._casc_active_count,
+                    bm.w1_lo_q2,
+                    bm.w1_sc,
+                    bm.w3_qw,
+                    bm.w3_sc,
+                    bm.w3_zr,
+                    active_act=self._casc_active_act,
+                    use_poly=self.use_poly_swiglu,
+                )
+                if use_w5a_epilogue:
+                    next_op_norm = (
+                        self.layers[layer_idx + 1].operator_norm if (layer_idx + 1 < num_layers) else None
+                    )
+                    h = self.kb.ktransposed_sparse_w2_sandwich_residual_w4a16(
+                        self._casc_active_ids,
+                        self._casc_active_act,
+                        self._casc_active_count,
+                        bm.w2_t_qw,
+                        bm.w2_t_sc,
+                        bm.w2_t_zr,
+                        residual=h,
+                        post_norm_w=layer.post_ffn_norm,
+                        eps=eps,
+                        next_norm_w=next_op_norm,
+                        x_next_norm_out=self._next_op_norm_buf if next_op_norm is not None else None,
+                        self_reset_count=True,
+                    )
+                    if next_op_norm is not None:
+                        precomputed_op_norm = self._next_op_norm_buf
+                    continue
+                ffn_out = self.kb.ktransposed_sparse_w2_w4a16(
+                    self._casc_active_ids,
+                    self._casc_active_act,
+                    self._casc_active_count,
+                    bm.w2_t_qw,
+                    bm.w2_t_sc,
+                    bm.w2_t_zr,
+                )
+            elif bsz == 1 and layer.cascaded_mlp is not None:
                 cm = layer.cascaded_mlp
+                gate_tau = (
+                    self.layer_gate_thresh[layer_idx] if self.is_hybrid_cascaded else self.cascaded_gate_thresh
+                )
                 self.kb.cascaded_gate_w1_compact_w4a16(
                     h,
                     layer.ffn_norm,
                     cm.w1_qw,
                     cm.w1_sc,
                     cm.w1_zr,
-                    self.cascaded_gate_thresh,
+                    gate_tau,
                     self._casc_active_ids,
                     self._casc_active_silu,
                     self._casc_active_count,
@@ -2467,7 +2978,9 @@ class PolyInferEngine:
                         thresh=self.sparse_w2_thresh,
                     )
                 else:
-                    ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+                    ffn_out = self._w4a8_or_w4a16_linear(
+                        swiglu_out, layer.w2, self._q8_7680, self._q8_sc_7680, self._q8_sum_7680, is_w2=True
+                    )
             # Fuse post-FFN sandwich norm + residual + next layer's operator_norm when available!
             if self.kb._has_fused_sandwich_prenorm and (layer_idx + 1 < num_layers):
                 h, precomputed_op_norm = self.kb.fused_sandwich_res_prenorm_bf16(
@@ -2639,10 +3152,14 @@ class PolyInferEngine:
             inp = inp.unsqueeze(0)
         bsz, prompt_len = inp.shape
 
+        # Auto-calibrate per-layer gate thresholds on first prompt if not yet calibrated
+        if (self.is_bitplane or self.is_hybrid_cascaded) and not self._bitplane_calibrated:
+            self.calibrate_bitplane_thresholds(inp[:1], target_keep_frac=self.target_keep_frac)
+
         # Speculative fast path for B=1 in speculative modes
         if self.mode == "alien_v5_self_spec" and bsz == 1:
             return self._generate_b1_self_spec(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
-        if self.mode in ("alien_speculative", "alien_v4_cascaded_spec") and bsz == 1:
+        if self.mode in ("alien_speculative", "alien_v4_cascaded_spec", "alien_v6_w4a8_spec") and bsz == 1:
             return self._generate_b1_alien_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
         if self.mode == "w4a16_speculative" and bsz == 1:
             return self._generate_b1_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
@@ -2871,8 +3388,10 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state_0 = self.cache.conv_states[c_idx][:1]
-                # Wave 5B: 1-weight-read batched int4_gemv_bf16 (M <= 8, 0-ULP bit-exact!) + M tiny shortconv updates
-                bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (M, 6144) — 1 weight read!
+                # Wave 5B/6: 1-weight-read batched W4A8 __dp4a or W4A16 GEMV (M <= 8, 0-ULP bit-exact!) + M shortconv updates
+                bcx = self._w4a8_or_w4a16_linear(
+                    h_norm, layer.in_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
                 if layer.in_proj_interleaved:
                     bcx_3 = bcx.view(m_tok, self.config.hidden_size, 3)
                     bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
@@ -2882,46 +3401,62 @@ class PolyInferEngine:
                     conv_history[c_idx][t].copy_(conv_state_0[0])
                     y_steps.append(y_t)
                 y = torch.cat(y_steps, dim=0)
-                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
+                op_out = self._w4a8_or_w4a16_linear(
+                    y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
             else:
-                qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (M, 3088)
+                qkvg = self._w4a8_or_w4a16_linear(
+                    h_norm, layer.qkvg, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
                 if layer.layer_type == "sliding_attention":
                     s_idx = self.cache.layer_to_sliding_idx[layer_idx]
-                    k_cache = self.cache.sliding_k_cache[s_idx]
-                    v_cache = self.cache.sliding_v_cache[s_idx]
-                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
-                        qkvg,
-                        layer.q_norm,
-                        layer.k_norm,
-                        slid_cos_m,
-                        slid_sin_m,
-                        k_cache,
-                        v_cache,
-                        v_slid_slots,
-                        eps,
-                    )
-                    attn_out = self.kb.paged_gqa_decode_gated(
-                        q_rot, gate, k_cache, v_cache, v_slid_bt, v_seq_lens, self.config.sliding_window
-                    )
+                    if self.cache.use_int8_kv:
+                        k_ci8 = self.cache.sliding_k_cache_i8[s_idx]
+                        v_ci8 = self.cache.sliding_v_cache_i8[s_idx]
+                        k_sc = self.cache.sliding_k_scales[s_idx]
+                        v_sc = self.cache.sliding_v_scales[s_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write_int8(
+                            qkvg, layer.q_norm, layer.k_norm, slid_cos_m, slid_sin_m,
+                            k_ci8, v_ci8, k_sc, v_sc, v_slid_slots, eps,
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated_int8(
+                            q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, v_slid_bt, v_seq_lens, self.config.sliding_window
+                        )
+                    else:
+                        k_cache = self.cache.sliding_k_cache[s_idx]
+                        v_cache = self.cache.sliding_v_cache[s_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                            qkvg, layer.q_norm, layer.k_norm, slid_cos_m, slid_sin_m, k_cache, v_cache, v_slid_slots, eps
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated(
+                            q_rot, gate, k_cache, v_cache, v_slid_bt, v_seq_lens, self.config.sliding_window
+                        )
                 else:
                     f_idx = self.cache.layer_to_full_idx[layer_idx]
-                    k_cache = self.cache.full_k_cache[f_idx]
-                    v_cache = self.cache.full_v_cache[f_idx]
-                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
-                        qkvg,
-                        layer.q_norm,
-                        layer.k_norm,
-                        full_cos_m,
-                        full_sin_m,
-                        k_cache,
-                        v_cache,
-                        v_full_slots,
-                        eps,
-                    )
-                    attn_out = self.kb.paged_gqa_decode_gated(
-                        q_rot, gate, k_cache, v_cache, v_full_bt, v_seq_lens, 0
-                    )
-                op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
+                    if self.cache.use_int8_kv:
+                        k_ci8 = self.cache.full_k_cache_i8[f_idx]
+                        v_ci8 = self.cache.full_v_cache_i8[f_idx]
+                        k_sc = self.cache.full_k_scales[f_idx]
+                        v_sc = self.cache.full_v_scales[f_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write_int8(
+                            qkvg, layer.q_norm, layer.k_norm, full_cos_m, full_sin_m,
+                            k_ci8, v_ci8, k_sc, v_sc, v_full_slots, eps,
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated_int8(
+                            q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, v_full_bt, v_seq_lens, 0
+                        )
+                    else:
+                        k_cache = self.cache.full_k_cache[f_idx]
+                        v_cache = self.cache.full_v_cache[f_idx]
+                        q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                            qkvg, layer.q_norm, layer.k_norm, full_cos_m, full_sin_m, k_cache, v_cache, v_full_slots, eps
+                        )
+                        attn_out = self.kb.paged_gqa_decode_gated(
+                            q_rot, gate, k_cache, v_cache, v_full_bt, v_seq_lens, 0
+                        )
+                op_out = self._w4a8_or_w4a16_linear(
+                    attn_out, layer.o_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                )
 
             h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
@@ -2965,7 +3500,7 @@ class PolyInferEngine:
                         )
                     )
                 ffn_out = torch.cat(ffn_steps, dim=0)
-            elif use_m2_ffn and not layer.w13.use_hadamard:
+            elif use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard:
                 swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
                     h,
                     layer.ffn_norm,
@@ -2975,12 +3510,16 @@ class PolyInferEngine:
                     eps=eps,
                     use_poly=self.use_poly_swiglu,
                 )
-                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+                ffn_out = self._w4a8_or_w4a16_linear(
+                    swiglu_out, layer.w2, self._q8_7680, self._q8_sc_7680, self._q8_sum_7680, is_w2=True
+                )
             else:
                 ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
                 gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
                 swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
-                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+                ffn_out = self._w4a8_or_w4a16_linear(
+                    swiglu_out, layer.w2, self._q8_7680, self._q8_sc_7680, self._q8_sum_7680, is_w2=True
+                )
 
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 

@@ -200,32 +200,32 @@ def print_honest_b1_leaderboard(
             f"{alien.get('alien_v4_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Wave 5B: alien_speculative (Prose, 1-Rd)",
-            alien["alien_speculative_prose"]["decode_tok_s"],
-            alien["alien_speculative_prose"]["tpot_ms"],
-            alien["alien_speculative_prose"]["peak_vram_mb"],
-            f"EXACT={alien['alien_speculative_prose'].get('lossless_match', False)}",
+            "Wave 6A: alien_v6_bitplane_w4a8",
+            alien["alien_v6_bitplane_w4a8"]["decode_tok_s"],
+            alien["alien_v6_bitplane_w4a8"]["tpot_ms"],
+            alien["alien_v6_bitplane_w4a8"]["peak_vram_mb"],
+            f"{alien.get('alien_v6_bitplane_w4a8_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Wave 5B: alien_speculative (Code, 1-Rd)",
-            alien["alien_speculative_code"]["decode_tok_s"],
-            alien["alien_speculative_code"]["tpot_ms"],
-            alien["alien_speculative_code"]["peak_vram_mb"],
-            f"EXACT={alien['alien_speculative_code'].get('lossless_match', False)}",
+            "Wave 6A+: alien_v6_hybrid_cascaded",
+            alien["alien_v6_hybrid_cascaded"]["decode_tok_s"],
+            alien["alien_v6_hybrid_cascaded"]["tpot_ms"],
+            alien["alien_v6_hybrid_cascaded"]["peak_vram_mb"],
+            f"{alien.get('alien_v6_hybrid_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Wave 5B: alien_v4_cascaded_spec (Prose)",
-            alien["alien_v4_cascaded_spec_prose"]["decode_tok_s"],
-            alien["alien_v4_cascaded_spec_prose"]["tpot_ms"],
-            alien["alien_v4_cascaded_spec_prose"]["peak_vram_mb"],
-            f"EXACT={alien['alien_v4_cascaded_spec_prose'].get('lossless_match', False)}",
+            "Wave 6B: alien_v6_w4a8_spec (Prose)",
+            alien["alien_v6_w4a8_spec_prose"]["decode_tok_s"],
+            alien["alien_v6_w4a8_spec_prose"]["tpot_ms"],
+            alien["alien_v6_w4a8_spec_prose"]["peak_vram_mb"],
+            f"EXACT={alien['alien_v6_w4a8_spec_prose'].get('lossless_match', False)}",
         ),
         (
-            "Wave 5B: alien_v4_cascaded_spec (Code)",
-            alien["alien_v4_cascaded_spec_code"]["decode_tok_s"],
-            alien["alien_v4_cascaded_spec_code"]["tpot_ms"],
-            alien["alien_v4_cascaded_spec_code"]["peak_vram_mb"],
-            f"EXACT={alien['alien_v4_cascaded_spec_code'].get('lossless_match', False)}",
+            "Wave 6B: alien_v6_w4a8_spec (Code)",
+            alien["alien_v6_w4a8_spec_code"]["decode_tok_s"],
+            alien["alien_v6_w4a8_spec_code"]["tpot_ms"],
+            alien["alien_v6_w4a8_spec_code"]["peak_vram_mb"],
+            f"EXACT={alien['alien_v6_w4a8_spec_code'].get('lossless_match', False)}",
         ),
     ]
 
@@ -252,8 +252,9 @@ def print_honest_b1_leaderboard(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Wave 5 Alien B=1 Benchmark Harness")
+    parser = argparse.ArgumentParser(description="Wave 6 Alien B=1 Benchmark Harness")
     parser.add_argument("--gate-thresh", type=float, default=0.15, help="Cascaded SwiGLU gate threshold")
+    parser.add_argument("--target-keep-frac", type=float, default=0.42, help="Per-layer calibrated gate keep fraction")
     parser.add_argument("--coarse-rank", type=int, default=128, help="Coarse-to-fine LM head SVD rank")
     parser.add_argument("--draft-layers", type=int, default=6, help="Layer-skip self-drafter layer count")
     args = parser.parse_args()
@@ -261,7 +262,7 @@ def main() -> None:
     dev = torch.device("cuda")
     print(
         f"GPU: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__} | "
-        f"gate_thresh={args.gate_thresh} | coarse_rank={args.coarse_rank}"
+        f"gate_thresh={args.gate_thresh} | target_keep_frac={args.target_keep_frac} | coarse_rank={args.coarse_rank}"
     )
 
     b1_baselines: List[Dict[str, Any]] = []
@@ -345,23 +346,102 @@ def main() -> None:
     if ref is not None:
         results["alien_v4_cascaded_fidelity"] = check_b1_fidelity(eng_casc, ref, "alien_v4_cascaded")
     results["alien_v4_cascaded"] = bench_b1_mode(eng_casc, input_ids_1, DECODE_TOKENS, label="alien_v4_cascaded")
-
-    # ------------------------------------------------------------------
-    # 4. Wave 5B Mode D: alien_v4_cascaded_spec (Prompt-Ngram + Wave 5A Fused Cascaded M=5 Verify)
-    # ------------------------------------------------------------------
-    print("\n=== Wave 5B Mode 4: alien_v4_cascaded_spec (Dual-Prompt Prose + Code, Prompt-Ngram + Cascaded M=5) ===")
-    results["alien_v4_cascaded_spec_prose"] = bench_spec_prompt(
-        eng_casc, "alien_v4_cascaded", "alien_v4_cascaded_spec", input_ids_1, DECODE_TOKENS, "alien_v4_cascaded_spec (Prose)"
-    )
-    results["alien_v4_cascaded_spec_code"] = bench_spec_prompt(
-        eng_casc, "alien_v4_cascaded", "alien_v4_cascaded_spec", code_ids, DECODE_TOKENS, "alien_v4_cascaded_spec (Code)"
-    )
-
     del eng_casc
     clear_cuda()
 
+    # ------------------------------------------------------------------
+    # 4. Wave 6A Mode D: alien_v6_bitplane_w4a8 (BitPlane MSB-2 W1 + W4A8 __dp4a + Native INT8 KV)
+    # ------------------------------------------------------------------
+    print("\n=== Wave 6A Mode 4: alien_v6_bitplane_w4a8 (BitPlane W1 + W4A8 __dp4a + INT8 KV) ===")
+    eng_v6_bp = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_v6_bitplane_w4a8",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        target_keep_frac=args.target_keep_frac,
+        coarse_lm_rank=args.coarse_rank,
+    )
+    taus = eng_v6_bp.calibrate_bitplane_thresholds(input_ids_1, target_keep_frac=args.target_keep_frac)
+    print(f"  Calibrated per-layer tau_msb (L1..L5 sample): {[round(t, 4) for t in taus[1:6]]}")
+    if ref is not None:
+        results["alien_v6_bitplane_w4a8_fidelity"] = check_b1_fidelity(eng_v6_bp, ref, "alien_v6_bitplane_w4a8")
+    results["alien_v6_bitplane_w4a8"] = bench_b1_mode(
+        eng_v6_bp, input_ids_1, DECODE_TOKENS, label="alien_v6_bitplane_w4a8"
+    )
+    # Print 20-token generated text sample to verify coherence!
+    try:
+        from transformers import AutoTokenizer
+        tok_v6 = AutoTokenizer.from_pretrained(str(eng_v6_bp.model_dir), trust_remote_code=True)
+        sample_out, _ = eng_v6_bp.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
+        gen_txt = tok_v6.decode(sample_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
+        print(f"  [alien_v6_bitplane_w4a8 20-tok sample]: {gen_txt!r}")
+        results["alien_v6_bitplane_w4a8_sample_20tok"] = gen_txt
+    except Exception:
+        pass
+    del eng_v6_bp
+    clear_cuda()
+
+    # ------------------------------------------------------------------
+    # 5. Wave 6A+ Mode E: alien_v6_hybrid_cascaded (Flagship Pure Non-Speculative B=1!)
+    # ------------------------------------------------------------------
+    print("\n=== Wave 6A+ Mode 5: alien_v6_hybrid_cascaded (LOP3 Cascaded + Calibrated tau + W2 __dp4a + INT8 KV) ===")
+    eng_v6_hyb = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_v6_hybrid_cascaded",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        target_keep_frac=args.target_keep_frac,
+        coarse_lm_rank=args.coarse_rank,
+    )
+    taus_hyb = eng_v6_hyb.calibrate_bitplane_thresholds(input_ids_1, target_keep_frac=args.target_keep_frac)
+    print(f"  Calibrated per-layer tau_gate (L1..L5 sample): {[round(t, 4) for t in taus_hyb[1:6]]}")
+    if ref is not None:
+        results["alien_v6_hybrid_cascaded_fidelity"] = check_b1_fidelity(
+            eng_v6_hyb, ref, "alien_v6_hybrid_cascaded"
+        )
+    results["alien_v6_hybrid_cascaded"] = bench_b1_mode(
+        eng_v6_hyb, input_ids_1, DECODE_TOKENS, label="alien_v6_hybrid_cascaded"
+    )
+    try:
+        from transformers import AutoTokenizer
+        tok_hyb = AutoTokenizer.from_pretrained(str(eng_v6_hyb.model_dir), trust_remote_code=True)
+        hyb_out, _ = eng_v6_hyb.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
+        hyb_txt = tok_hyb.decode(hyb_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
+        print(f"  [alien_v6_hybrid_cascaded 20-tok sample]: {hyb_txt!r}")
+        results["alien_v6_hybrid_cascaded_sample_20tok"] = hyb_txt
+    except Exception:
+        pass
+    del eng_v6_hyb
+    clear_cuda()
+
+    # ------------------------------------------------------------------
+    # 6. Wave 6B Mode F: alien_v6_w4a8_spec (Hybrid LOP3 K=2048 + W2 __dp4a M=5 + INT8 KV, EXACT=True)
+    # ------------------------------------------------------------------
+    print("\n=== Wave 6B Mode 6: alien_v6_w4a8_spec (LOP3 K=2048 + W2 __dp4a M=5 + INT8 KV, EXACT=True) ===")
+    eng_v6_spec = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_v6_w4a8_spec",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        coarse_lm_rank=args.coarse_rank,
+    )
+    results["alien_v6_w4a8_spec_prose"] = bench_spec_prompt(
+        eng_v6_spec, "alien_w4a16", "alien_v6_w4a8_spec", input_ids_1, DECODE_TOKENS, "alien_v6_w4a8_spec (Prose)"
+    )
+    results["alien_v6_w4a8_spec_code"] = bench_spec_prompt(
+        eng_v6_spec, "alien_w4a16", "alien_v6_w4a8_spec", code_ids, DECODE_TOKENS, "alien_v6_w4a8_spec (Code)"
+    )
+    del eng_v6_spec
+    clear_cuda()
+
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"\nSaved Wave 5 Alien B=1 results to {OUT_JSON}")
+    print(f"\nSaved Wave 6 Alien B=1 results to {OUT_JSON}")
     print_honest_b1_leaderboard(b1_baselines, results)
 
 

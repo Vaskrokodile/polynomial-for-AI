@@ -18,6 +18,7 @@ from quant_factor import (
     POLY_SILU_COEFFS,
     SpeculativeDecoder,
     build_coarse_to_fine_lm_head,
+    calibrate_per_layer_gate_thresholds,
     dequant_e8p_2bit,
     dequant_int4_group128,
     estimate_gate_threshold,
@@ -25,6 +26,7 @@ from quant_factor import (
     get_e8p_codebook_256,
     get_hadamard_matrix,
     interleave_conv_inproj_bcx,
+    pack_bitplane_w1_int4,
     pack_fused_qkv_int4,
     pack_int4_group128,
     pack_w2_transposed_int4,
@@ -616,6 +618,95 @@ def test_wave5_fused_qkv_and_layer_skip(device: torch.device) -> None:
     print("  [PASS] Wave 5 fused QKV packer & zero-KV layer-skip schedule verified.")
 
 
+def test_wave6_bitplane_w1_and_gate_calibration(device: torch.device) -> None:
+    print("\n=== 10. Wave 6: BitPlane-Sliced W1 (__dp4a) & Per-Layer Gate Calibration ===")
+    assert "pack_bitplane_w1_int4" in quant_factor.__all__
+    assert "calibrate_per_layer_gate_thresholds" in quant_factor.__all__
+
+    torch.manual_seed(66)
+    R, K = 7680, 2048
+    W1 = (torch.randn(R, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    # Warmup
+    _ = pack_bitplane_w1_int4(W1[:256])
+    torch.cuda.synchronize()
+
+    iters = 10
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        w1_hi, w1_lo, sc, zr = pack_bitplane_w1_int4(W1)
+    torch.cuda.synchronize()
+    pack_ms = ((time.perf_counter() - t0) / iters) * 1000.0
+
+    assert w1_hi.shape == (R, K // 16) and w1_hi.dtype == torch.int32
+    assert w1_lo.shape == (R, K // 16) and w1_lo.dtype == torch.int32
+    assert sc.shape == (R, K // 128) and sc.dtype == torch.bfloat16
+    assert zr.shape == (R, K // 128) and zr.dtype == torch.bfloat16
+
+    # Unpack via exact 4-lane __dp4a formula: ((word >> (2*k)) & 0x03030303)
+    def _unpack_dp4a_2bit(packed: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((R, K // 16, 4, 4), device=device, dtype=torch.int32)
+        for k in range(4):
+            lane_word = (packed >> (2 * k)) & 0x03030303
+            for b in range(4):
+                out[..., b, k] = (lane_word >> (8 * b)) & 0x3
+        return out.reshape(R, K)
+
+    q_hi = _unpack_dp4a_2bit(w1_hi)
+    q_lo = _unpack_dp4a_2bit(w1_lo)
+    q4_rebuilt = 4 * q_hi + q_lo
+
+    # Compare bit-exact against pack_int4_group128(W1)
+    qw4_ref, sc_ref, zr_ref = pack_int4_group128(W1)
+    assert torch.equal(sc, sc_ref) and torch.equal(zr, zr_ref)
+    shifts = torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+    q4_ref = ((qw4_ref.unsqueeze(-1) >> shifts) & 0xF).reshape(R, K)
+
+    bit_max_abs = (q4_rebuilt - q4_ref).abs().max().item()
+    assert bit_max_abs == 0, f"4*q_hi + q_lo != q4! max_abs={bit_max_abs}"
+
+    # Verify reconstructed float32 weights match dequant_int4_group128 with 0.0 error
+    w_bp = (
+        q4_rebuilt.reshape(R, K // 128, 128).float() - zr.float().unsqueeze(-1)
+    ) * sc.float().unsqueeze(-1)
+    w_ref = dequant_int4_group128(qw4_ref, sc_ref, zr_ref, out_dtype=torch.float32)
+    fp_max_abs = (w_bp.reshape(R, K) - w_ref).abs().max().item()
+    assert fp_max_abs == 0.0, f"BitPlane float dequant mismatch: {fp_max_abs}"
+
+    # Test calibrate_per_layer_gate_thresholds across 24 layers
+    gate_samples = {
+        idx: F.silu(torch.randn(16, 7680, device=device, dtype=torch.bfloat16)) * (0.5 + 0.05 * idx)
+        for idx in range(24)
+    }
+    thresholds = calibrate_per_layer_gate_thresholds(
+        gate_samples, target_keep_frac=0.45, dense_layers=(0, 23)
+    )
+    assert len(thresholds) == 24
+    assert thresholds[0] == 0.0 and thresholds[23] == 0.0
+    max_keep_err = 0.0
+    for idx in range(1, 23):
+        tau = thresholds[idx]
+        assert tau > 0.0
+        abs_s = gate_samples[idx].abs().float()
+        keep_ge = (abs_s >= tau).float().mean().item()
+        keep_gt = (abs_s > tau).float().mean().item()
+        # Exact quantile bracket (accounts for discrete BF16 tie bins)
+        assert keep_gt <= 0.45 + 1e-4 and keep_ge >= 0.45 - 1e-4
+        max_keep_err = max(max_keep_err, abs(keep_ge - 0.45))
+    assert max_keep_err < 0.015, f"Gate calibration drift too large: {max_keep_err:.4f}"
+
+    print(
+        f"  7680x2048 BitPlane W1 pack time: {pack_ms:.2f} ms | "
+        f"4*q_hi+q_lo vs q4 max_abs={bit_max_abs:.1f} | dequant max_abs={fp_max_abs:.1e}"
+    )
+    print(
+        f"  Per-layer gate calibration (24 layers, dense=(0,23)): "
+        f"tau[0]={thresholds[0]:.1f}, tau[12]={thresholds[12]:.4f}, tau[23]={thresholds[23]:.1f} | "
+        f"max keep_frac err={max_keep_err:.5f}"
+    )
+    print("  [PASS] Wave 6 BitPlane W1 (__dp4a) & per-layer gate calibration verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -629,6 +720,7 @@ def main() -> None:
     test_e8p_2bit_quantization(device)
     test_w2_transposed_and_gate_threshold(device)
     test_wave5_fused_qkv_and_layer_skip(device)
+    test_wave6_bitplane_w1_and_gate_calibration(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

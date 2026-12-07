@@ -1554,6 +1554,125 @@ def select_layer_skip_draft_layers(
     return [0] + chosen + [n_layers - 1]
 
 
+# =============================================================================
+# 8. Wave 6: BitPlane-Sliced W1 (2-bit MSB + 2-bit LSB __dp4a) & Gate Calibration
+# =============================================================================
+
+
+def _pack_2bit_dp4a_lanes(v: torch.Tensor) -> torch.Tensor:
+    """Pack 2-bit unsigned tensor `v (R, K)` in `{0, 1, 2, 3}` into `(R, K // 16)` int32
+    using 4-lane `__dp4a` byte-interleaved layout:
+      - Reshape to `(R, K // 16, 4, 4)` with axis -2 = byte `b in {0..3}`, axis -1 = sub-lane `k in {0..3}`
+      - Element `4*b + k` goes into bits `(2*k .. 2*k+1)` of byte `b`
+      - Algebraic unpack: `((word >> (2*k)) & 0x03030303)` yields `[v(k), v(4+k), v(8+k), v(12+k)]`
+        in bytes `0, 1, 2, 3` (ready for direct `__dp4a` dot product!).
+    """
+    R, K = v.shape
+    v4 = v.reshape(R, K // 16, 4, 4)
+    bytes_4 = (
+        v4[..., 0]
+        | (v4[..., 1] << 2)
+        | (v4[..., 2] << 4)
+        | (v4[..., 3] << 6)
+    )  # (R, K // 16, 4)
+    word = (
+        bytes_4[..., 0]
+        | (bytes_4[..., 1] << 8)
+        | (bytes_4[..., 2] << 16)
+        | (bytes_4[..., 3] << 24)
+    ).contiguous()
+    return word
+
+
+@torch.no_grad()
+def pack_bitplane_w1_int4(
+    weight: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack `W1 (R, K)` into BitPlane-Sliced 2-bit MSB + 2-bit LSB 4-lane `__dp4a` tensors.
+
+    Uses the exact same per-group-128 asymmetric 4-bit quantization as `pack_int4_group128`,
+    then splits `q4 in {0..15}` into:
+      - `q_hi = (q4 >> 2) & 3` (2-bit MSB plane -> fast W1 gate sign/magnitude prediction)
+      - `q_lo = q4 & 3`        (2-bit LSB plane -> bit-exact refinement for surviving rows)
+    Guarantees `4 * q_hi + q_lo == q4` bit-exact (`max_abs = 0.0`).
+
+    Returns:
+        `(w1_hi_q2, w1_lo_q2, scales, zeros)`:
+          - `w1_hi_q2`: torch.int32    `(R, K // 16)`
+          - `w1_lo_q2`: torch.int32    `(R, K // 16)`
+          - `scales`:   torch.bfloat16 `(R, K // group_size)`
+          - `zeros`:    torch.bfloat16 `(R, K // group_size)`
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    R, K = weight.shape
+    if group_size % 16 != 0:
+        raise ValueError(f"group_size must be a multiple of 16, got {group_size}")
+    if K % group_size != 0:
+        raise ValueError(f"in_features ({K}) must be divisible by group_size ({group_size})")
+
+    n_groups = K // group_size
+    w_f32 = weight.detach().to(torch.float32).reshape(R, n_groups, group_size)
+
+    w_min = w_f32.amin(dim=-1)
+    w_max = w_f32.amax(dim=-1)
+    span = w_max - w_min
+
+    is_const = span < 1e-8
+    scale_f32 = torch.where(is_const, w_min.abs().clamp_min(1e-6), span / 15.0)
+    zero_f32 = -w_min / scale_f32
+
+    scales = scale_f32.to(torch.bfloat16).contiguous()
+    zeros = zero_f32.to(torch.bfloat16).contiguous()
+
+    inv_scale = 1.0 / scales.float().unsqueeze(-1)
+    zero_b = zeros.float().unsqueeze(-1)
+    q4 = torch.round(w_f32 * inv_scale + zero_b).clamp_(0.0, 15.0).to(torch.int32).reshape(R, K)
+
+    q_hi = (q4 >> 2) & 3
+    q_lo = q4 & 3
+
+    w1_hi_q2 = _pack_2bit_dp4a_lanes(q_hi)
+    w1_lo_q2 = _pack_2bit_dp4a_lanes(q_lo)
+    return w1_hi_q2, w1_lo_q2, scales, zeros
+
+
+@torch.no_grad()
+def calibrate_per_layer_gate_thresholds(
+    gate_samples_by_layer: Dict[int, torch.Tensor],
+    target_keep_frac: float = 0.45,
+    dense_layers: Tuple[int, ...] = (0, 23),
+) -> Dict[int, float]:
+    """Calibrate per-layer magnitude thresholds for BitPlane-Sliced sparse MLP gating.
+
+    - Layers in `dense_layers` (default `(0, 23)`) get threshold `0.0` (100% dense).
+    - All other layers get `quantile(|samples|, 1.0 - target_keep_frac)`.
+    """
+    dense_set = set(dense_layers)
+    thresholds: Dict[int, float] = {}
+    for layer_idx, samples in gate_samples_by_layer.items():
+        if layer_idx in dense_set or target_keep_frac >= 1.0:
+            thresholds[layer_idx] = 0.0
+        elif target_keep_frac <= 0.0:
+            thresholds[layer_idx] = float("inf")
+        else:
+            abs_vals = samples.detach().abs().float().flatten()
+            if abs_vals.numel() == 0:
+                thresholds[layer_idx] = 0.0
+            elif abs_vals.numel() <= 16_000_000:
+                thresholds[layer_idx] = float(
+                    torch.quantile(abs_vals, 1.0 - target_keep_frac).item()
+                )
+            else:
+                k = max(
+                    1,
+                    min(abs_vals.numel(), int(round((1.0 - target_keep_frac) * abs_vals.numel()))),
+                )
+                thresholds[layer_idx] = float(abs_vals.kthvalue(k).values.item())
+    return thresholds
+
+
 __all__ = [
     "GROUP_SIZE",
     "DEFAULT_SVD_SENSITIVE_NAMES",
@@ -1583,4 +1702,6 @@ __all__ = [
     "estimate_gate_threshold",
     "pack_fused_qkv_int4",
     "select_layer_skip_draft_layers",
+    "pack_bitplane_w1_int4",
+    "calibrate_per_layer_gate_thresholds",
 ]
