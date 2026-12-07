@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
+import quant_factor
 from quant_factor import (
     BaseDrafter,
     EarlyExitDrafter,
@@ -24,11 +25,13 @@ from quant_factor import (
     get_e8p_codebook_256,
     get_hadamard_matrix,
     interleave_conv_inproj_bcx,
+    pack_fused_qkv_int4,
     pack_int4_group128,
     pack_w2_transposed_int4,
     poly_sigmoid,
     poly_silu,
     quantize_e8p_2bit,
+    select_layer_skip_draft_layers,
 )
 
 
@@ -554,6 +557,65 @@ def test_w2_transposed_and_gate_threshold(device: torch.device) -> None:
     print("  [PASS] Transposed W2 Int4 packer & gate threshold verified.")
 
 
+def test_wave5_fused_qkv_and_layer_skip(device: torch.device) -> None:
+    print("\n=== 9. Wave 5: Fused QKV Int4 Packer & Zero-KV Layer-Skip Schedule ===")
+    assert "pack_fused_qkv_int4" in quant_factor.__all__
+    assert "select_layer_skip_draft_layers" in quant_factor.__all__
+
+    # 9a. Fused QKV Int4 packing (LFM3 GQA: Q=2048, K=512, V=512, in=2048)
+    torch.manual_seed(55)
+    K_in = 2048
+    w_q = (torch.randn(2048, K_in, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    w_k = (torch.randn(512, K_in, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    w_v = (torch.randn(512, K_in, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    qw, sc, zr, q_dim, k_dim, v_dim = pack_fused_qkv_int4(w_q, w_k, w_v)
+    assert (q_dim, k_dim, v_dim) == (2048, 512, 512)
+    assert qw.shape == (3072, K_in // 8) and qw.dtype == torch.int32
+    assert sc.shape == (3072, K_in // 128) and sc.dtype == torch.bfloat16
+    assert zr.shape == (3072, K_in // 128) and zr.dtype == torch.bfloat16
+
+    qw_q, sc_q, zr_q = pack_int4_group128(w_q)
+    qw_k, sc_k, zr_k = pack_int4_group128(w_k)
+    qw_v, sc_v, zr_v = pack_int4_group128(w_v)
+    assert torch.equal(qw[:q_dim], qw_q)
+    assert torch.equal(qw[q_dim : q_dim + k_dim], qw_k)
+    assert torch.equal(qw[q_dim + k_dim :], qw_v)
+    assert torch.equal(sc[:q_dim], sc_q) and torch.equal(zr[:q_dim], zr_q)
+    assert torch.equal(sc[q_dim : q_dim + k_dim], sc_k) and torch.equal(zr[q_dim : q_dim + k_dim], zr_k)
+    assert torch.equal(sc[q_dim + k_dim :], sc_v) and torch.equal(zr[q_dim + k_dim :], zr_v)
+
+    # Verify single fused matmul equals 3 separate matmuls
+    x = torch.randn(1, K_in, device=device, dtype=torch.bfloat16)
+    w_qkv_deq = dequant_int4_group128(qw, sc, zr, out_dtype=torch.bfloat16)
+    y_qkv = F.linear(x, w_qkv_deq)
+    y_q_sep = F.linear(x, dequant_int4_group128(qw_q, sc_q, zr_q, out_dtype=torch.bfloat16))
+    y_k_sep = F.linear(x, dequant_int4_group128(qw_k, sc_k, zr_k, out_dtype=torch.bfloat16))
+    y_v_sep = F.linear(x, dequant_int4_group128(qw_v, sc_v, zr_v, out_dtype=torch.bfloat16))
+    assert (y_qkv[:, :q_dim] - y_q_sep).abs().max().item() < 1e-2
+    assert (y_qkv[:, q_dim : q_dim + k_dim] - y_k_sep).abs().max().item() < 1e-2
+    assert (y_qkv[:, q_dim + k_dim :] - y_v_sep).abs().max().item() < 1e-2
+    print("  Fused QKV (3072x2048): 100% BIT-IDENTICAL to separate Q/K/V packs.")
+
+    # 9b. Zero-KV layer-skip draft schedule on 24-layer LFM3 hybrid layout (13 conv, 11 full_attention)
+    lfm3_layer_types = [
+        "conv", "conv", "full_attention", "conv", "full_attention", "conv",
+        "full_attention", "conv", "full_attention", "conv", "full_attention", "conv",
+        "full_attention", "conv", "full_attention", "conv", "full_attention", "conv",
+        "full_attention", "conv", "full_attention", "conv", "full_attention", "conv",
+    ]
+    sched_8 = select_layer_skip_draft_layers(lfm3_layer_types, target_layers=8)
+    sched_6 = select_layer_skip_draft_layers(lfm3_layer_types, target_layers=6)
+    assert sched_8 == select_layer_skip_draft_layers(lfm3_layer_types, target_layers=8)
+    assert len(sched_8) == 8 and sched_8[0] == 0 and sched_8[-1] == 23
+    assert len(sched_6) == 6 and sched_6[0] == 0 and sched_6[-1] == 23
+    assert sched_8 == sorted(set(sched_8)) and sched_6 == sorted(set(sched_6))
+    assert all(lfm3_layer_types[i] != "full_attention" for i in sched_8)
+    assert all(lfm3_layer_types[i] != "full_attention" for i in sched_6)
+    print(f"  Zero-KV draft schedules: target=8 -> {sched_8} | target=6 -> {sched_6}")
+    print("  [PASS] Wave 5 fused QKV packer & zero-KV layer-skip schedule verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -566,6 +628,7 @@ def main() -> None:
     test_interleave_conv_inproj_bcx(device)
     test_e8p_2bit_quantization(device)
     test_w2_transposed_and_gate_threshold(device)
+    test_wave5_fused_qkv_and_layer_skip(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

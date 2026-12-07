@@ -1477,3 +1477,110 @@ def estimate_gate_threshold(
     # kthvalue is 1-indexed; selecting k = round((1 - keep_ratio) * n) leaves ~keep_ratio >= tau
     k = max(1, min(n, int(round((1.0 - keep_ratio) * n))))
     return float(flat.kthvalue(k).values.item())
+
+
+# =============================================================================
+# 7. Wave 5: Fused QKV Int4 Packer & Zero-KV Layer-Skip Draft Schedule
+# =============================================================================
+
+
+@torch.no_grad()
+def pack_fused_qkv_int4(
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    w_v: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
+    """Pack Q, K, V projections into a single concatenated W4A16 matrix so Q+K+V
+    executes in 1 `int4_gemv_bf16` launch instead of 3 (-22 launches/token on LFM3).
+
+    Args:
+        w_q: Query weight `(q_dim, K)` (e.g. `(2048, 2048)`).
+        w_k: Key weight   `(k_dim, K)` (e.g. `(512, 2048)`).
+        w_v: Value weight `(v_dim, K)` (e.g. `(512, 2048)`).
+        group_size: Quantization group size along `in_features` (default 128).
+
+    Returns:
+        `(qweight, scales, zeros, q_dim, k_dim, v_dim)` where `qweight` has shape
+        `(q_dim + k_dim + v_dim, K // 8)` int32 and is bit-identical per row to
+        packing `w_q`, `w_k`, `w_v` separately.
+    """
+    for name, w in (("w_q", w_q), ("w_k", w_k), ("w_v", w_v)):
+        if w.ndim != 2:
+            raise ValueError(f"Expected 2D {name} tensor, got shape {tuple(w.shape)}")
+    if not (w_q.shape[1] == w_k.shape[1] == w_v.shape[1]):
+        raise ValueError(
+            f"Mismatched in_features for Q/K/V: {w_q.shape[1]}, {w_k.shape[1]}, {w_v.shape[1]}"
+        )
+    q_dim, k_dim, v_dim = int(w_q.shape[0]), int(w_k.shape[0]), int(w_v.shape[0])
+    w_qkv = torch.cat([w_q.detach(), w_k.detach(), w_v.detach()], dim=0).contiguous()
+    qweight, scales, zeros = pack_int4_group128(w_qkv, group_size=group_size)
+    return qweight, scales, zeros, q_dim, k_dim, v_dim
+
+
+def select_layer_skip_draft_layers(
+    layer_types: Sequence[str],
+    target_layers: int = 8,
+) -> List[int]:
+    """Deterministic zero-extra-weight self-speculative draft layer schedule for LFM3.
+
+    - ALWAYS keeps layer `0` and layer `len(layer_types) - 1` (e.g. `23`).
+    - Skips ALL `full_attention` layers in the interior (zero full-KV cache reads!).
+    - Selects evenly-spaced `conv` layers in between up to `target_layers` total.
+    """
+    n_layers = len(layer_types)
+    if n_layers == 0 or target_layers <= 0:
+        return []
+    if n_layers == 1 or target_layers == 1:
+        return [0]
+    if target_layers == 2:
+        return [0, n_layers - 1]
+
+    conv_interior = [
+        i
+        for i in range(1, n_layers - 1)
+        if ("conv" in str(layer_types[i]).lower())
+        and ("full_attention" not in str(layer_types[i]).lower())
+    ]
+
+    n_need = target_layers - 2
+    if len(conv_interior) <= n_need:
+        chosen = conv_interior
+    else:
+        m = len(conv_interior)
+        # Strictly increasing, evenly spaced picks across interior conv layers
+        chosen = [conv_interior[int(round((j + 0.5) * m / n_need - 0.5))] for j in range(n_need)]
+
+    return [0] + chosen + [n_layers - 1]
+
+
+__all__ = [
+    "GROUP_SIZE",
+    "DEFAULT_SVD_SENSITIVE_NAMES",
+    "POLY_SIGMOID_COEFFS",
+    "POLY_SILU_COEFFS",
+    "pack_int4_group128",
+    "dequant_int4_group128",
+    "get_hadamard_matrix",
+    "fwht_block_128",
+    "randomized_svd_lowrank",
+    "quantize_svdquant_w4a16",
+    "HadamardW4A16Linear",
+    "quantize_model_w4a16",
+    "poly_sigmoid",
+    "poly_silu",
+    "BaseDrafter",
+    "EarlyExitDrafter",
+    "NgramDraftHybrid",
+    "SpeculativeStats",
+    "SpeculativeDecoder",
+    "build_coarse_to_fine_lm_head",
+    "interleave_conv_inproj_bcx",
+    "get_e8p_codebook_256",
+    "quantize_e8p_2bit",
+    "dequant_e8p_2bit",
+    "pack_w2_transposed_int4",
+    "estimate_gate_threshold",
+    "pack_fused_qkv_int4",
+    "select_layer_skip_draft_layers",
+]

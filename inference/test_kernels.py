@@ -26,13 +26,16 @@ from kernels import (
     fused_norm_w1w3_swiglu_w4a16,
     fused_paged_gqa_decode_gated_bf16,
     fused_qk_norm_partial_rope_kv_write_bf16,
+    fused_sandwich_res_prenorm_bf16,
     fused_swiglu_bf16,
     int4_gemv_bf16,
+    ktransposed_sparse_w2_sandwich_residual_w4a16,
     ktransposed_sparse_w2_w4a16,
     lfm3_shortconv_decode_bf16,
     pin_l2_window as kernels_pin_l2_window,
     rmsnorm_bf16,
     sandwich_norm_residual_bf16,
+    w4a16_gemv_m_bf16,
     w4a16_lm_head_argmax_bf16,
 )
 
@@ -387,8 +390,6 @@ def main() -> None:
         x_m2 = torch.randn((bs, K_m2), device=dev, dtype=torch.bfloat16)
         xf = x_m2.float()
         ref_xn_f32 = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw_m2.float()
-        if bs > 1:
-            ref_xn_f32 = ref_xn_f32.to(torch.bfloat16).float()
         ref_gu_f32 = ref_xn_f32 @ w13_deq_f32.t()
         ref_m2 = (F.silu(ref_gu_f32[:, :inter_m2]) * ref_gu_f32[:, inter_m2:]).to(torch.bfloat16)
         got_m2_exact = fused_norm_w1w3_swiglu_w4a16(x_m2, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=False)
@@ -623,7 +624,7 @@ def main() -> None:
     check_close("CUDAGraph int4_gemv_bf16", s_gemv_out, ref_cg_gemv, atol=3e-2, rtol=2e-2)
     check_close("CUDAGraph dequant_int4_group128_cuda", s_dq_out, ref_dq, atol=1e-4, rtol=1e-4)
     s_xf = s_x.float()
-    s_xn_f32 = (s_xf * torch.rsqrt(s_xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw_m2.float()).to(torch.bfloat16).float()
+    s_xn_f32 = s_xf * torch.rsqrt(s_xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw_m2.float()
     s_gu_f32 = s_xn_f32 @ w13_deq_f32.t()
     ref_cg_m2 = (F.silu(s_gu_f32[:, :inter_m2]) * s_gu_f32[:, inter_m2:]).to(torch.bfloat16)
     check_close("CUDAGraph fused_norm_w1w3_swiglu_w4a16", s_m2_out, ref_cg_m2, atol=2.5e-1, rtol=3e-2)
@@ -1078,6 +1079,124 @@ def main() -> None:
     print(f"  {'Wave 4 Cascaded (50% sparse, ~3840/7680 active)':<48s} | {t_w4_50:>10.2f} | {t_dense/t_w4_50:>7.2f}x")
     print(f"  {'Wave 4 Cascaded (60% sparse, ~3072/7680 active)':<48s} | {t_w4_60:>10.2f} | {t_dense/t_w4_60:>7.2f}x")
     print(f"    -> Breakdown @ 60% sparse: W1={t_w1_only:.2f} us | W3={t_w3_only:.2f} us | W2_T={t_w2t_only:.2f} us")
+
+    # ========================================================================
+    # 7. Wave 5B (0-ULP Bit-Exact M<=8 GEMV & FFN) + Wave 5A (Launch Fusions)
+    # ========================================================================
+    print("\n=== 7. Wave 5B (Bit-Exact M=5 Verify) & Wave 5A (B=1 Launch Fusions) ===")
+    assert w4a16_gemv_m_bf16 is int4_gemv_bf16
+
+    # 7A. Wave 5B: int4_gemv_bf16 (B=5) vs 5x int4_gemv_bf16 (B=1) -> 0-ULP BIT-EXACT!
+    x5_k2048 = torch.randn((5, 2048), device=dev, dtype=torch.bfloat16)
+    got_g5_k2048 = int4_gemv_bf16(x5_k2048, qw_mlp, sc_mlp, zr_mlp)
+    ref_g5_k2048 = torch.cat([int4_gemv_bf16(x5_k2048[i : i + 1], qw_mlp, sc_mlp, zr_mlp) for i in range(5)], dim=0)
+    check_close("Wave5B int4_gemv B=5 vs 5xB=1 (7680x2048)", got_g5_k2048, ref_g5_k2048, atol=0.0, rtol=0.0)
+
+    x5_k7680 = torch.randn((5, 7680), device=dev, dtype=torch.bfloat16)
+    got_g5_k7680 = int4_gemv_bf16(x5_k7680, qw_w2, sc_w2, zr_w2)
+    ref_g5_k7680 = torch.cat([int4_gemv_bf16(x5_k7680[i : i + 1], qw_w2, sc_w2, zr_w2) for i in range(5)], dim=0)
+    check_close("Wave5B int4_gemv B=5 vs 5xB=1 (2048x7680)", got_g5_k7680, ref_g5_k7680, atol=0.0, rtol=0.0)
+
+    # 7B. Wave 5B: fused_norm_w1w3_swiglu_w4a16 (B=5) vs 5x (B=1) -> 0-ULP BIT-EXACT!
+    got_ffn5 = fused_norm_w1w3_swiglu_w4a16(x5_k2048, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True)
+    ref_ffn5 = torch.cat(
+        [fused_norm_w1w3_swiglu_w4a16(x5_k2048[i : i + 1], nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True) for i in range(5)],
+        dim=0,
+    )
+    check_close("Wave5B fused_norm_w1w3_swiglu B=5 vs 5xB=1", got_ffn5, ref_ffn5, atol=0.0, rtol=0.0)
+
+    # 7C. Wave 5A: fused_sandwich_res_prenorm_bf16 accuracy + CUDAGraph
+    op1 = torch.randn((1, 2048), device=dev, dtype=torch.bfloat16)
+    res1 = torch.randn((1, 2048), device=dev, dtype=torch.bfloat16)
+    pnw1 = torch.randn(2048, device=dev, dtype=torch.bfloat16)
+    nnw1 = torch.randn(2048, device=dev, dtype=torch.bfloat16)
+    got_sr_res, got_sr_norm = fused_sandwich_res_prenorm_bf16(op1, res1, pnw1, nnw1, eps=1e-5)
+    ref_sr_res = sandwich_norm_residual_bf16(op1, pnw1, res1, eps=1e-5)
+    ref_sr_norm = rmsnorm_bf16(ref_sr_res, nnw1, eps=1e-5)
+    check_close("Wave5A fused_sandwich_res_prenorm residual", got_sr_res, ref_sr_res, atol=0.0, rtol=0.0)
+    check_close("Wave5A fused_sandwich_res_prenorm next_norm", got_sr_norm, ref_sr_norm, atol=0.0, rtol=0.0)
+
+    # 7D. Wave 5A: ktransposed_sparse_w2_sandwich_residual_w4a16 (with next_norm_w + self_reset_count=True)
+    w5_res_out = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w5_next_xn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    # Run W1+W3 first (active_count populated)
+    cascaded_gate_w1_compact_w4a16(
+        x_w4, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, thresh_60,
+        w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn, reset_count=True,
+    )
+    conditional_w3_mul_w4a16(w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act)
+    ref_w2_raw = ktransposed_sparse_w2_w4a16(w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t)
+    ref_w5_res = sandwich_norm_residual_bf16(ref_w2_raw, pnw1, res1, eps=1e-5)
+    ref_w5_nxn = rmsnorm_bf16(ref_w5_res, nnw1, eps=1e-5)
+
+    ktransposed_sparse_w2_sandwich_residual_w4a16(
+        w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, eps=1e-5,
+        next_norm_w=nnw1, x_next_norm_out=w5_next_xn, out=w5_res_out, self_reset_count=True,
+    )
+    assert int(w4_cnt.item()) == 0, f"Expected self_reset_count=True to zero active_count, got {w4_cnt.item()}"
+    check_close("Wave5A ktrans_w2_sandwich_res residual", w5_res_out, ref_w5_res, atol=0.0, rtol=0.0)
+    check_close("Wave5A ktrans_w2_sandwich_res next_norm", w5_next_xn, ref_w5_nxn, atol=0.0, rtol=0.0)
+
+    # 7E. CUDAGraph replay of Wave 5A self-resetting chain (reset_count=False on W1!) + Wave 5B B=5
+    w5_cg_res = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w5_cg_nxn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w5_cg_sr_r = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w5_cg_sr_n = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    w5_cg_g5 = torch.empty((5, 7680), device=dev, dtype=torch.bfloat16)
+    w5_cg_f5 = torch.empty((5, 7680), device=dev, dtype=torch.bfloat16)
+    w4_cnt.zero_()
+
+    def run_wave5_graph() -> None:
+        cascaded_gate_w1_compact_w4a16(
+            x_w4, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, thresh_60,
+            w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn, reset_count=False,
+        )
+        conditional_w3_mul_w4a16(w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act)
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=w5_cg_nxn, out=w5_cg_res, self_reset_count=True,
+        )
+        fused_sandwich_res_prenorm_bf16(op1, res1, pnw1, nnw1, eps=1e-5, out_residual=w5_cg_sr_r, out_norm=w5_cg_sr_n)
+        int4_gemv_bf16(x5_k2048, qw_mlp, sc_mlp, zr_mlp, out=w5_cg_g5)
+        fused_norm_w1w3_swiglu_w4a16(x5_k2048, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True, out=w5_cg_f5)
+
+    s_w5 = torch.cuda.Stream()
+    s_w5.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_w5):
+        for _ in range(3):
+            run_wave5_graph()
+    torch.cuda.current_stream().wait_stream(s_w5)
+    g_w5 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_w5):
+        run_wave5_graph()
+    g_w5.replay()
+    torch.cuda.synchronize()
+    assert int(w4_cnt.item()) == 0
+    check_close("CUDAGraph Wave5A ktrans_w2_sandwich_res", w5_cg_res, ref_w5_res, atol=0.0, rtol=0.0)
+    check_close("CUDAGraph Wave5A fused_sandwich_res_prenorm", w5_cg_sr_n, ref_sr_norm, atol=0.0, rtol=0.0)
+    check_close("CUDAGraph Wave5B int4_gemv B=5", w5_cg_g5, ref_g5_k2048, atol=0.0, rtol=0.0)
+    check_close("CUDAGraph Wave5B fused_norm_w1w3_swiglu B=5", w5_cg_f5, ref_ffn5, atol=0.0, rtol=0.0)
+
+    # 7F. Wave 5B & 5A CUDAGraph GPU-only latency benchmarks (B=5 vs B=1!)
+    o1_7680 = torch.empty((1, 7680), device=dev, dtype=torch.bfloat16)
+    o5_7680 = torch.empty((5, 7680), device=dev, dtype=torch.bfloat16)
+    o1_2048 = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    o5_2048 = torch.empty((5, 2048), device=dev, dtype=torch.bfloat16)
+    t_gemv_b1 = bench_graph_us(lambda: int4_gemv_bf16(x5_k2048[:1], qw_mlp, sc_mlp, zr_mlp, out=o1_7680))
+    t_gemv_b5 = bench_graph_us(lambda: int4_gemv_bf16(x5_k2048, qw_mlp, sc_mlp, zr_mlp, out=o5_7680))
+    t_w2_b1 = bench_graph_us(lambda: int4_gemv_bf16(x5_k7680[:1], qw_w2, sc_w2, zr_w2, out=o1_2048))
+    t_w2_b5 = bench_graph_us(lambda: int4_gemv_bf16(x5_k7680, qw_w2, sc_w2, zr_w2, out=o5_2048))
+    t_ffn_b1 = bench_graph_us(lambda: fused_norm_w1w3_swiglu_w4a16(x5_k2048[:1], nw_m2, qw_w13, sc_w13, zr_w13, 1e-5, True, out=o1_7680))
+    t_ffn_b5 = bench_graph_us(lambda: fused_norm_w1w3_swiglu_w4a16(x5_k2048, nw_m2, qw_w13, sc_w13, zr_w13, 1e-5, True, out=o5_7680))
+    t_sr_fused = bench_graph_us(lambda: fused_sandwich_res_prenorm_bf16(op1, res1, pnw1, nnw1, 1e-5, w5_cg_sr_r, w5_cg_sr_n))
+    t_sr_2k = bench_graph_us(lambda: (sandwich_norm_residual_bf16(op1, pnw1, res1, 1e-5, w5_cg_sr_r), rmsnorm_bf16(w5_cg_sr_r, nnw1, 1e-5, w5_cg_sr_n)))
+
+    print(f"  {'Wave 5 Benchmark (CUDAGraph GPU-only)':<48s} | {'B=1 (us)':>9s} | {'B=5 (us)':>9s} | {'B=5/B=1':>8s}")
+    print("  " + "-" * 83)
+    print(f"  {'int4_gemv_bf16 (7680x2048, 0-ULP exact)':<48s} | {t_gemv_b1:>9.2f} | {t_gemv_b5:>9.2f} | {t_gemv_b5/t_gemv_b1:>7.2f}x")
+    print(f"  {'int4_gemv_bf16 (2048x7680 W2, 0-ULP exact)':<48s} | {t_w2_b1:>9.2f} | {t_w2_b5:>9.2f} | {t_w2_b5/t_w2_b1:>7.2f}x")
+    print(f"  {'fused_norm_w1w3_swiglu_w4a16 (15360x2048)':<48s} | {t_ffn_b1:>9.2f} | {t_ffn_b5:>9.2f} | {t_ffn_b5/t_ffn_b1:>7.2f}x")
+    print(f"  {'fused_sandwich_res_prenorm vs 2-kern (B=1)':<48s} | {t_sr_fused:>9.2f} | {t_sr_2k:>9.2f} | {t_sr_2k/t_sr_fused:>7.2f}x faster")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

@@ -373,18 +373,28 @@ class _KernelBridge:
         self._has_casc_w1 = self.use_custom and hasattr(self.ext, "cascaded_gate_w1_compact_w4a16")
         self._has_casc_w3 = self.use_custom and hasattr(self.ext, "conditional_w3_mul_w4a16")
         self._has_casc_w2t = self.use_custom and hasattr(self.ext, "ktransposed_sparse_w2_w4a16")
+        # Wave 5A fused epilogue + self-reset + fused sandwich-res-prenorm
+        self._has_casc_w2t_fused_epilogue = self.use_custom and hasattr(
+            self.ext, "ktransposed_sparse_w2_sandwich_residual_w4a16"
+        )
+        self._has_fused_sandwich_prenorm = self.use_custom and hasattr(
+            self.ext, "fused_sandwich_res_prenorm_bf16"
+        )
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
         self._has_fwht = (self.quant is not None) and hasattr(self.quant, "fwht_block_128")
-        # Wave 3/4 alien packers
+        # Wave 3/4/5 alien packers
         self._has_build_c2f = (self.quant is not None) and hasattr(self.quant, "build_coarse_to_fine_lm_head")
         self._has_interleave_bcx = (self.quant is not None) and hasattr(self.quant, "interleave_conv_inproj_bcx")
         self._has_quant_e8p = (self.quant is not None) and hasattr(self.quant, "quantize_e8p_2bit")
         self._has_dequant_e8p = (self.quant is not None) and hasattr(self.quant, "dequantize_e8p_2bit")
         self._has_pack_w2_t = (self.quant is not None) and hasattr(self.quant, "pack_w2_transposed_int4")
+        self._has_select_draft_layers = (self.quant is not None) and hasattr(
+            self.quant, "select_layer_skip_draft_layers"
+        )
 
-        # Inspect fused_swiglu_bf16 & coarse_to_fine_lm_head_argmax params once (zero runtime overhead inside CUDAGraph)
+        # Inspect optional kwargs once (zero runtime overhead inside CUDAGraph)
         self._swiglu_takes_use_poly = False
         if self._has_swiglu:
             try:
@@ -400,6 +410,14 @@ class _KernelBridge:
                 self._c2f_takes_perm_ids = "perm_ids" in sig.parameters
             except Exception:
                 self._c2f_takes_perm_ids = False
+
+        self._casc_w1_takes_reset_count = False
+        if self._has_casc_w1:
+            try:
+                sig = inspect.signature(self.ext.cascaded_gate_w1_compact_w4a16)
+                self._casc_w1_takes_reset_count = "reset_count" in sig.parameters
+            except Exception:
+                self._casc_w1_takes_reset_count = False
 
     def summary(self) -> Dict[str, bool]:
         return {
@@ -421,12 +439,15 @@ class _KernelBridge:
             "cascaded_gate_w1_compact_w4a16": self._has_casc_w1,
             "conditional_w3_mul_w4a16": self._has_casc_w3,
             "ktransposed_sparse_w2_w4a16": self._has_casc_w2t,
+            "ktransposed_sparse_w2_sandwich_residual_w4a16": self._has_casc_w2t_fused_epilogue,
+            "fused_sandwich_res_prenorm_bf16": self._has_fused_sandwich_prenorm,
             "pack_int4_group128": self._has_pack_int4,
             "fwht_block_128": self._has_fwht,
             "build_coarse_to_fine_lm_head": self._has_build_c2f,
             "interleave_conv_inproj_bcx": self._has_interleave_bcx,
             "quantize_e8p_2bit": self._has_quant_e8p,
             "pack_w2_transposed_int4": self._has_pack_w2_t,
+            "select_layer_skip_draft_layers": self._has_select_draft_layers,
         }
 
     def rmsnorm(self, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -656,7 +677,7 @@ class _KernelBridge:
                 return False
         return False
 
-    # Wave 4 Alien #2: Gate-First Cascaded W1->W3 + K-Transposed W2_T
+    # Wave 4/5 Alien #2: Gate-First Cascaded W1->W3 + K-Transposed W2_T (+ Wave 5A fused epilogue)
     def cascaded_gate_w1_compact_w4a16(
         self,
         x: torch.Tensor,
@@ -671,7 +692,24 @@ class _KernelBridge:
         eps: float = 1e-5,
         use_poly: bool = True,
         x_norm_out: Optional[torch.Tensor] = None,
+        reset_count: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._casc_w1_takes_reset_count:
+            return self.ext.cascaded_gate_w1_compact_w4a16(
+                x,
+                norm_w,
+                qweight_w1,
+                scales_w1,
+                zeros_w1,
+                float(gate_thresh),
+                active_ids,
+                active_silu,
+                active_count,
+                eps=eps,
+                use_poly=use_poly,
+                x_norm_out=x_norm_out,
+                reset_count=reset_count,
+            )
         return self.ext.cascaded_gate_w1_compact_w4a16(
             x,
             norm_w,
@@ -722,6 +760,55 @@ class _KernelBridge:
         return self.ext.ktransposed_sparse_w2_w4a16(
             active_ids, active_act, active_count, qweight_w2_t, scales_w2_t, zeros_w2_t, out=out
         )
+
+    def ktransposed_sparse_w2_sandwich_residual_w4a16(
+        self,
+        active_ids: torch.Tensor,
+        active_act: torch.Tensor,
+        active_count: torch.Tensor,
+        qweight_w2_t: torch.Tensor,
+        scales_w2_t: torch.Tensor,
+        zeros_w2_t: torch.Tensor,
+        residual: torch.Tensor,
+        post_norm_w: torch.Tensor,
+        eps: float = 1e-5,
+        next_norm_w: Optional[torch.Tensor] = None,
+        x_next_norm_out: Optional[torch.Tensor] = None,
+        self_reset_count: bool = True,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.ktransposed_sparse_w2_sandwich_residual_w4a16(
+            active_ids,
+            active_act,
+            active_count,
+            qweight_w2_t,
+            scales_w2_t,
+            zeros_w2_t,
+            residual,
+            post_norm_w,
+            eps=eps,
+            next_norm_w=next_norm_w,
+            x_next_norm_out=x_next_norm_out,
+            self_reset_count=self_reset_count,
+            out=out,
+        )
+
+    def fused_sandwich_res_prenorm_bf16(
+        self,
+        op_out: torch.Tensor,
+        residual: torch.Tensor,
+        post_norm_w: torch.Tensor,
+        next_norm_w: torch.Tensor,
+        eps: float = 1e-5,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.ext.fused_sandwich_res_prenorm_bf16(op_out, residual, post_norm_w, next_norm_w, eps=eps)
+
+    def select_draft_layers(self, layer_types: Sequence[str], target_layers: int = 6) -> List[int]:
+        if self._has_select_draft_layers:
+            return list(self.quant.select_layer_skip_draft_layers(layer_types, target_layers=target_layers))
+        n = len(layer_types)
+        step = max(1, (n - 1) / max(1, target_layers - 1))
+        return sorted(set([0, n - 1] + [int(round(i * step)) for i in range(target_layers)]))[:target_layers]
 
 
 # ---------------------------------------------------------------------------
@@ -1350,7 +1437,7 @@ class _CUDAGraphBucket:
 @dataclass
 class _VerifyGraphBucket:
     """CUDAGraph for M-token parallel speculative verify on slot 0 (zero replay on rejection!)."""
-    num_tokens: int                  # M = 1 + draft_k (default 5)
+    num_tokens: int                  # M = 1 + draft_k (4 or 5)
     graph: torch.cuda.CUDAGraph
     token_ids: torch.Tensor          # (M,) int64
     positions: torch.Tensor          # (M,) int32
@@ -1361,6 +1448,21 @@ class _VerifyGraphBucket:
     slid_bt: torch.Tensor            # (M, max_blocks) int32
     conv_history: List[torch.Tensor] # 13 x (M, 2048, 7) BF16 snapshots for O(1) rollback
     next_tokens: torch.Tensor        # (M,) int64
+
+
+@dataclass
+class _DraftGraphBucket:
+    """Wave 5B: Zero-Extra-Weight Layer-Skip B=1 Self-Drafter CUDAGraph (6 layers + C2F-128)."""
+    draft_layers: List[int]
+    draft_conv_map: Dict[int, int]   # main_conv_idx -> local draft_conv_states index
+    draft_conv_states: List[torch.Tensor]  # len(draft_conv_map) x (1, 2048, 7) BF16
+    graph: torch.cuda.CUDAGraph
+    token_id: torch.Tensor           # (1,) int64
+    position: torch.Tensor           # (1,) int32
+    seq_len: torch.Tensor            # (1,) int32
+    full_slot: torch.Tensor          # (1,) int32
+    slid_slot: torch.Tensor          # (1,) int32
+    next_token: torch.Tensor         # (1,) int64
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +1662,7 @@ class PolyInferEngine:
         "alien_speculative",
         "alien_v4_cascaded",
         "alien_v4_cascaded_spec",
+        "alien_v5_self_spec",
     )
 
     def __init__(
@@ -1575,6 +1678,7 @@ class PolyInferEngine:
         sparse_w2_thresh: float = 0.03,
         cascaded_gate_thresh: float = 0.15,
         coarse_lm_rank: int = 128,
+        draft_target_layers: int = 6,
         device: str = "cuda",
     ) -> None:
         if mode not in self.VALID_MODES:
@@ -1587,10 +1691,12 @@ class PolyInferEngine:
             "alien_speculative",
             "alien_v4_cascaded",
             "alien_v4_cascaded_spec",
+            "alien_v5_self_spec",
         )
         self.is_e8p_sparse = mode == "alien_e8p_sparse"
-        self.is_cascaded = mode in ("alien_v4_cascaded", "alien_v4_cascaded_spec")
+        self.is_cascaded = mode in ("alien_v4_cascaded", "alien_v4_cascaded_spec", "alien_v5_self_spec")
         self.is_w4a16 = mode != "bf16_megakernel"
+        self.draft_target_layers = int(draft_target_layers)
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
         # Default Hadamard OFF in alien_* modes (saves 48 PyTorch matmul launches -> ~0.60 ms/tok!)
         if use_hadamard_w4a16 is None:
@@ -1617,18 +1723,20 @@ class PolyInferEngine:
             torch.empty((16384 * 2048,), device=self.device, dtype=self.dtype) if self.is_w4a16 else None
         )
 
-        # Wave 4 Alien #2: pre-allocated CUDAGraph-safe cascaded SwiGLU scratch buffers (< 100 KB total!)
+        # Wave 4/5 Alien #2: pre-allocated CUDAGraph-safe cascaded SwiGLU scratch buffers (< 100 KB total!)
         self._casc_active_count: Optional[torch.Tensor] = None
         self._casc_active_ids: Optional[torch.Tensor] = None
         self._casc_active_silu: Optional[torch.Tensor] = None
         self._casc_active_act: Optional[torch.Tensor] = None
         self._casc_x_norm: Optional[torch.Tensor] = None
+        self._next_op_norm_buf: Optional[torch.Tensor] = None
         if self.is_cascaded:
             self._casc_active_count = torch.zeros((1,), device=self.device, dtype=torch.int32)
             self._casc_active_ids = torch.zeros((7680,), device=self.device, dtype=torch.int32)
             self._casc_active_silu = torch.zeros((7680,), device=self.device, dtype=self.dtype)
             self._casc_active_act = torch.zeros((7680,), device=self.device, dtype=self.dtype)
             self._casc_x_norm = torch.zeros((1, 2048), device=self.device, dtype=self.dtype)
+            self._next_op_norm_buf = torch.zeros((1, 2048), device=self.device, dtype=self.dtype)
 
         self.model_dir = _resolve_model_dir(model_path)
         self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
@@ -1671,10 +1779,11 @@ class PolyInferEngine:
             for cs in self.cache.conv_states:
                 self.kb.pin_l2_window(cs[:1])
 
-        # CUDAGraph pools (decode buckets + M=5 parallel verify graph for alien_speculative)
+        # CUDAGraph pools (decode buckets + M=4/5 parallel verify graphs + Wave 5B self-drafter graph)
         self.graph_batch_sizes = tuple(sorted(b for b in graph_batch_sizes if b <= max_batch))
         self.graphs: Dict[int, _CUDAGraphBucket] = {}
         self.verify_graphs: Dict[int, _VerifyGraphBucket] = {}
+        self.draft_graph: Optional[_DraftGraphBucket] = None
 
         # Optional speculative decoder for w4a16_speculative
         self.spec_decoder = None
@@ -2173,10 +2282,25 @@ class PolyInferEngine:
         slid_sin_b = self.sliding_sin.index_select(0, pos_long)
 
         use_m2_ffn = self.is_w4a16 and bsz <= 8 and self.kb._has_fused_norm_w13_swiglu
+        use_w5a_epilogue = (
+            bsz == 1
+            and self.is_cascaded
+            and self.kb._has_casc_w2t_fused_epilogue
+            and self.kb._casc_w1_takes_reset_count
+        )
+        if use_w5a_epilogue and self._casc_active_count is not None:
+            self._casc_active_count.zero_()
+
+        precomputed_op_norm: Optional[torch.Tensor] = None
+        num_layers = len(self.layers)
 
         for layer_idx, layer in enumerate(self.layers):
             residual = h
-            h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
+            if precomputed_op_norm is not None:
+                h_norm = precomputed_op_norm
+                precomputed_op_norm = None
+            else:
+                h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
 
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
@@ -2237,10 +2361,21 @@ class PolyInferEngine:
                     )
                 op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
 
-            # Sandwich post-operator norm + residual
-            h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
+            # Sandwich post-operator norm + residual (+ optional fused pre-FFN norm on non-M2/non-cascaded path)
+            ffn_needs_separate_norm = (
+                not (bsz == 1 and layer.cascaded_mlp is not None)
+                and not (bsz == 1 and layer.w13_e8p is not None and self.kb._has_e8p_ffn)
+                and not (use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard)
+            )
+            ffn_in_pre: Optional[torch.Tensor] = None
+            if ffn_needs_separate_norm and self.kb._has_fused_sandwich_prenorm:
+                h, ffn_in_pre = self.kb.fused_sandwich_res_prenorm_bf16(
+                    op_out, residual, layer.post_operator_norm, layer.ffn_norm, eps=eps
+                )
+            else:
+                h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            # FFN: Wave 4 Cascaded Gate-First W1->W3 + W2_T -> Wave 3 E8P -> Moonshot M2 -> standard fused
+            # FFN: Wave 4/5A Cascaded Gate-First W1->W3 + W2_T -> Wave 3 E8P -> Moonshot M2 -> standard fused
             if bsz == 1 and layer.cascaded_mlp is not None:
                 cm = layer.cascaded_mlp
                 self.kb.cascaded_gate_w1_compact_w4a16(
@@ -2256,6 +2391,7 @@ class PolyInferEngine:
                     eps=eps,
                     use_poly=self.use_poly_swiglu,
                     x_norm_out=self._casc_x_norm,
+                    reset_count=(not use_w5a_epilogue),
                 )
                 self.kb.conditional_w3_mul_w4a16(
                     self._casc_x_norm,
@@ -2267,6 +2403,27 @@ class PolyInferEngine:
                     cm.w3_zr,
                     active_act=self._casc_active_act,
                 )
+                if use_w5a_epilogue:
+                    next_op_norm = (
+                        self.layers[layer_idx + 1].operator_norm if (layer_idx + 1 < num_layers) else None
+                    )
+                    h = self.kb.ktransposed_sparse_w2_sandwich_residual_w4a16(
+                        self._casc_active_ids,
+                        self._casc_active_act,
+                        self._casc_active_count,
+                        cm.w2_t_qw,
+                        cm.w2_t_sc,
+                        cm.w2_t_zr,
+                        residual=h,
+                        post_norm_w=layer.post_ffn_norm,
+                        eps=eps,
+                        next_norm_w=next_op_norm,
+                        x_next_norm_out=self._next_op_norm_buf if next_op_norm is not None else None,
+                        self_reset_count=True,
+                    )
+                    if next_op_norm is not None:
+                        precomputed_op_norm = self._next_op_norm_buf
+                    continue
                 ffn_out = self.kb.ktransposed_sparse_w2_w4a16(
                     self._casc_active_ids,
                     self._casc_active_act,
@@ -2286,7 +2443,7 @@ class PolyInferEngine:
                         eps=eps,
                         use_poly=self.use_poly_swiglu,
                     )
-                elif use_m2_ffn and not layer.w13.use_hadamard:
+                elif use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard:
                     swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
                         h,
                         layer.ffn_norm,
@@ -2297,7 +2454,7 @@ class PolyInferEngine:
                         use_poly=self.use_poly_swiglu,
                     )
                 else:
-                    ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+                    ffn_in = ffn_in_pre if ffn_in_pre is not None else self.kb.rmsnorm(h, layer.ffn_norm, eps)
                     gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
                     swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
 
@@ -2311,7 +2468,13 @@ class PolyInferEngine:
                     )
                 else:
                     ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
-            h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
+            # Fuse post-FFN sandwich norm + residual + next layer's operator_norm when available!
+            if self.kb._has_fused_sandwich_prenorm and (layer_idx + 1 < num_layers):
+                h, precomputed_op_norm = self.kb.fused_sandwich_res_prenorm_bf16(
+                    ffn_out, h, layer.post_ffn_norm, self.layers[layer_idx + 1].operator_norm, eps=eps
+                )
+            else:
+                h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
         return self.kb.rmsnorm(h, self.embedding_norm, eps)
 
@@ -2477,6 +2640,8 @@ class PolyInferEngine:
         bsz, prompt_len = inp.shape
 
         # Speculative fast path for B=1 in speculative modes
+        if self.mode == "alien_v5_self_spec" and bsz == 1:
+            return self._generate_b1_self_spec(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
         if self.mode in ("alien_speculative", "alien_v4_cascaded_spec") and bsz == 1:
             return self._generate_b1_alien_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
         if self.mode == "w4a16_speculative" and bsz == 1:
@@ -2706,32 +2871,17 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state_0 = self.cache.conv_states[c_idx][:1]
-                # Match B=1 alien_w4a16 kernel path bit-for-bit so speculative verification is 100% EXACT!
-                if layer.in_proj_interleaved and self.kb._has_fused_conv_l7:
-                    y_steps = []
-                    for t in range(m_tok):
-                        y_t = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
-                            h_norm[t : t + 1],
-                            layer.in_proj.qweight,
-                            layer.in_proj.scales,
-                            layer.in_proj.zeros,
-                            conv_state_0,
-                            layer.conv_weight,
-                        )
-                        conv_history[c_idx][t].copy_(conv_state_0[0])
-                        y_steps.append(y_t)
-                    y = torch.cat(y_steps, dim=0)
-                else:
-                    bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (M, 6144)
-                    if layer.in_proj_interleaved:
-                        bcx_3 = bcx.view(m_tok, self.config.hidden_size, 3)
-                        bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
-                    y_steps = []
-                    for t in range(m_tok):
-                        y_t = self.kb.shortconv_decode(bcx[t : t + 1], conv_state_0, layer.conv_weight)
-                        conv_history[c_idx][t].copy_(conv_state_0[0])
-                        y_steps.append(y_t)
-                    y = torch.cat(y_steps, dim=0)
+                # Wave 5B: 1-weight-read batched int4_gemv_bf16 (M <= 8, 0-ULP bit-exact!) + M tiny shortconv updates
+                bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (M, 6144) — 1 weight read!
+                if layer.in_proj_interleaved:
+                    bcx_3 = bcx.view(m_tok, self.config.hidden_size, 3)
+                    bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
+                y_steps = []
+                for t in range(m_tok):
+                    y_t = self.kb.shortconv_decode(bcx[t : t + 1], conv_state_0, layer.conv_weight)
+                    conv_history[c_idx][t].copy_(conv_state_0[0])
+                    y_steps.append(y_t)
+                y = torch.cat(y_steps, dim=0)
                 op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
             else:
                 qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (M, 3088)
@@ -3027,6 +3177,381 @@ class PolyInferEngine:
             "spec_proposed": proposed_drafts,
             "spec_accepted": accepted_drafts,
             "spec_verify_calls": verify_calls,
+            "spec_accept_rate": round(accepted_drafts / max(1, proposed_drafts), 3),
+        }
+        return out_t, stats
+
+    # -----------------------------------------------------------------------
+    # Wave 5B: Zero-Extra-Weight Layer-Skip Self-Drafter + Universal Hybrid Speculative
+    # -----------------------------------------------------------------------
+
+    def _draft_forward_static(
+        self,
+        d_token_id: torch.Tensor,          # (1,) int64
+        d_position: torch.Tensor,          # (1,) int32
+        d_seq_len: torch.Tensor,           # (1,) int32
+        d_full_slot: torch.Tensor,         # (1,) int32
+        d_slid_slot: torch.Tensor,         # (1,) int32
+        draft_layers: List[int],
+        draft_conv_map: Dict[int, int],
+        draft_conv_states: List[torch.Tensor],
+    ) -> torch.Tensor:
+        """CUDAGraph-capturable 6-layer Layer-Skip B=1 Self-Drafter (zero extra weights!)."""
+        eps = self.config.norm_eps
+        scratch = self._dequant_scratch
+        h = F.embedding(d_token_id, self.embed_tokens)  # (1, 2048) BF16
+
+        pos_long = d_position.long()
+        full_cos_b = self.full_cos.index_select(0, pos_long)
+        full_sin_b = self.full_sin.index_select(0, pos_long)
+        slid_cos_b = self.sliding_cos.index_select(0, pos_long)
+        slid_sin_b = self.sliding_sin.index_select(0, pos_long)
+        full_bt = self.cache.full_block_tables[:1]
+        slid_bt = self.cache.sliding_block_tables[:1]
+
+        use_m2_ffn = self.is_w4a16 and self.kb._has_fused_norm_w13_swiglu
+
+        for layer_idx in draft_layers:
+            layer = self.layers[layer_idx]
+            residual = h
+            h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
+
+            if isinstance(layer, _ConvLayerWeights):
+                c_idx = self.cache.layer_to_conv_idx[layer_idx]
+                conv_state = draft_conv_states[draft_conv_map[c_idx]]
+                if layer.in_proj_interleaved and self.kb._has_fused_conv_l7:
+                    y = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
+                        h_norm,
+                        layer.in_proj.qweight,
+                        layer.in_proj.scales,
+                        layer.in_proj.zeros,
+                        conv_state,
+                        layer.conv_weight,
+                    )
+                else:
+                    bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)
+                    if layer.in_proj_interleaved:
+                        bcx_3 = bcx.view(1, self.config.hidden_size, 3)
+                        bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
+                    y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
+                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
+            else:
+                qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)
+                if layer.layer_type == "sliding_attention":
+                    s_idx = self.cache.layer_to_sliding_idx[layer_idx]
+                    k_cache = self.cache.sliding_k_cache[s_idx]
+                    v_cache = self.cache.sliding_v_cache[s_idx]
+                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                        qkvg, layer.q_norm, layer.k_norm, slid_cos_b, slid_sin_b, k_cache, v_cache, d_slid_slot, eps
+                    )
+                    attn_out = self.kb.paged_gqa_decode_gated(
+                        q_rot, gate, k_cache, v_cache, slid_bt, d_seq_len, self.config.sliding_window
+                    )
+                else:
+                    f_idx = self.cache.layer_to_full_idx[layer_idx]
+                    k_cache = self.cache.full_k_cache[f_idx]
+                    v_cache = self.cache.full_v_cache[f_idx]
+                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                        qkvg, layer.q_norm, layer.k_norm, full_cos_b, full_sin_b, k_cache, v_cache, d_full_slot, eps
+                    )
+                    attn_out = self.kb.paged_gqa_decode_gated(
+                        q_rot, gate, k_cache, v_cache, full_bt, d_seq_len, 0
+                    )
+                op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
+
+            h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
+
+            if layer.cascaded_mlp is not None:
+                cm = layer.cascaded_mlp
+                self.kb.cascaded_gate_w1_compact_w4a16(
+                    h,
+                    layer.ffn_norm,
+                    cm.w1_qw,
+                    cm.w1_sc,
+                    cm.w1_zr,
+                    self.cascaded_gate_thresh,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
+                    eps=eps,
+                    use_poly=self.use_poly_swiglu,
+                    x_norm_out=self._casc_x_norm,
+                )
+                self.kb.conditional_w3_mul_w4a16(
+                    self._casc_x_norm,
+                    self._casc_active_ids,
+                    self._casc_active_silu,
+                    self._casc_active_count,
+                    cm.w3_qw,
+                    cm.w3_sc,
+                    cm.w3_zr,
+                    active_act=self._casc_active_act,
+                )
+                ffn_out = self.kb.ktransposed_sparse_w2_w4a16(
+                    self._casc_active_ids,
+                    self._casc_active_act,
+                    self._casc_active_count,
+                    cm.w2_t_qw,
+                    cm.w2_t_sc,
+                    cm.w2_t_zr,
+                )
+            elif use_m2_ffn and layer.w13 is not None and not layer.w13.use_hadamard:
+                swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
+                    h,
+                    layer.ffn_norm,
+                    layer.w13.qweight,
+                    layer.w13.scales,
+                    layer.w13.zeros,
+                    eps=eps,
+                    use_poly=self.use_poly_swiglu,
+                )
+                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+            else:
+                ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+                gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
+                swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+                ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
+
+            h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
+
+        h = self.kb.rmsnorm(h, self.embedding_norm, eps)
+        if self.c2f_lm_head is not None and self.kb._has_c2f_lm_head:
+            c2f = self.c2f_lm_head
+            return self.kb.coarse_to_fine_lm_head_argmax(
+                h,
+                c2f.v_proj,
+                c2f.u_qweight,
+                c2f.u_scales,
+                c2f.u_zeros,
+                c2f.full_qweight,
+                c2f.full_scales,
+                c2f.full_zeros,
+                perm_ids=c2f.perm_ids,
+            )
+        return self.lm_head.forward_argmax(h, self.kb, scratch=scratch)
+
+    @torch.inference_mode()
+    def capture_draft_graph(self, target_layers: Optional[int] = None) -> _DraftGraphBucket:
+        if self.draft_graph is not None:
+            return self.draft_graph
+
+        n_draft = target_layers or self.draft_target_layers
+        draft_layers = self.kb.select_draft_layers(self.config.layer_types, target_layers=n_draft)
+        draft_conv_map: Dict[int, int] = {}
+        draft_conv_states: List[torch.Tensor] = []
+        for l_idx in draft_layers:
+            if self.config.layer_types[l_idx] == "conv":
+                c_idx = self.cache.layer_to_conv_idx[l_idx]
+                draft_conv_map[c_idx] = len(draft_conv_states)
+                draft_conv_states.append(
+                    torch.zeros((1, self.config.hidden_size, self.config.conv_L_cache), device=self.device, dtype=self.dtype)
+                )
+
+        d_token_id = torch.zeros((1,), device=self.device, dtype=torch.long)
+        d_position = torch.zeros((1,), device=self.device, dtype=torch.int32)
+        d_seq_len = torch.ones((1,), device=self.device, dtype=torch.int32)
+        d_full_slot = torch.zeros((1,), device=self.device, dtype=torch.int32)
+        d_slid_slot = torch.zeros((1,), device=self.device, dtype=torch.int32)
+
+        saved_fbt = self.cache.full_block_tables[:1].clone()
+        saved_sbt = self.cache.sliding_block_tables[:1].clone()
+        self.cache.full_block_tables[:1].zero_()
+        self.cache.sliding_block_tables[:1].zero_()
+
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = self._draft_forward_static(
+                    d_token_id, d_position, d_seq_len, d_full_slot, d_slid_slot,
+                    draft_layers, draft_conv_map, draft_conv_states,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            d_next_token = self._draft_forward_static(
+                d_token_id, d_position, d_seq_len, d_full_slot, d_slid_slot,
+                draft_layers, draft_conv_map, draft_conv_states,
+            )
+        torch.cuda.synchronize(self.device)
+
+        self.cache.full_block_tables[:1].copy_(saved_fbt)
+        self.cache.sliding_block_tables[:1].copy_(saved_sbt)
+
+        self.draft_graph = _DraftGraphBucket(
+            draft_layers=draft_layers,
+            draft_conv_map=draft_conv_map,
+            draft_conv_states=draft_conv_states,
+            graph=graph,
+            token_id=d_token_id,
+            position=d_position,
+            seq_len=d_seq_len,
+            full_slot=d_full_slot,
+            slid_slot=d_slid_slot,
+            next_token=d_next_token,
+        )
+        return self.draft_graph
+
+    @torch.inference_mode()
+    def _generate_b1_self_spec(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 64,
+        ignore_eos: bool = True,
+        draft_k_ngram: int = 4,
+        draft_k_self: int = 3,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Wave 5B Universal Hybrid Speculative Decode (Prompt-Ngram K=4 + Layer-Skip Self-Draft K=3).
+
+        100% lossless (EXACT=True) via CUDAGraph M=4 / M=5 parallel verify + zero-replay conv_history rollback!
+        """
+        self.capture_graph(1)
+        v_bucket_5 = self.capture_verify_graph(1 + draft_k_ngram)
+        v_bucket_4 = self.capture_verify_graph(1 + draft_k_self)
+        d_bucket = self.capture_draft_graph(self.draft_target_layers)
+        self.cache.reset_all(clear_prefix_cache=True)
+
+        prompt_list = input_ids[0].tolist()
+        prompt_len = len(prompt_list)
+
+        torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        logits = self.prefill_batch(input_ids, slots=[0])
+        first_tok = int(logits[0].argmax(dim=-1).item())
+        torch.cuda.synchronize(self.device)
+        ttft_s = time.perf_counter() - t0
+
+        seq = list(prompt_list) + [first_tok]
+        accepted_drafts = 0
+        proposed_drafts = 0
+        ngram_hits = 0
+        self_draft_calls = 0
+
+        ngram_index: Dict[Tuple[int, ...], int] = {}
+
+        def _index_pos(end_idx: int) -> None:
+            for n in (2, 3, 4):
+                if end_idx >= n:
+                    ngram_index[tuple(seq[end_idx - n : end_idx])] = end_idx
+
+        for idx in range(2, len(seq)):
+            _index_pos(idx)
+
+        t_dec0 = time.perf_counter()
+        while len(seq) < prompt_len + max_new_tokens:
+            remaining = prompt_len + max_new_tokens - len(seq)
+            if remaining < draft_k_self + 1:
+                nt = self.decode_step_slots([seq[-1]], [0], use_cuda_graph=True)
+                _index_pos(len(seq))
+                seq.append(int(nt[0].item()))
+                continue
+
+            # 1. Fast O(1) Prompt-Ngram lookup (K=4, ~0.01 ms)
+            draft: List[int] = []
+            cur_len = len(seq)
+            if remaining >= draft_k_ngram + 1:
+                for n in (4, 3, 2):
+                    if cur_len >= n:
+                        hit_end = ngram_index.get(tuple(seq[cur_len - n : cur_len]))
+                        if hit_end is not None and hit_end < cur_len:
+                            cand = seq[hit_end : min(cur_len, hit_end + draft_k_ngram)]
+                            if len(cand) == draft_k_ngram:
+                                draft = cand
+                                ngram_hits += 1
+                                break
+
+            if draft:
+                v_bucket = v_bucket_5
+                k_draft = draft_k_ngram
+            else:
+                # 2. Zero-extra-weight Layer-Skip 6-layer Self-Drafter (K=3)
+                self_draft_calls += 1
+                base_len = self.cache.slot_seq_lens[0]
+                # Copy main conv states for draft conv layers only (~110 KB, <5 us)
+                for c_idx, d_c_idx in d_bucket.draft_conv_map.items():
+                    d_bucket.draft_conv_states[d_c_idx][0].copy_(self.cache.conv_states[c_idx][0], non_blocking=True)
+
+                # Allocate draft KV slots at base_len..base_len+2 (safe: rolled back before verify!)
+                fs_d, ss_d, sp_d = self.cache.allocate_prefill_tokens(0, draft_k_self)
+                cur_tok = seq[-1]
+                draft = []
+                for step_d in range(draft_k_self):
+                    d_bucket.token_id.fill_(cur_tok)
+                    d_bucket.position.fill_(sp_d + step_d)
+                    d_bucket.seq_len.fill_(sp_d + step_d + 1)
+                    d_bucket.full_slot.fill_(fs_d[step_d])
+                    d_bucket.slid_slot.fill_(ss_d[step_d])
+                    d_bucket.graph.replay()
+                    cur_tok = int(d_bucket.next_token[0].item())
+                    draft.append(cur_tok)
+
+                # Roll back slot_seq_lens[0] to base_len so verify writes exact K/V cleanly
+                self.cache.rollback_slot(0, base_len)
+                v_bucket = v_bucket_4
+                k_draft = draft_k_self
+
+            # 3. Single CUDAGraph M=(1+k_draft) parallel verify
+            m_verify = 1 + k_draft
+            base_len = self.cache.slot_seq_lens[0]
+            fs, ss, start_pos = self.cache.allocate_prefill_tokens(0, m_verify)
+            verify_in = [seq[-1]] + draft
+            proposed_drafts += k_draft
+
+            v_bucket.token_ids.copy_(torch.tensor(verify_in, device=self.device, dtype=torch.long), non_blocking=True)
+            v_bucket.positions.copy_(
+                torch.arange(start_pos, start_pos + m_verify, device=self.device, dtype=torch.int32), non_blocking=True
+            )
+            v_bucket.seq_lens.copy_(
+                torch.arange(start_pos + 1, start_pos + m_verify + 1, device=self.device, dtype=torch.int32),
+                non_blocking=True,
+            )
+            v_bucket.full_slots.copy_(torch.tensor(fs, device=self.device, dtype=torch.int32), non_blocking=True)
+            v_bucket.slid_slots.copy_(torch.tensor(ss, device=self.device, dtype=torch.int32), non_blocking=True)
+            v_bucket.full_bt.copy_(self.cache.full_block_tables[0:1].expand(m_verify, -1), non_blocking=True)
+            v_bucket.slid_bt.copy_(self.cache.sliding_block_tables[0:1].expand(m_verify, -1), non_blocking=True)
+
+            v_bucket.graph.replay()
+            preds = v_bucket.next_tokens.tolist()
+
+            n_accept = 0
+            for j, d_tok in enumerate(draft):
+                if preds[j] == d_tok:
+                    n_accept += 1
+                else:
+                    break
+            accepted_drafts += n_accept
+            bonus_tok = preds[n_accept]
+            accepted_tokens = draft[:n_accept] + [bonus_tok]
+
+            if n_accept < k_draft:
+                self.cache.rollback_slot(0, base_len + n_accept + 1)
+                for c_idx, cs in enumerate(self.cache.conv_states):
+                    cs[0].copy_(v_bucket.conv_history[c_idx][n_accept])
+
+            for tok in accepted_tokens:
+                if len(seq) < prompt_len + max_new_tokens:
+                    _index_pos(len(seq))
+                    seq.append(tok)
+
+        torch.cuda.synchronize(self.device)
+        decode_s = max(1e-6, time.perf_counter() - t_dec0)
+        decode_steps = max(1, max_new_tokens - 1)
+        out_t = torch.tensor([seq[: prompt_len + max_new_tokens]], device=self.device, dtype=torch.long)
+        stats = {
+            "batch_size": 1,
+            "prompt_len": prompt_len,
+            "decode_tokens": max_new_tokens,
+            "ttft_ms": round(ttft_s * 1000.0, 2),
+            "tpot_ms": round((decode_s / decode_steps) * 1000.0, 3),
+            "decode_tok_s": round(decode_steps / decode_s, 1),
+            "e2e_tok_s": round(max_new_tokens / (ttft_s + decode_s), 1),
+            "spec_proposed": proposed_drafts,
+            "spec_accepted": accepted_drafts,
+            "spec_ngram_hits": ngram_hits,
+            "spec_self_draft_calls": self_draft_calls,
+            "spec_draft_layers": d_bucket.draft_layers,
             "spec_accept_rate": round(accepted_drafts / max(1, proposed_drafts), 3),
         }
         return out_t, stats

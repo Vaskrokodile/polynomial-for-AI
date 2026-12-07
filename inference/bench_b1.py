@@ -186,42 +186,42 @@ def print_honest_b1_leaderboard(
         ("Fast Base Llama-1.7B (W4A16 CUDAGraph)", *fast_llama_w4),
         ("Wave 2: PolyInfer W4A16", *w2_w4),
         (
-            "Wave 4: alien_w4a16 (C2F-128 + L2 pin)",
+            "Wave 5: alien_w4a16 (C2F-128 + L2 pin)",
             alien["alien_w4a16"]["decode_tok_s"],
             alien["alien_w4a16"]["tpot_ms"],
             alien["alien_w4a16"]["peak_vram_mb"],
             f"{alien.get('alien_w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Wave 4: alien_v4_cascaded (W1->W3 + W2_T)",
+            "Wave 5A: alien_v4_cascaded (Fused W2_T)",
             alien["alien_v4_cascaded"]["decode_tok_s"],
             alien["alien_v4_cascaded"]["tpot_ms"],
             alien["alien_v4_cascaded"]["peak_vram_mb"],
             f"{alien.get('alien_v4_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Wave 4: alien_speculative (Prose, M=5)",
+            "Wave 5B: alien_speculative (Prose, 1-Rd)",
             alien["alien_speculative_prose"]["decode_tok_s"],
             alien["alien_speculative_prose"]["tpot_ms"],
             alien["alien_speculative_prose"]["peak_vram_mb"],
             f"EXACT={alien['alien_speculative_prose'].get('lossless_match', False)}",
         ),
         (
-            "Wave 4: alien_speculative (Code, M=5)",
+            "Wave 5B: alien_speculative (Code, 1-Rd)",
             alien["alien_speculative_code"]["decode_tok_s"],
             alien["alien_speculative_code"]["tpot_ms"],
             alien["alien_speculative_code"]["peak_vram_mb"],
             f"EXACT={alien['alien_speculative_code'].get('lossless_match', False)}",
         ),
         (
-            "Wave 4: alien_v4_cascaded_spec (Prose)",
+            "Wave 5B: alien_v4_cascaded_spec (Prose)",
             alien["alien_v4_cascaded_spec_prose"]["decode_tok_s"],
             alien["alien_v4_cascaded_spec_prose"]["tpot_ms"],
             alien["alien_v4_cascaded_spec_prose"]["peak_vram_mb"],
             f"EXACT={alien['alien_v4_cascaded_spec_prose'].get('lossless_match', False)}",
         ),
         (
-            "Wave 4: alien_v4_cascaded_spec (Code)",
+            "Wave 5B: alien_v4_cascaded_spec (Code)",
             alien["alien_v4_cascaded_spec_code"]["decode_tok_s"],
             alien["alien_v4_cascaded_spec_code"]["tpot_ms"],
             alien["alien_v4_cascaded_spec_code"]["peak_vram_mb"],
@@ -252,9 +252,10 @@ def print_honest_b1_leaderboard(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Wave 4 Alien B=1 Benchmark Harness")
+    parser = argparse.ArgumentParser(description="Wave 5 Alien B=1 Benchmark Harness")
     parser.add_argument("--gate-thresh", type=float, default=0.15, help="Cascaded SwiGLU gate threshold")
     parser.add_argument("--coarse-rank", type=int, default=128, help="Coarse-to-fine LM head SVD rank")
+    parser.add_argument("--draft-layers", type=int, default=6, help="Layer-skip self-drafter layer count")
     args = parser.parse_args()
 
     dev = torch.device("cuda")
@@ -327,9 +328,9 @@ def main() -> None:
     clear_cuda()
 
     # ------------------------------------------------------------------
-    # 3. Wave 4 Mode C: alien_v4_cascaded (Gate-First W1->W3 + Transposed W2_T, Zero Redundant VRAM)
+    # 3. Wave 5A Mode C: alien_v4_cascaded (Gate-First W1->W3 + Fused W2_T Epilogue + Self-Reset)
     # ------------------------------------------------------------------
-    print("\n=== Wave 4 Mode 3: alien_v4_cascaded (Gate-First W1->W3 + K-Transposed W2_T, ~1760 MB VRAM) ===")
+    print("\n=== Wave 5A Mode 3: alien_v4_cascaded (Gate-First W1->W3 + Fused W2_T Epilogue + Self-Reset) ===")
     eng_casc = PolyInferEngine(
         model_path=MODEL_ID,
         mode="alien_v4_cascaded",
@@ -339,15 +340,16 @@ def main() -> None:
         use_hadamard_w4a16=False,
         cascaded_gate_thresh=args.gate_thresh,
         coarse_lm_rank=args.coarse_rank,
+        draft_target_layers=args.draft_layers,
     )
     if ref is not None:
         results["alien_v4_cascaded_fidelity"] = check_b1_fidelity(eng_casc, ref, "alien_v4_cascaded")
     results["alien_v4_cascaded"] = bench_b1_mode(eng_casc, input_ids_1, DECODE_TOKENS, label="alien_v4_cascaded")
 
     # ------------------------------------------------------------------
-    # 4. Wave 4 Mode D: alien_v4_cascaded_spec (Dual-Prompt: Prose + Code Edit, Lossless EXACT)
+    # 4. Wave 5B Mode D: alien_v4_cascaded_spec (Prompt-Ngram + Wave 5A Fused Cascaded M=5 Verify)
     # ------------------------------------------------------------------
-    print("\n=== Wave 4 Mode 4: alien_v4_cascaded_spec (Dual-Prompt Prose + Code, CUDAGraph M=5, Lossless EXACT) ===")
+    print("\n=== Wave 5B Mode 4: alien_v4_cascaded_spec (Dual-Prompt Prose + Code, Prompt-Ngram + Cascaded M=5) ===")
     results["alien_v4_cascaded_spec_prose"] = bench_spec_prompt(
         eng_casc, "alien_v4_cascaded", "alien_v4_cascaded_spec", input_ids_1, DECODE_TOKENS, "alien_v4_cascaded_spec (Prose)"
     )
@@ -359,7 +361,7 @@ def main() -> None:
     clear_cuda()
 
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"\nSaved Wave 4 Alien B=1 results to {OUT_JSON}")
+    print(f"\nSaved Wave 5 Alien B=1 results to {OUT_JSON}")
     print_honest_b1_leaderboard(b1_baselines, results)
 
 
