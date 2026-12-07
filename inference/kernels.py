@@ -5429,6 +5429,312 @@ extern "C" __global__ void fused_conv_inproj_shortconv_l7_sparse_w3a16_kernel(
         }
     }
 }
+
+// ============================================================================
+// 25. Experiment 7: 1-Bit Sign Scout W1_b1 (~10 us) -> 3-Bit Exact Refine + ReThresh + 4-Bit W3
+//     q4 = 8 * b1 + r3  (b1 in {0,1}, r3 in {0..7}, group_size=128)
+//     Phase 1: y_1bit  = sum_g s_g * (8*dot(b1, x_g) + (3.5 - z_g)*sum(x_g))
+//     Phase 2: y_exact = y_1bit + sum_g s_g * (dot(r3 - 4, x_g) + 0.5*sum(x_g))
+//                      == sum_g s_g * (8*b1 + r3 - z_g) . x_g  (100% BIT-EXACT 4-BIT W1!)
+// ============================================================================
+__device__ __forceinline__ unsigned int dot_word16_b1_h2(
+    unsigned int b1_16,
+    uint4 xh0,
+    uint4 xh1,
+    unsigned int acc_h2
+) {
+    const unsigned int MASK_B1 = 0x00010001u;
+    const unsigned int BIAS    = 0x64006400u;
+    // Bit k (0..7) -> bit k; bit k+8 (8..15) -> bit k+16
+    unsigned int bp = (b1_16 & 0x00FFu) | ((b1_16 & 0xFF00u) << 8);
+    unsigned int h, q;
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp),      "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.x), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 1), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.y), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 2), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.z), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 3), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh0.w), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 4), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.x), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 5), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.y), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 6), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.z), "r"(acc_h2));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"(bp >> 7), "r"(MASK_B1), "r"(BIAS));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q), "r"(xh1.w), "r"(acc_h2));
+    return acc_h2;
+}
+
+// Kernel 1 (Exp 7): RMSNorm(x) -> Four-Russians 4-bit Bank-Conflict-Free LUT 1-bit Sign Scout W1_b1 (1.97 MB!) -> atomic compact
+extern "C" __global__ void cascaded_w1_sign_scout_1bit_kernel(
+    const unsigned short* __restrict__ x,            // (1, 2048) BF16
+    const unsigned short* __restrict__ norm_w,       // (2048,) BF16
+    const unsigned int* __restrict__ w1_b1,          // (inter, 64) int32 (1.97 MB!)
+    const unsigned short* __restrict__ scales_w1,    // (inter, 16) BF16
+    const unsigned short* __restrict__ zeros_w1,     // (inter, 16) BF16
+    int* __restrict__ active_ids,                    // (inter,) int32
+    float* __restrict__ active_y_1bit,               // (inter,) FP32
+    int* __restrict__ active_count,                  // (1,) int32
+    unsigned short* __restrict__ x_norm_out,         // optional (1, 2048) BF16 (may be NULL)
+    int inter,
+    float eps,
+    float scout_thresh,
+    int use_poly
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_red[8];
+    // Bank-conflict-free Four-Russians 4-bit LUT: sm_lut[chunk 0..15][nibble 0..15][lane 0..31] (32 KB)
+    // Every lane l always hits bank l regardless of data-dependent nibble -> 0% bank conflicts!
+    __shared__ float sm_lut[16][16][32];
+    __shared__ float sm_sx[32];
+
+    const uint4* xv = (const uint4*)x;
+    const uint4* nw = (const uint4*)norm_w;
+    float xf[8];
+    unpack_uint4_bf16(xv[tid], xf);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem_red[warp_id] = ss;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < 8) ? smem_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem_red[0] = rsqrtf(val / 2048.0f + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem_red[0];
+
+    float wf[8], nf[8];
+    unpack_uint4_bf16(nw[tid], wf);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) nf[j] = xf[j] * inv_rms * wf[j];
+
+    if (blockIdx.x == 0 && x_norm_out != 0) {
+        ((uint4*)x_norm_out)[tid] = pack_uint4_bf16(nf);
+    }
+
+    // Build 2 Four-Russians 4-element LUTs per thread (512 chunks total across 256 threads)
+    int lane_g = tid >> 3;         // 0..31
+    int c0 = (tid & 7) * 2;        // 0, 2, ..., 14
+    int c1 = c0 + 1;               // 1, 3, ..., 15
+
+    float a0 = nf[0], a1 = nf[1], a2 = nf[2], a3 = nf[3];
+    float s01 = a0 + a1, s23 = a2 + a3;
+    sm_lut[c0][0][lane_g]  = 0.0f;      sm_lut[c0][1][lane_g]  = a0;
+    sm_lut[c0][2][lane_g]  = a1;        sm_lut[c0][3][lane_g]  = s01;
+    sm_lut[c0][4][lane_g]  = a2;        sm_lut[c0][5][lane_g]  = a0 + a2;
+    sm_lut[c0][6][lane_g]  = a1 + a2;   sm_lut[c0][7][lane_g]  = s01 + a2;
+    sm_lut[c0][8][lane_g]  = a3;        sm_lut[c0][9][lane_g]  = a0 + a3;
+    sm_lut[c0][10][lane_g] = a1 + a3;   sm_lut[c0][11][lane_g] = s01 + a3;
+    sm_lut[c0][12][lane_g] = s23;       sm_lut[c0][13][lane_g] = a0 + s23;
+    sm_lut[c0][14][lane_g] = a1 + s23;  sm_lut[c0][15][lane_g] = s01 + s23;
+
+    float b0 = nf[4], b1 = nf[5], b2 = nf[6], b3 = nf[7];
+    float t01 = b0 + b1, t23 = b2 + b3;
+    sm_lut[c1][0][lane_g]  = 0.0f;      sm_lut[c1][1][lane_g]  = b0;
+    sm_lut[c1][2][lane_g]  = b1;        sm_lut[c1][3][lane_g]  = t01;
+    sm_lut[c1][4][lane_g]  = b2;        sm_lut[c1][5][lane_g]  = b0 + b2;
+    sm_lut[c1][6][lane_g]  = b1 + b2;   sm_lut[c1][7][lane_g]  = t01 + b2;
+    sm_lut[c1][8][lane_g]  = b3;        sm_lut[c1][9][lane_g]  = b0 + b3;
+    sm_lut[c1][10][lane_g] = b1 + b3;   sm_lut[c1][11][lane_g] = t01 + b3;
+    sm_lut[c1][12][lane_g] = t23;       sm_lut[c1][13][lane_g] = b0 + t23;
+    sm_lut[c1][14][lane_g] = b1 + t23;  sm_lut[c1][15][lane_g] = t01 + t23;
+
+    float sx = (s01 + s23) + (t01 + t23);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 4);
+    if ((tid & 7) == 0) sm_sx[lane_g] = sx;
+    __syncthreads();
+
+    int rows_per_blk = (inter + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > inter) r1 = inter;
+
+    int g = lane >> 1;
+    float sx_l = sm_sx[lane];
+
+    int n = r0 + warp_id;
+    if (n < r1) {
+        uint2 b_cur = __ldg((const uint2*)(w1_b1 + (long long)n * 64) + lane);
+        float s_cur = bf16_to_f32(__ldg(scales_w1 + (long long)n * 16 + g));
+        float z_cur = bf16_to_f32(__ldg(zeros_w1  + (long long)n * 16 + g));
+
+        for (; n < r1; n += 8) {
+            int n_nxt = n + 8;
+            uint2 b_nxt;
+            float s_nxt = 0.0f, z_nxt = 0.0f;
+            if (n_nxt < r1) {
+                b_nxt = __ldg((const uint2*)(w1_b1 + (long long)n_nxt * 64) + lane);
+                s_nxt = bf16_to_f32(__ldg(scales_w1 + (long long)n_nxt * 16 + g));
+                z_nxt = bf16_to_f32(__ldg(zeros_w1  + (long long)n_nxt * 16 + g));
+            }
+
+            // ONLY 16 bank-conflict-free LDS + 15 FADD for 64 1-bit weights!
+            float dot_b1 =
+                ((sm_lut[0][(b_cur.x)       & 15u][lane] + sm_lut[1][(b_cur.x >> 4)  & 15u][lane]) +
+                 (sm_lut[2][(b_cur.x >> 8)  & 15u][lane] + sm_lut[3][(b_cur.x >> 12) & 15u][lane])) +
+                ((sm_lut[4][(b_cur.x >> 16) & 15u][lane] + sm_lut[5][(b_cur.x >> 20) & 15u][lane]) +
+                 (sm_lut[6][(b_cur.x >> 24) & 15u][lane] + sm_lut[7][(b_cur.x >> 28) & 15u][lane])) +
+                ((sm_lut[8][(b_cur.y)       & 15u][lane] + sm_lut[9][(b_cur.y >> 4)  & 15u][lane]) +
+                 (sm_lut[10][(b_cur.y >> 8) & 15u][lane] + sm_lut[11][(b_cur.y >> 12)& 15u][lane])) +
+                ((sm_lut[12][(b_cur.y >> 16)& 15u][lane] + sm_lut[13][(b_cur.y >> 20)& 15u][lane]) +
+                 (sm_lut[14][(b_cur.y >> 24)& 15u][lane] + sm_lut[15][(b_cur.y >> 28)& 15u][lane]));
+
+            float y_part = s_cur * fmaf(3.5f - z_cur, sx_l, 8.0f * dot_b1);
+            float y_1bit = warp_reduce_sum(y_part);
+            if (lane == 0) {
+                float s_val = use_poly ? poly_silu(y_1bit) : exact_silu(y_1bit);
+                if (fabsf(s_val) >= scout_thresh) {
+                    int idx = atomicAdd(active_count, 1);
+                    active_ids[idx] = n;
+                    active_y_1bit[idx] = y_1bit;
+                }
+            }
+            b_cur = b_nxt; s_cur = s_nxt; z_cur = z_nxt;
+        }
+    }
+}
+
+// Kernel 2 (Exp 7): Fused 3-bit W1_r3 Exact Refine -> Re-Threshold -> Conditional 4-bit W3 + SwiGLU!
+extern "C" __global__ void fused_w1_r3_refine_rethresh_w3_w4a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const int* __restrict__ cand_ids,                // (inter,) int32
+    const float* __restrict__ cand_y_1bit,           // (inter,) FP32
+    const int* __restrict__ cand_count,              // (1,) int32
+    const unsigned int* __restrict__ w1_r3_lo,       // (inter, 128) int32
+    const unsigned int* __restrict__ w1_r3_hi,       // (inter, 64) int32
+    const unsigned short* __restrict__ scales_w1,    // (inter, 16) BF16
+    const unsigned int* __restrict__ qweight_w3,     // (inter, 256) int32
+    const unsigned short* __restrict__ scales_w3,    // (inter, 16) BF16
+    const unsigned short* __restrict__ zeros_w3,     // (inter, 16) BF16
+    int* __restrict__ out_ids,                       // (inter,) int32
+    unsigned short* __restrict__ out_act,            // (inter,) BF16
+    int* __restrict__ out_count,                     // (1,) int32
+    float exact_thresh,
+    int use_poly
+) {
+    int count = cand_count[0];
+    if (count <= 0) return;
+
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_global = blockIdx.x * 8 + warp_id;
+    int total_warps = gridDim.x * 8;
+
+    __shared__ uint4 sm_x_q2[8][32];
+    __shared__ float sm_sx_q2[32];
+    __shared__ uint4 sm_x_q4[2][4][32];
+    __shared__ float sm_sx_q4[2][32];
+
+    float xf[8];
+    unpack_uint4_bf16(((const uint4*)x_norm)[tid], xf);
+    stage_x_w3_k2048_smem(xf, tid, sm_x_q2, sm_sx_q2);
+
+    int i_idx = tid >> 2;
+    int p_idx = tid & 3;
+    int ch = i_idx >> 5;
+    int l = i_idx & 31;
+    sm_x_q4[ch][p_idx][l] = make_uint4(
+        pack_f32_to_h2(xf[0], xf[4]), pack_f32_to_h2(xf[1], xf[5]),
+        pack_f32_to_h2(xf[2], xf[6]), pack_f32_to_h2(xf[3], xf[7])
+    );
+    float sx4 = ((xf[0] + xf[1]) + (xf[2] + xf[3])) + ((xf[4] + xf[5]) + (xf[6] + xf[7]));
+    sx4 += __shfl_xor_sync(0xffffffffu, sx4, 1);
+    sx4 += __shfl_xor_sync(0xffffffffu, sx4, 2);
+    if (p_idx == 0) sm_sx_q4[ch][l] = sx4;
+    __syncthreads();
+
+    if (warp_global >= count) return;
+
+    int g_q2 = lane >> 1;
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float sx_q2 = sm_sx_q2[lane];
+    float sx4_0 = sm_sx_q4[0][lane];
+    float sx4_1 = sm_sx_q4[1][lane];
+
+    for (int j = warp_global; j < count; j += total_warps) {
+        int row = cand_ids[j];
+        // 1. Exact 3-bit remainder refine for W1
+        uint4 lo = __ldg((const uint4*)(w1_r3_lo + (long long)row * 128) + lane);
+        uint2 hi = __ldg((const uint2*)(w1_r3_hi + (long long)row * 64)  + lane);
+        float s1 = bf16_to_f32(__ldg(scales_w1 + (long long)row * 16 + g_q2));
+
+        unsigned int ah0 = 0u, ah1 = 0u;
+        ah0 = dot_word16_w3_h2(lo.x, hi.x & 0xFFFFu, sm_x_q2[0][lane], sm_x_q2[1][lane], ah0);
+        ah0 = dot_word16_w3_h2(lo.y, hi.x >> 16,     sm_x_q2[2][lane], sm_x_q2[3][lane], ah0);
+        ah1 = dot_word16_w3_h2(lo.z, hi.y & 0xFFFFu, sm_x_q2[4][lane], sm_x_q2[5][lane], ah1);
+        ah1 = dot_word16_w3_h2(lo.w, hi.y >> 16,     sm_x_q2[6][lane], sm_x_q2[7][lane], ah1);
+        float delta_r3 = warp_reduce_sum(s1 * fmaf(0.5f, sx_q2, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1)));
+
+        // 2. Re-threshold at exact 4-bit W1 BEFORE reading W3!
+        float s_val = 0.0f;
+        int pass = 0;
+        if (lane == 0) {
+            float y_exact = cand_y_1bit[j] + delta_r3;
+            s_val = use_poly ? poly_silu(y_exact) : exact_silu(y_exact);
+            pass = (fabsf(s_val) >= exact_thresh) ? 1 : 0;
+        }
+        pass = __shfl_sync(0xffffffffu, pass, 0);
+        if (!pass) continue;
+
+        // 3. Exact 4-bit W3 dot product ONLY for exact survivors!
+        const uint4* qw3_r = (const uint4*)(qweight_w3 + (long long)row * 256);
+        uint4 q3_0 = __ldg(qw3_r + lane);
+        uint4 q3_1 = __ldg(qw3_r + lane + 32);
+        float s3_0 = bf16_to_f32(__ldg(scales_w3 + (long long)row * 16 + g0));
+        float z3_0 = bf16_to_f32(__ldg(zeros_w3  + (long long)row * 16 + g0));
+        float s3_1 = bf16_to_f32(__ldg(scales_w3 + (long long)row * 16 + g1));
+        float z3_1 = bf16_to_f32(__ldg(zeros_w3  + (long long)row * 16 + g1));
+
+        unsigned int wh0 = 0u, wh1 = 0u;
+        wh0 = dot_word8_lop3_h2(q3_0.x, sm_x_q4[0][0][lane], wh0);
+        wh0 = dot_word8_lop3_h2(q3_0.y, sm_x_q4[0][1][lane], wh0);
+        wh0 = dot_word8_lop3_h2(q3_0.z, sm_x_q4[0][2][lane], wh0);
+        wh0 = dot_word8_lop3_h2(q3_0.w, sm_x_q4[0][3][lane], wh0);
+        float u_val = s3_0 * fmaf(8.0f - z3_0, sx4_0, h2_sum_to_f32(wh0));
+
+        wh1 = dot_word8_lop3_h2(q3_1.x, sm_x_q4[1][0][lane], wh1);
+        wh1 = dot_word8_lop3_h2(q3_1.y, sm_x_q4[1][1][lane], wh1);
+        wh1 = dot_word8_lop3_h2(q3_1.z, sm_x_q4[1][2][lane], wh1);
+        wh1 = dot_word8_lop3_h2(q3_1.w, sm_x_q4[1][3][lane], wh1);
+        u_val = fmaf(s3_1, fmaf(8.0f - z3_1, sx4_1, h2_sum_to_f32(wh1)), u_val);
+        u_val = warp_reduce_sum(u_val);
+
+        if (lane == 0) {
+            int out_idx = atomicAdd(out_count, 1);
+            out_ids[out_idx] = row;
+            out_act[out_idx] = f32_to_bf16(s_val * u_val);
+        }
+    }
+}
 """
 
 
@@ -6982,6 +7288,99 @@ def fused_conv_inproj_shortconv_l7_sparse_w3a16(
     )
 
 
+def cascaded_w1_sign_scout_1bit(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    w1_b1: torch.Tensor,
+    scales_w1: torch.Tensor,
+    zeros_w1: torch.Tensor,
+    scout_thresh: float,
+    active_ids: torch.Tensor,
+    active_y_1bit: torch.Tensor,
+    active_count: torch.Tensor,
+    eps: float = 1e-5,
+    use_poly: bool = True,
+    x_norm_out: Optional[torch.Tensor] = None,
+    reset_count: bool = True,
+) -> None:
+    """Experiment 7: RMSNorm -> 1-bit Sign Scout W1_b1 (1.97 MB = 1/4 of W1!) -> atomic compact."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    inter = w1_b1.shape[0]
+    mod = _get_module()
+    if reset_count:
+        mod.get_kernel("zero_int32_kernel").launch((1,), (1,), (active_count,))
+    xn_arg = x_norm_out if x_norm_out is not None else ctypes.c_uint64(0)
+    k = mod.get_kernel("cascaded_w1_sign_scout_1bit_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x,
+            norm_w,
+            w1_b1,
+            scales_w1,
+            zeros_w1,
+            active_ids,
+            active_y_1bit,
+            active_count,
+            xn_arg,
+            inter,
+            float(eps),
+            float(scout_thresh),
+            int(bool(use_poly)),
+        ),
+    )
+
+
+def fused_w1_r3_refine_rethresh_w3_w4a16(
+    x_norm: torch.Tensor,
+    cand_ids: torch.Tensor,
+    cand_y_1bit: torch.Tensor,
+    cand_count: torch.Tensor,
+    w1_r3_lo: torch.Tensor,
+    w1_r3_hi: torch.Tensor,
+    scales_w1: torch.Tensor,
+    qweight_w3: torch.Tensor,
+    scales_w3: torch.Tensor,
+    zeros_w3: torch.Tensor,
+    exact_thresh: float,
+    out_ids: torch.Tensor,
+    out_act: torch.Tensor,
+    out_count: torch.Tensor,
+    use_poly: bool = True,
+    reset_out_count: bool = True,
+) -> None:
+    """Experiment 7: Fused 3-bit W1_r3 exact refine -> re-threshold -> conditional 4-bit W3 + SwiGLU."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    mod = _get_module()
+    if reset_out_count:
+        mod.get_kernel("zero_int32_kernel").launch((1,), (1,), (out_count,))
+    k = mod.get_kernel("fused_w1_r3_refine_rethresh_w3_w4a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x_norm,
+            cand_ids,
+            cand_y_1bit,
+            cand_count,
+            w1_r3_lo,
+            w1_r3_hi,
+            scales_w1,
+            qweight_w3,
+            scales_w3,
+            zeros_w3,
+            out_ids,
+            out_act,
+            out_count,
+            float(exact_thresh),
+            int(bool(use_poly)),
+        ),
+    )
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -7022,5 +7421,7 @@ __all__ = [
     "fused_int4_gemv_2048_sandwich_residual_bf16",
     "fused_conv_inproj_shortconv_l7_sparse_w4a16",
     "fused_conv_inproj_shortconv_l7_sparse_w3a16",
+    "cascaded_w1_sign_scout_1bit",
+    "fused_w1_r3_refine_rethresh_w3_w4a16",
     "pin_l2_window",
 ]

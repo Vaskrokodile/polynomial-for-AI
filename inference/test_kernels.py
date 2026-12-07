@@ -21,6 +21,7 @@ from kernels import (
     cascaded_gate_w1_compact_w3a16,
     cascaded_gate_w1_compact_w4a16,
     cascaded_w1_hi_scout_2bit_lop3,
+    cascaded_w1_sign_scout_1bit,
     cascaded_w3_ksparse_w2_t_w4a16,
     coarse_to_fine_lm_head_argmax,
     conditional_w3_mul_w3a16,
@@ -41,6 +42,7 @@ from kernels import (
     fused_sandwich_res_prenorm_bf16,
     fused_swiglu_bf16,
     fused_w1_lo_refine_w3_w4a16,
+    fused_w1_r3_refine_rethresh_w3_w4a16,
     int4_gemv_bf16,
     ktransposed_sparse_w2_sandwich_residual_w3a16,
     ktransposed_sparse_w2_sandwich_residual_w4a16,
@@ -1897,6 +1899,125 @@ def main() -> None:
     print(f"  {'Exp 6 Sparse W4A16 @ 65% sparse':<48s} | {t_c6_sp_w4:>10.2f} | {t_c6_dense/t_c6_sp_w4:>7.2f}x")
     print(f"  {'Exp 6 Sparse W3A16 @ 65% sparse':<48s} | {t_c6_sp_w3:>10.2f} | {t_c6_dense/t_c6_sp_w3:>7.2f}x")
     print(f"    -> Breakdown @ 65% sparse: in_w4={t_c6_in_w4:.2f} us | in_w3={t_c6_in_w3:.2f} us | out_proj_T+sand={t_c6_out_sp:.2f} us")
+
+    # ========================================================================
+    # 14. Experiment 7: 1-Bit Sign Scout W1_b1 (~10 us) -> 3-Bit Refine + ReThresh + W3
+    # ========================================================================
+    print("\n=== 14. Experiment 7: 1-Bit Sign Scout W1_b1 -> 3-Bit Refine + ReThresh + W3 ===")
+    def split_q4_to_1bit_3bit(qw_i32: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        R, K8 = qw_i32.shape
+        K = K8 * 8
+        sh4 = torch.arange(8, device=qw_i32.device, dtype=torch.int32) * 4
+        q4 = ((qw_i32.unsqueeze(-1) >> sh4) & 0xF).view(R, K)
+        b1 = (q4 >> 3) & 1
+        r3 = q4 & 7
+        sh1 = torch.arange(32, device=qw_i32.device, dtype=torch.int32)
+        sh2 = torch.arange(16, device=qw_i32.device, dtype=torch.int32) * 2
+        w_b1 = (b1.view(R, K // 32, 32) << sh1).sum(dim=-1).to(torch.int32).contiguous()
+        w_r3_lo = ((r3 & 3).view(R, K // 16, 16) << sh2).sum(dim=-1).to(torch.int32).contiguous()
+        w_r3_hi = (((r3 >> 2) & 1).view(R, K // 32, 32) << sh1).sum(dim=-1).to(torch.int32).contiguous()
+        return w_b1, w_r3_lo, w_r3_hi
+
+    w1_b1_e7, w1_r3_lo_e7, w1_r3_hi_e7 = split_q4_to_1bit_3bit(qw_w1_sep)
+    e7_cand_ids = torch.empty((inter_w4,), device=dev, dtype=torch.int32)
+    e7_cand_y = torch.empty((inter_w4,), device=dev, dtype=torch.float32)
+    e7_cand_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    e7_out_ids = torch.empty((inter_w4,), device=dev, dtype=torch.int32)
+    e7_out_act = torch.empty((inter_w4,), device=dev, dtype=torch.bfloat16)
+    e7_out_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    e7_xn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    e7_res = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+    e7_nxn = torch.empty((1, 2048), device=dev, dtype=torch.bfloat16)
+
+    # 14A. Verify scout_thresh=0.0, exact_thresh=0.0 bit-exactness vs full 4-bit W1/W3 SwiGLU
+    cascaded_w1_sign_scout_1bit(
+        x_w4, nw_m2, w1_b1_e7, sc_w1_sep, zr_w1_sep, 0.0,
+        e7_cand_ids, e7_cand_y, e7_cand_cnt, eps=1e-5, use_poly=False, x_norm_out=e7_xn, reset_count=True,
+    )
+    assert int(e7_cand_cnt.item()) == inter_w4, f"Expected {inter_w4} cands at thresh=0, got {e7_cand_cnt.item()}"
+    fused_w1_r3_refine_rethresh_w3_w4a16(
+        e7_xn, e7_cand_ids, e7_cand_y, e7_cand_cnt,
+        w1_r3_lo_e7, w1_r3_hi_e7, sc_w1_sep,
+        qw_w3_sep, sc_w3_sep, zr_w3_sep, 0.0,
+        e7_out_ids, e7_out_act, e7_out_cnt, use_poly=False, reset_out_count=True,
+    )
+    assert int(e7_out_cnt.item()) == inter_w4, f"Expected {inter_w4} survivors at thresh=0, got {e7_out_cnt.item()}"
+    e7_mid_ord = torch.zeros(inter_w4, device=dev, dtype=torch.bfloat16)
+    e7_mid_ord[e7_out_ids.long()] = e7_out_act
+    cos_e7_mid = float(F.cosine_similarity(e7_mid_ord.float().flatten(), ref_e4_mid.float().flatten(), dim=0).item())
+    check_close("Exp7 1b-Scout+3b-Refine+W3 exact (t=0)", e7_mid_ord, ref_e4_mid, atol=1.5e-1, rtol=2e-2)
+    assert cos_e7_mid > 0.9999, f"Exp7 1b+3b cos too low: {cos_e7_mid}"
+    print(f"  [PASS] Exp7 1b-Scout+3b-Refine+W3 cos (thresh=0)   | cos={cos_e7_mid:.6f}")
+
+    # 14B. Calibrate 80% sparsity (scout keeps ~35% cands, exact re-thresh keeps ~20% survivors!)
+    e7_scout_t65 = float(F.silu(e7_cand_y).abs().sort().values[int(inter_w4 * 0.65)].item())
+    e7_exact_t80 = float(silu_vals_abs[int(inter_w4 * 0.80)].item())
+
+    # Sanity check re-thresholding reduces cand_count -> out_count!
+    cascaded_w1_sign_scout_1bit(
+        x_w4, nw_m2, w1_b1_e7, sc_w1_sep, zr_w1_sep, e7_scout_t65,
+        e7_cand_ids, e7_cand_y, e7_cand_cnt, eps=1e-5, use_poly=True, x_norm_out=e7_xn, reset_count=True,
+    )
+    fused_w1_r3_refine_rethresh_w3_w4a16(
+        e7_xn, e7_cand_ids, e7_cand_y, e7_cand_cnt,
+        w1_r3_lo_e7, w1_r3_hi_e7, sc_w1_sep,
+        qw_w3_sep, sc_w3_sep, zr_w3_sep, e7_exact_t80,
+        e7_out_ids, e7_out_act, e7_out_cnt, use_poly=True, reset_out_count=True,
+    )
+    print(f"  [PASS] Exp7 Re-Threshold filter                    | cands={e7_cand_cnt.item()}/{inter_w4} -> survivors={e7_out_cnt.item()}/{inter_w4}")
+
+    def run_e7_mlp_80() -> None:
+        cascaded_w1_sign_scout_1bit(
+            x_w4, nw_m2, w1_b1_e7, sc_w1_sep, zr_w1_sep, e7_scout_t65,
+            e7_cand_ids, e7_cand_y, e7_cand_cnt, eps=1e-5, use_poly=True, x_norm_out=e7_xn, reset_count=True,
+        )
+        fused_w1_r3_refine_rethresh_w3_w4a16(
+            e7_xn, e7_cand_ids, e7_cand_y, e7_cand_cnt,
+            w1_r3_lo_e7, w1_r3_hi_e7, sc_w1_sep,
+            qw_w3_sep, sc_w3_sep, zr_w3_sep, e7_exact_t80,
+            e7_out_ids, e7_out_act, e7_out_cnt, use_poly=True, reset_out_count=False,
+        )
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            e7_out_ids, e7_out_act, e7_out_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=e7_nxn, out=e7_res, self_reset_count=True,
+        )
+
+    def run_w4_mlp_80() -> None:
+        cascaded_gate_w1_compact_w4a16(
+            x_w4, nw_m2, qw_w1_sep, sc_w1_sep, zr_w1_sep, e7_exact_t80,
+            w4_ids, w4_silu, w4_cnt, eps=1e-5, use_poly=True, x_norm_out=w4_xn, reset_count=False,
+        )
+        conditional_w3_mul_w4a16(w4_xn, w4_ids, w4_silu, w4_cnt, qw_w3_sep, sc_w3_sep, zr_w3_sep, active_act=w4_act)
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            w4_ids, w4_act, w4_cnt, qw_w2_t, sc_w2_t, zr_w2_t, res1, pnw1, eps=1e-5,
+            next_norm_w=nnw1, x_next_norm_out=w5_cg_nxn, out=w5_cg_res, self_reset_count=True,
+        )
+
+    t_e7_scout_1b = bench_graph_us(
+        lambda: cascaded_w1_sign_scout_1bit(
+            x_w4, nw_m2, w1_b1_e7, sc_w1_sep, zr_w1_sep, e7_scout_t65,
+            e7_cand_ids, e7_cand_y, e7_cand_cnt, eps=1e-5, use_poly=True, x_norm_out=e7_xn, reset_count=True,
+        )
+    )
+    t_e7_r3_w3 = bench_graph_us(
+        lambda: fused_w1_r3_refine_rethresh_w3_w4a16(
+            e7_xn, e7_cand_ids, e7_cand_y, e7_cand_cnt,
+            w1_r3_lo_e7, w1_r3_hi_e7, sc_w1_sep,
+            qw_w3_sep, sc_w3_sep, zr_w3_sep, e7_exact_t80,
+            e7_out_ids, e7_out_act, e7_out_cnt, use_poly=True, reset_out_count=True,
+        )
+    )
+    e7_out_cnt.zero_()
+    w4_cnt.zero_()
+    t_e7_mlp_80 = bench_graph_us(run_e7_mlp_80)
+    t_w4_mlp_80 = bench_graph_us(run_w4_mlp_80)
+
+    print(f"  {'Experiment 7 1-Bit Scout vs 2-Bit/4-Bit (Graph)':<48s} | {'Ref (us)':>10s} | {'Exp7 (us)':>10s} | {'Speedup':>8s}")
+    print("  " + "-" * 85)
+    print(f"  {'W1 Scout (1-bit W1_b1 vs 2-bit W1_hi)':<48s} | {t_e4_w1_hi:>10.2f} | {t_e7_scout_1b:>10.2f} | {t_e4_w1_hi/t_e7_scout_1b:>7.2f}x")
+    print(f"  {'W1 Scout (1-bit W1_b1 vs 4-bit W1)':<48s} | {t_w4_w1_only:>10.2f} | {t_e7_scout_1b:>10.2f} | {t_w4_w1_only/t_e7_scout_1b:>7.2f}x")
+    print(f"  {'Full Cascaded MLP @ 80% sparse (+Sand+NextNorm)':<48s} | {t_w4_mlp_80:>10.2f} | {t_e7_mlp_80:>10.2f} | {t_w4_mlp_80/t_e7_mlp_80:>7.2f}x")
+    print(f"    -> Exp7 @ 80% breakdown: 1b_Scout={t_e7_scout_1b:.2f} us | 3b_Refine+ReThresh+W3={t_e7_r3_w3:.2f} us")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

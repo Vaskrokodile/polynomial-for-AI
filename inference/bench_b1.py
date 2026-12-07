@@ -214,6 +214,13 @@ def print_honest_b1_leaderboard(
             f"{alien.get('alien_v9_lfm3_conv_sparse_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
+            "Exp 7: alien_v9_lfm3_ultra (1b/2b)",
+            alien["alien_v9_lfm3_ultra"]["decode_tok_s"],
+            alien["alien_v9_lfm3_ultra"]["tpot_ms"],
+            alien["alien_v9_lfm3_ultra"]["peak_vram_mb"],
+            f"{alien.get('alien_v9_lfm3_ultra_fidelity', {}).get('cosine_similarity', 0):.4f}",
+        ),
+        (
             "Wave 6B: alien_v6_w4a8_spec (Code)",
             alien["alien_v6_w4a8_spec_code"]["decode_tok_s"],
             alien["alien_v6_w4a8_spec_code"]["tpot_ms"],
@@ -410,6 +417,42 @@ def main() -> None:
     except Exception:
         pass
     del eng_v9
+    clear_cuda()
+
+    # ------------------------------------------------------------------
+    # 6. Experiment 7 Mode F: alien_v9_lfm3_ultra (1-bit/3-bit L5..L21 + 2-bit L0..L4/22..23 + Conv-Sparse 0.50)
+    # ------------------------------------------------------------------
+    print("\n=== Experiment 7 Mode 6: alien_v9_lfm3_ultra (1b/3b L5..L21 + 2b Outer + Conv-Sparse 0.50 + U=16) ===")
+    eng_ultra = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_v9_lfm3_ultra",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        cascaded_gate_thresh=args.gate_thresh,
+        outer_gate_thresh=0.06,
+        scout_1bit_thresh=0.10,
+        conv_keep_frac=0.50,
+        coarse_lm_rank=args.coarse_rank,
+    )
+    u_taus = eng_ultra.calibrate_conv_thresholds(input_ids_1, conv_keep_frac=0.50)
+    print(f"  Calibrated ultra conv_thresh (L0, L1, L3, L5): {[round(u_taus[i], 4) for i in (0, 1, 3, 5)]}")
+    if ref is not None:
+        results["alien_v9_lfm3_ultra_fidelity"] = check_b1_fidelity(eng_ultra, ref, "alien_v9_lfm3_ultra")
+    results["alien_v9_lfm3_ultra"] = bench_b1_mode(
+        eng_ultra, input_ids_1, DECODE_TOKENS, label="alien_v9_lfm3_ultra"
+    )
+    try:
+        from transformers import AutoTokenizer
+        tok_u = AutoTokenizer.from_pretrained(str(eng_ultra.model_dir), trust_remote_code=True)
+        u_out, _ = eng_ultra.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
+        u_txt = tok_u.decode(u_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
+        print(f"  [alien_v9_lfm3_ultra 20-tok sample]: {u_txt!r}")
+        results["alien_v9_lfm3_ultra_sample_20tok"] = u_txt
+    except Exception:
+        pass
+    del eng_ultra
     clear_cuda()
 
     # ------------------------------------------------------------------
