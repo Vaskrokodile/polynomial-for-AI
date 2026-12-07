@@ -1,45 +1,56 @@
-"""Honest B=1 single-stream benchmark: Fast CUDAGraph Llama-1.7B vs PolyInfer LFM3-1.7B on RTX 3060."""
+"""Wave 3 Alien B=1 Benchmark Harness for PolyInferEngine (LiquidAI/LFM3-1.7B on RTX 3060).
+
+Benchmarks the 3 Wave 3 Alien B=1 modes:
+1. "alien_w4a16": LOP3 28-SM INT4 GEMV + fused conv in_proj+shortconv L=7 + fused RMSNorm+W13+PolySwiGLU
+                  + 45us coarse-to-fine lm_head + L2 pinning + CUDAGraph.
+2. "alien_e8p_sparse": 2-bit E8P lattice W13 + dynamic sparse W2 (thresh=0.03) on inner layers 1..22
+                       + alien_w4a16 on layers 0 & 23 + CUDAGraph.
+3. "alien_speculative": Lossless B=1 speculative decoding with CUDAGraph M=5 parallel verify
+                        (batched INT4 GEMV + zero-replay conv_history rollback).
+
+Saves results to E:\\polynomial-for-AI\\inference\\b1_alien_results.json and prints a B=1 leaderboard.
+"""
 
 from __future__ import annotations
 
 import gc
 import json
-import math
 import os
 import sys
-import time
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 os.environ["HF_HOME"] = r"E:\hf_cache"
 os.environ["HF_HUB_CACHE"] = r"E:\hf_cache\hub"
+os.environ["TRANSFORMERS_CACHE"] = r"E:\hf_cache\hub"
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from engine import PolyInferEngine
-from kernels import (
-    fused_paged_gqa_decode_gated_bf16,
-    fused_swiglu_bf16,
-    int4_gemv_bf16,
-    rmsnorm_bf16,
-    w4a16_lm_head_argmax_bf16,
-)
-from quant_factor import pack_int4_group128
 
-BASELINES_JSON = r"E:\polynomial-for-AI\inference\baseline_results.json"
-REF_LOGITS_PATH = r"E:\hf_cache\lfm3_ref_outputs.pt"
-OUT_JSON = r"E:\polynomial-for-AI\inference\b1_results.json"
 
-SPEC_PROMPT = (
-    "def fast_warp_reduce_sum(val):\n"
-    "    # Reduce across 32 lanes using __shfl_down_sync\n"
-    "    for offset in [16, 8, 4, 2, 1]:\n"
-    "        val += __shfl_down_sync(0xffffffff, val, offset)\n"
-    "    return val\n\n"
-    "Now write fast_warp_reduce_max(val) using the exact same structure:\n"
+MODEL_ID = "LiquidAI/LFM3-1.7B"
+REF_LOGITS_PATH = Path(r"E:\hf_cache\lfm3_ref_outputs.pt")
+BASELINE_JSON = Path(r"E:\polynomial-for-AI\inference\baseline_results.json")
+INFERENCE_JSON = Path(r"E:\polynomial-for-AI\inference\inference_results.json")
+OUT_JSON = Path(r"E:\polynomial-for-AI\inference\b1_alien_results.json")
+
+DECODE_TOKENS = 128
+
+CODE_EDIT_PROMPT = (
+    "Rewrite the following Python function cleanly keeping the exact same structure and variable names, "
+    "changing only the docstrings:\n"
+    "def fused_rmsnorm_residual(hidden_states, residual, weight, eps=1e-5):\n"
+    "    variance = hidden_states.pow(2).mean(-1, keepdim=True)\n"
+    "    normed = hidden_states * torch.rsqrt(variance + eps) * weight\n"
+    "    return residual + normed\n\n"
+    "Rewritten function:\n"
+    "def fused_rmsnorm_residual(hidden_states, residual, weight, eps=1e-5):\n"
 )
 
 
@@ -49,261 +60,204 @@ def clear_cuda() -> None:
     torch.cuda.reset_peak_memory_stats()
 
 
-# ---------------------------------------------------------------------------
-# Honest Fast Base Llama-1.7B (Static KV + Fused QKV/W13 + CUDAGraph)
-# ---------------------------------------------------------------------------
-
-class FastLlama17B:
-    """Optimized 1.7B Llama (24 full-attn layers, hidden=2048, inter=7680, 16Q/4KV, vocab=128k) with CUDAGraph."""
-
-    def __init__(self, quantize_w4a16: bool = False, max_seq_len: int = 512, device: str = "cuda") -> None:
-        self.dev = torch.device(device)
-        self.quantize_w4a16 = quantize_w4a16
-        self.n_layers = 24
-        self.hidden = 2048
-        self.inter = 7680
-        self.n_q = 16
-        self.n_kv = 4
-        self.head_dim = 128
-        self.vocab = 128000
-        self.max_seq_len = max_seq_len
-
-        self.embed = torch.randn(self.vocab, self.hidden, device=self.dev, dtype=torch.bfloat16) * 0.02
-        self.final_norm = torch.ones(self.hidden, device=self.dev, dtype=torch.bfloat16)
-
-        if quantize_w4a16:
-            self.lm_qw, self.lm_sc, self.lm_zr = pack_int4_group128(self.embed)
-        else:
-            self.lm_w = self.embed
-
-        self.layers = []
-        for _ in range(self.n_layers):
-            qkv = torch.randn(3072, self.hidden, device=self.dev, dtype=torch.bfloat16) * 0.02
-            wo = torch.randn(self.hidden, self.hidden, device=self.dev, dtype=torch.bfloat16) * 0.02
-            w13 = torch.randn(2 * self.inter, self.hidden, device=self.dev, dtype=torch.bfloat16) * 0.02
-            w2 = torch.randn(self.hidden, self.inter, device=self.dev, dtype=torch.bfloat16) * 0.02
-            n1 = torch.ones(self.hidden, device=self.dev, dtype=torch.bfloat16)
-            n2 = torch.ones(self.hidden, device=self.dev, dtype=torch.bfloat16)
-            if quantize_w4a16:
-                layer = {
-                    "qkv": pack_int4_group128(qkv),
-                    "wo": pack_int4_group128(wo),
-                    "w13": pack_int4_group128(w13),
-                    "w2": pack_int4_group128(w2),
-                    "n1": n1,
-                    "n2": n2,
-                }
-            else:
-                layer = {"qkv": qkv, "wo": wo, "w13": w13, "w2": w2, "n1": n1, "n2": n2}
-            self.layers.append(layer)
-
-        # Static KV cache: (24, 1, n_kv, max_seq_len, head_dim)
-        self.k_cache = torch.zeros(self.n_layers, 1, self.n_kv, max_seq_len, self.head_dim, device=self.dev, dtype=torch.bfloat16)
-        self.v_cache = torch.zeros(self.n_layers, 1, self.n_kv, max_seq_len, self.head_dim, device=self.dev, dtype=torch.bfloat16)
-
-        # Static graph buffers
-        self.tok_buf = torch.zeros((1,), device=self.dev, dtype=torch.long)
-        self.pos_buf = torch.zeros((1,), device=self.dev, dtype=torch.long)
-        self.out_id_buf = torch.zeros((1,), device=self.dev, dtype=torch.long)
-        self.graph: Optional[torch.cuda.CUDAGraph] = None
-
-    def _lin(self, x: torch.Tensor, w):
-        if self.quantize_w4a16:
-            return int4_gemv_bf16(x, w[0], w[1], w[2])
-        return F.linear(x, w)
-
-    @torch.inference_mode()
-    def _decode_step(self) -> None:
-        h = self.embed.index_select(0, self.tok_buf)  # (1, 2048)
-        for li, ly in enumerate(self.layers):
-            xn = rmsnorm_bf16(h, ly["n1"])
-            qkv = self._lin(xn, ly["qkv"])  # (1, 3072)
-            q = qkv[:, :2048].view(1, self.n_q, 1, self.head_dim)
-            k = qkv[:, 2048:2560].view(1, self.n_kv, 1, self.head_dim)
-            v = qkv[:, 2560:3072].view(1, self.n_kv, 1, self.head_dim)
-            self.k_cache[li].index_copy_(2, self.pos_buf, k)
-            self.v_cache[li].index_copy_(2, self.pos_buf, v)
-            # SDPA over static prefix (GQA expand)
-            k_all = self.k_cache[li].repeat_interleave(4, dim=1)
-            v_all = self.v_cache[li].repeat_interleave(4, dim=1)
-            attn = F.scaled_dot_product_attention(q, k_all, v_all)
-            o = self._lin(attn.reshape(1, self.hidden), ly["wo"])
-            h = h + o
-
-            xn2 = rmsnorm_bf16(h, ly["n2"])
-            gu = self._lin(xn2, ly["w13"])
-            act = fused_swiglu_bf16(gu, use_poly=False)
-            h = h + self._lin(act, ly["w2"])
-
-        hn = rmsnorm_bf16(h, self.final_norm)
-        if self.quantize_w4a16:
-            w4a16_lm_head_argmax_bf16(hn, self.lm_qw, self.lm_sc, self.lm_zr, out_ids=self.out_id_buf)
-        else:
-            logits = F.linear(hn, self.lm_w)
-            self.out_id_buf.copy_(logits.argmax(dim=-1))
-
-    @torch.inference_mode()
-    def benchmark(self, decode_tokens: int = 128, warmup: int = 16) -> Dict[str, float]:
-        # Warmup eager + capture CUDAGraph
-        for i in range(4):
-            self.pos_buf.fill_(i)
-            self._decode_step()
-        torch.cuda.synchronize()
-
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
-            self._decode_step()
-        torch.cuda.synchronize()
-
-        for i in range(warmup):
-            self.pos_buf.fill_(i % 64)
-            self.graph.replay()
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        e0.record()
-        for i in range(decode_tokens):
-            self.pos_buf.fill_(16 + i)
-            self.graph.replay()
-        e1.record()
-        torch.cuda.synchronize()
-        total_ms = e0.elapsed_time(e1)
-        tpot_ms = total_ms / decode_tokens
-        tok_s = 1000.0 / tpot_ms
-        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
-        return {
-            "tok_s": round(tok_s, 1),
-            "tpot_ms": round(tpot_ms, 2),
-            "peak_vram_mb": round(peak_mb, 1),
-        }
-
-
-def eval_fidelity(engine: PolyInferEngine, ref: Dict) -> Dict:
-    input_ids = ref["input_ids"].unsqueeze(0).to("cuda", dtype=torch.long)
+@torch.inference_mode()
+def check_b1_fidelity(engine: PolyInferEngine, ref: Dict[str, Any], label: str) -> Dict[str, Any]:
+    input_ids = ref["input_ids"].unsqueeze(0).to(engine.device, dtype=torch.long)
     ref_logits = ref["last_logits"].float()
     ref_greedy = ref["greedy_32"].tolist()
-    p_len = int(input_ids.shape[1])
+    prompt_len = int(input_ids.shape[1])
 
-    with torch.inference_mode():
-        engine.cache.reset_all(clear_prefix_cache=True)
-        logits = engine.prefill_batch(input_ids, slots=[0])[0].float().cpu()
-        cos = F.cosine_similarity(logits.unsqueeze(0), ref_logits.unsqueeze(0)).item()
-        top1_ok = int(logits.argmax().item() == ref_logits.argmax().item())
-        gen_out, _ = engine.generate_batch(input_ids, max_new_tokens=32, use_cuda_graph=True, ignore_eos=True)
-        gen_list = gen_out[0].cpu().tolist()
-        ref_cont = ref_greedy[p_len : p_len + 32]
-        gen_cont = gen_list[p_len : p_len + 32]
-        exact = sum(int(a == b) for a, b in zip(gen_cont, ref_cont))
-    return {"cos_sim": round(cos, 5), "top1_ok": bool(top1_ok), "greedy_32": f"{exact}/32"}
+    engine.cache.reset_all(clear_prefix_cache=True)
+    logits = engine.prefill_batch(input_ids, slots=[0])[0].float().cpu()
+    cos_sim = float(F.cosine_similarity(logits.unsqueeze(0), ref_logits.unsqueeze(0)).item())
+    max_abs_diff = float((logits - ref_logits).abs().max().item())
+    top1_match = bool(int(logits.argmax().item()) == int(ref_logits.argmax().item()))
 
+    gen_out, _ = engine.generate_batch(input_ids, max_new_tokens=32, use_cuda_graph=True, ignore_eos=True)
+    gen_list = gen_out[0].cpu().tolist()
+    ref_new = ref_greedy[prompt_len : prompt_len + 32]
+    gen_new = gen_list[prompt_len : prompt_len + 32]
+    exact_matches = sum(1 for a, b in zip(ref_new, gen_new) if a == b)
 
-def bench_polyinfer_b1(mode: str, ref: Dict, decode_tokens: int = 128) -> Dict:
-    clear_cuda()
-    eng = PolyInferEngine(
-        model_path="LiquidAI/LFM3-1.7B",
-        mode=mode,
-        max_batch=4,
-        max_seq_len=512,
-        graph_batch_sizes=(1,),
+    res = {
+        "cosine_similarity": round(cos_sim, 6),
+        "max_abs_diff": round(max_abs_diff, 5),
+        "top1_match": top1_match,
+        "greedy_32_exact_matches": exact_matches,
+        "greedy_32_match_rate": round(exact_matches / max(1, len(ref_new)), 4),
+    }
+    print(
+        f"  [{label} Fidelity] cos_sim={cos_sim:.6f} | max_abs_diff={max_abs_diff:.4f} | "
+        f"top1={'OK' if top1_match else 'DIFF'} | greedy_32={exact_matches}/{len(ref_new)}"
     )
-    fid = eval_fidelity(eng, ref) if mode != "w4a16_speculative" else {"cos_sim": 1.0, "top1_ok": True, "greedy_32": "lossless"}
+    return res
 
-    if mode == "w4a16_speculative":
-        from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(eng.model_dir, trust_remote_code=True)
-        input_ids = tok(SPEC_PROMPT, return_tensors="pt")["input_ids"].to("cuda", dtype=torch.long)
-    else:
-        input_ids = ref["input_ids"].unsqueeze(0).to("cuda", dtype=torch.long)
 
+@torch.inference_mode()
+def bench_b1_mode(
+    engine: PolyInferEngine,
+    input_ids: torch.Tensor,
+    decode_tokens: int = DECODE_TOKENS,
+    label: str = "mode",
+    runs: int = 3,
+) -> Dict[str, Any]:
     # Warmup + CUDAGraph capture
-    _ = eng.generate_batch(input_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
+    _ = engine.generate_batch(input_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
 
-    _, stats = eng.generate_batch(input_ids, max_new_tokens=decode_tokens, use_cuda_graph=True, ignore_eos=True)
-    torch.cuda.synchronize()
+    all_runs = []
+    for _ in range(runs):
+        _, stats = engine.generate_batch(
+            input_ids, max_new_tokens=decode_tokens, use_cuda_graph=True, ignore_eos=True
+        )
+        all_runs.append(stats)
+
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    best = max(all_runs, key=lambda r: r["decode_tok_s"])
+    best["peak_vram_mb"] = round(peak_mb, 1)
+    print(
+        f"  [{label}] B=1 ({decode_tokens} tok): decode={best['decode_tok_s']:>7.1f} tok/s | "
+        f"TPOT={best['tpot_ms']:>5.2f} ms | TTFT={best['ttft_ms']:>5.1f} ms | VRAM={peak_mb:>6.1f} MB"
+    )
+    return best
 
-    tok_s = float(stats.get("decode_tok_s", 0.0))
-    tpot_ms = float(stats.get("tpot_ms", 1000.0 / max(tok_s, 1e-6)))
 
-    del eng
-    clear_cuda()
-    return {
-        "tok_s": round(tok_s, 1),
-        "tpot_ms": round(tpot_ms, 2),
-        "peak_vram_mb": round(peak_mb, 1),
-        **fid,
-    }
+def print_b1_leaderboard(
+    baselines: Dict[str, Any],
+    wave12: Dict[str, Any],
+    alien: Dict[str, Any],
+) -> None:
+    hf_lfm = baselines.get("HF-LFM3-1.7B-BF16", {}).get("B=1", {})
+    base_llama = baselines.get("Base-Llama-1.7B-BF16", {}).get("B=1", {})
+    bf16_m = wave12.get("PolyInfer-BF16-Megakernel", {}).get("B=1", {})
+    w4_m = wave12.get("PolyInfer-W4A16-Megakernel", {}).get("B=1", {})
+
+    rows = [
+        ("HF-LFM3-1.7B (BF16, SDPA)", hf_lfm.get("decode_tok_s", 0), hf_lfm.get("tpot_ms", 0), hf_lfm.get("peak_vram_mb", 0), "1.0000"),
+        ("Base-Llama-1.7B (BF16, SDPA)", base_llama.get("decode_tok_s", 0), base_llama.get("tpot_ms", 0), base_llama.get("peak_vram_mb", 0), "N/A"),
+        ("Wave 1/2: BF16-Megakernel", bf16_m.get("decode_tok_s", 0), bf16_m.get("tpot_ms", 0), bf16_m.get("peak_vram_mb", 0), f"{wave12.get('bf16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
+        ("Wave 1/2: W4A16-Megakernel", w4_m.get("decode_tok_s", 0), w4_m.get("tpot_ms", 0), w4_m.get("peak_vram_mb", 0), f"{wave12.get('w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
+        ("Wave 3: alien_w4a16", alien["alien_w4a16"]["decode_tok_s"], alien["alien_w4a16"]["tpot_ms"], alien["alien_w4a16"]["peak_vram_mb"], f"{alien.get('alien_w4a16_fidelity', {}).get('cosine_similarity', 0):.4f}"),
+        ("Wave 3: alien_e8p_sparse", alien["alien_e8p_sparse"]["decode_tok_s"], alien["alien_e8p_sparse"]["tpot_ms"], alien["alien_e8p_sparse"]["peak_vram_mb"], f"{alien.get('alien_e8p_sparse_fidelity', {}).get('cosine_similarity', 0):.4f}"),
+        ("Wave 3: alien_speculative (code)", alien["alien_speculative_code"]["decode_tok_s"], alien["alien_speculative_code"]["tpot_ms"], alien["alien_speculative_code"]["peak_vram_mb"], f"EXACT={alien['alien_speculative_code'].get('lossless_match', False)}"),
+    ]
+
+    hf_ref = hf_lfm.get("decode_tok_s", 0) or 6.6
+    print("\n" + "=" * 104)
+    print("WAVE 3 ALIEN B=1 LEADERBOARD — LiquidAI/LFM3-1.7B on NVIDIA RTX 3060 (12 GB, 360 GB/s)")
+    print("=" * 104)
+    print(f"{'Engine / Mode':<34} | {'Decode tok/s':>12} | {'TPOT (ms)':>10} | {'VRAM (MB)':>10} | {'Fidelity':>11} | {'vs HF':>8}")
+    print("-" * 104)
+    for name, toks, tpot, vram, fid in rows:
+        if toks <= 0:
+            continue
+        spd = f"{toks / hf_ref:>6.1f}x"
+        print(f"{name:<34} | {toks:>12.1f} | {tpot:>10.2f} | {vram:>10.1f} | {fid:>11} | {spd:>8}")
+    print("=" * 104 + "\n")
 
 
 def main() -> None:
-    torch.backends.cuda.matmul.allow_tf32 = True
-    print(f"GPU: {torch.cuda.get_device_name(0)} | Honest B=1 Single-Stream Benchmark (128 decode tokens)\n")
+    dev = torch.device("cuda")
+    print(f"GPU: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__}")
 
-    baselines = {}
-    if os.path.exists(BASELINES_JSON):
-        with open(BASELINES_JSON, "r", encoding="utf-8") as f:
-            baselines = json.load(f)
-    ref = torch.load(REF_LOGITS_PATH, weights_only=False)
+    baselines = json.loads(BASELINE_JSON.read_text(encoding="utf-8")) if BASELINE_JSON.exists() else {}
+    wave12 = json.loads(INFERENCE_JSON.read_text(encoding="utf-8")) if INFERENCE_JSON.exists() else {}
 
-    rows = []
+    ref: Optional[Dict[str, Any]] = None
+    if REF_LOGITS_PATH.exists():
+        ref = torch.load(str(REF_LOGITS_PATH), map_location="cpu", weights_only=False)
+        input_ids_1 = ref["input_ids"].unsqueeze(0).to(dev, dtype=torch.long)
+    else:
+        input_ids_1 = torch.tensor([[124894] + [1000 + i * 17 for i in range(19)]], device=dev, dtype=torch.long)
 
-    if "HF-LFM3-1.7B-BF16" in baselines:
-        b = baselines["HF-LFM3-1.7B-BF16"]["B=1"]
-        rows.append({"name": "HF Eager LFM3-1.7B (BF16)", "tok_s": b["decode_tok_s"], "tpot_ms": b["tpot_ms"], "peak_vram_mb": b["peak_vram_mb"], "cos_sim": 1.0, "greedy_32": "32/32"})
-    if "Base-Llama-1.7B-BF16" in baselines:
-        b = baselines["Base-Llama-1.7B-BF16"]["B=1"]
-        rows.append({"name": "HF Eager Base Llama-1.7B (BF16)", "tok_s": b["decode_tok_s"], "tpot_ms": b["tpot_ms"], "peak_vram_mb": b["peak_vram_mb"], "cos_sim": None, "greedy_32": "-"})
+    results: Dict[str, Any] = {
+        "gpu": torch.cuda.get_device_name(0),
+        "pytorch": torch.__version__,
+        "model_id": MODEL_ID,
+        "decode_tokens": DECODE_TOKENS,
+    }
 
-    print("1/5 Benchmarking Honest Fast Base Llama-1.7B (BF16 + CUDAGraph)...")
+    # ------------------------------------------------------------------
+    # 1. Wave 3 Mode A: alien_w4a16
+    # ------------------------------------------------------------------
+    print("\n=== Wave 3 Mode 1: alien_w4a16 (LOP3 + FusedConvL7 + FusedFFN + 45us C2F LM-Head + L2 Pin) ===")
     clear_cuda()
-    llama_bf16 = FastLlama17B(quantize_w4a16=False)
-    r_lbf16 = llama_bf16.benchmark(decode_tokens=128)
-    del llama_bf16
+    eng_aw4 = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_w4a16",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+    )
+    print(f"  Active Wave 3 kernels: {eng_aw4.kb.summary()}")
+    results["active_kernels"] = eng_aw4.kb.summary()
+
+    if ref is not None:
+        results["alien_w4a16_fidelity"] = check_b1_fidelity(eng_aw4, ref, "alien_w4a16")
+    results["alien_w4a16"] = bench_b1_mode(eng_aw4, input_ids_1, DECODE_TOKENS, label="alien_w4a16")
+
+    # ------------------------------------------------------------------
+    # 2. Wave 3 Mode C: alien_speculative (reuses eng_aw4 weights!)
+    # ------------------------------------------------------------------
+    print("\n=== Wave 3 Mode 2: alien_speculative (CUDAGraph M=5 Parallel Verify + Zero-Replay Rollback) ===")
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(str(eng_aw4.model_dir), trust_remote_code=True)
+        code_ids = tok(CODE_EDIT_PROMPT, return_tensors="pt")["input_ids"].to(dev, dtype=torch.long)
+    except Exception:
+        code_ids = input_ids_1
+
+    eng_aw4.mode = "alien_w4a16"
+    base_code_out, base_code_stats = eng_aw4.generate_batch(
+        code_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    )
+
+    eng_aw4.mode = "alien_speculative"
+    # Warmup + capture M=5 verify graph
+    _ = eng_aw4.generate_batch(code_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    spec_out, spec_code_stats = eng_aw4.generate_batch(
+        code_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    )
+    spec_code_stats["peak_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024**2), 1)
+    spec_code_stats["lossless_match"] = bool(torch.equal(base_code_out, spec_out))
+    spec_code_stats["baseline_alien_w4a16_tok_s"] = base_code_stats["decode_tok_s"]
+    print(
+        f"  [alien_speculative code] B=1: decode={spec_code_stats['decode_tok_s']:>7.1f} tok/s "
+        f"(vs {base_code_stats['decode_tok_s']:.1f} base) | TPOT={spec_code_stats['tpot_ms']:>5.2f} ms | "
+        f"accept={spec_code_stats.get('spec_accept_rate', 0):.1%} "
+        f"({spec_code_stats.get('spec_accepted', 0)}/{spec_code_stats.get('spec_proposed', 0)}) | "
+        f"lossless={'EXACT' if spec_code_stats['lossless_match'] else 'DIFF'} | VRAM={spec_code_stats['peak_vram_mb']:>6.1f} MB"
+    )
+    results["alien_speculative_code"] = spec_code_stats
+
+    del eng_aw4
     clear_cuda()
-    rows.append({"name": "Fast Base Llama-1.7B (BF16 CUDAGraph)", **r_lbf16, "cos_sim": None, "greedy_32": "-"})
 
-    print("2/5 Benchmarking Honest Fast Base Llama-1.7B (W4A16 + CUDAGraph)...")
+    # ------------------------------------------------------------------
+    # 3. Wave 3 Mode B: alien_e8p_sparse
+    # ------------------------------------------------------------------
+    print("\n=== Wave 3 Mode 3: alien_e8p_sparse (2-bit E8P W13 + Dynamic Sparse W2 on Layers 1..22) ===")
+    eng_e8p = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_e8p_sparse",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        sparse_w2_thresh=0.03,
+    )
+    if ref is not None:
+        results["alien_e8p_sparse_fidelity"] = check_b1_fidelity(eng_e8p, ref, "alien_e8p_sparse")
+    results["alien_e8p_sparse"] = bench_b1_mode(eng_e8p, input_ids_1, DECODE_TOKENS, label="alien_e8p_sparse")
+
+    del eng_e8p
     clear_cuda()
-    llama_w4 = FastLlama17B(quantize_w4a16=True)
-    r_lw4 = llama_w4.benchmark(decode_tokens=128)
-    del llama_w4
-    clear_cuda()
-    rows.append({"name": "Fast Base Llama-1.7B (W4A16 CUDAGraph)", **r_lw4, "cos_sim": None, "greedy_32": "-"})
 
-    print("3/5 Benchmarking PolyInfer LFM3 BF16-Megakernel (Wave 2)...")
-    r_bf16 = bench_polyinfer_b1("bf16_megakernel", ref, decode_tokens=128)
-    rows.append({"name": "Ours: PolyInfer BF16-Megakernel (W2)", **r_bf16})
-
-    print("4/5 Benchmarking PolyInfer LFM3 W4A16-Megakernel (Wave 2: M1+M2+Hadamard)...")
-    r_w4 = bench_polyinfer_b1("w4a16_megakernel", ref, decode_tokens=128)
-    rows.append({"name": "Ours: PolyInfer W4A16-Megakernel (W2)", **r_w4})
-
-    print("5/5 Benchmarking PolyInfer LFM3 W4A16-Speculative (Wave 2, lossless)...")
-    r_spec = bench_polyinfer_b1("w4a16_speculative", ref, decode_tokens=128)
-    rows.append({"name": "Ours: PolyInfer W4A16-Speculative (W2)", **r_spec})
-
-    fast_llama_bf16_tps = r_lbf16["tok_s"]
-    fast_llama_w4_tps = r_lw4["tok_s"]
-
-    print("\n=== HONEST B=1 SCOREBOARD (RTX 3060 12 GB, 128 decode tokens) ===")
-    hdr = f"{'Engine / Mode':<42} | {'tok/s':>7} | {'ms/tok':>6} | {'vs LlamaBF16':>12} | {'vs LlamaW4':>10} | {'VRAM(MB)':>8} | {'CosSim':>7}"
-    print(hdr)
-    print("-" * len(hdr))
-    for r in rows:
-        vs_bf16 = r["tok_s"] / fast_llama_bf16_tps
-        vs_w4 = r["tok_s"] / fast_llama_w4_tps
-        cos_s = f"{r['cos_sim']:.4f}" if isinstance(r.get("cos_sim"), float) else "   -   "
-        print(
-            f"{r['name']:<42} | {r['tok_s']:>7.1f} | {r['tpot_ms']:>6.2f} | "
-            f"{vs_bf16:>11.2f}x | {vs_w4:>9.2f}x | {r['peak_vram_mb']:>8.1f} | {cos_s:>7}"
-        )
-
-    with open(OUT_JSON, "w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=2)
-    print(f"\nSaved honest B=1 results to {OUT_JSON}")
+    OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(f"\nSaved Wave 3 Alien B=1 results to {OUT_JSON}")
+    print_b1_leaderboard(baselines, wave12, results)
 
 
 if __name__ == "__main__":

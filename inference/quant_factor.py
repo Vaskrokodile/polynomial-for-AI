@@ -27,6 +27,7 @@ Production-grade components:
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -1126,3 +1127,283 @@ class SpeculativeDecoder:
             total_accepted=total_accepted,
         )
         return (seq, stats) if return_stats else seq
+
+
+# =============================================================================
+# 5. Wave 3 Alien B=1 Packers: Coarse-to-Fine LM Head, Interleaved BCX, E8P 2-Bit
+# =============================================================================
+
+
+@torch.no_grad()
+def build_coarse_to_fine_lm_head(
+    W_lm: torch.Tensor,
+    coarse_rank: int = 64,
+    oversample: int = 8,
+    n_iter: int = 2,
+    seed: int = 42,
+) -> Dict[str, torch.Tensor]:
+    """Build 2-stage Coarse-to-Fine LM Head artifacts for ultra-fast B=1 decoding.
+
+    Given `W_lm` of shape `(V, K)` (e.g. `(128000, 2048)` BF16):
+    - Stage 1 (Coarse): Fast cuSOLVER-free randomized SVD computes orthonormal
+      `U_r (V, r)` and scaled `V_r (K, r)` such that `W_lm ~= U_r @ V_r.T`.
+      Absorbing singular values into the tiny unquantized BF16 `V_r` keeps all `r`
+      columns of `U_r` unit-norm and balanced for group-`r` 4-bit quantization:
+        * `V_proj`:    bfloat16 `(K, r)`
+        * `U_qweight`: int32    `(V, r // 8)`  (exact same nibble layout as pack_int4_group128)
+        * `U_scales`:  bfloat16 `(V, 1)`
+        * `U_zeros`:   bfloat16 `(V, 1)`
+    - Stage 2 (Fine): Full `W_lm` packed with `pack_int4_group128`:
+        * `full_qweight`: int32    `(V, K // 8)`
+        * `full_scales`:  bfloat16 `(V, K // 128)`
+        * `full_zeros`:   bfloat16 `(V, K // 128)`
+    """
+    if W_lm.ndim != 2:
+        raise ValueError(f"Expected 2D W_lm tensor, got shape {tuple(W_lm.shape)}")
+    V, K = W_lm.shape
+    if coarse_rank % 8 != 0:
+        raise ValueError(f"coarse_rank must be a multiple of 8, got {coarse_rank}")
+    if K % GROUP_SIZE != 0:
+        raise ValueError(f"K ({K}) must be divisible by {GROUP_SIZE}")
+
+    r = min(coarse_rank, V, K)
+    k = min(r + oversample, V, K)
+    dev = W_lm.device
+    w_bf16 = W_lm.detach().to(torch.bfloat16).contiguous()
+
+    # Fast cuSOLVER-free randomized SVD using BF16 Tensor Core GEMMs (peak extra VRAM < 100 MB)
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+    omega = torch.randn((K, k), device=dev, dtype=torch.bfloat16, generator=gen)
+    Q = _orthonormalize_tall((w_bf16 @ omega).float())  # (V, k) FP32
+
+    for _ in range(n_iter):
+        Qz = _orthonormalize_tall((w_bf16.T @ Q.to(torch.bfloat16)).float())  # (K, k)
+        Q = _orthonormalize_tall((w_bf16 @ Qz.to(torch.bfloat16)).float())  # (V, k)
+
+    B = (Q.to(torch.bfloat16).T @ w_bf16).float()  # (k, K)
+    BBt = (B @ B.T).to(device="cpu", dtype=torch.float64)
+    evals, U_b = torch.linalg.eigh(BBt)
+    idx = torch.argsort(evals, descending=True)[:r]
+    U_b_r = U_b[:, idx].to(device=dev, dtype=torch.float32)  # (k, r)
+
+    # U_64 has orthonormal columns; V_64 absorbs singular values S in BF16:
+    # U_64 @ V_64.T = (Q @ U_b_r) @ (U_b_r.T @ B) == rank-r SVD of W_lm!
+    U_r = (Q @ U_b_r).contiguous()  # (V, r) FP32
+    V_r = (U_b_r.T @ B).T.to(torch.bfloat16).contiguous()  # (K, r) BF16
+
+    U_qweight, U_scales, U_zeros = pack_int4_group128(U_r, group_size=r)
+    full_qweight, full_scales, full_zeros = pack_int4_group128(w_bf16, group_size=GROUP_SIZE)
+
+    return {
+        "V_proj": V_r,
+        "U_qweight": U_qweight,
+        "U_scales": U_scales,
+        "U_zeros": U_zeros,
+        "full_qweight": full_qweight,
+        "full_scales": full_scales,
+        "full_zeros": full_zeros,
+    }
+
+
+@torch.no_grad()
+def interleave_conv_inproj_bcx(
+    W_in_proj: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Interleave stacked LFM3 conv `in_proj` weight `[B(D); C(D); x(D)]` -> `(D, 3, K)` -> `(3*D, K)`
+    so rows `3*d, 3*d+1, 3*d+2` hold `B_d, C_d, x_d` contiguously for fused conv+GEMV,
+    then pack via `pack_int4_group128`.
+    """
+    if W_in_proj.ndim != 2:
+        raise ValueError(f"Expected 2D W_in_proj tensor, got shape {tuple(W_in_proj.shape)}")
+    out_features, in_features = W_in_proj.shape
+    if out_features % 3 != 0:
+        raise ValueError(f"out_features ({out_features}) must be divisible by 3")
+    D = out_features // 3
+    w_interleaved = (
+        W_in_proj.detach()
+        .reshape(3, D, in_features)
+        .transpose(0, 1)
+        .contiguous()
+        .reshape(out_features, in_features)
+    )
+    return pack_int4_group128(w_interleaved, group_size=group_size)
+
+
+# Exact 256-entry 8D 2*E8 lattice shell abs-codebook in {0, 1, 2, 3, 4, 5}^8:
+# Counts: 1 + 1 + 8 + 28 + 28 + 70 + 56 + 8 + 56 = 256 distinct 8D E8 shell vectors.
+# Combined with 8-bit sign mask (256 sign patterns), covers 65,536 8D E8P lattice points!
+_E8P_SHELL_PATTERNS: Tuple[Tuple[int, ...], ...] = (
+    (0, 0, 0, 0, 0, 0, 0, 0),  # 1   (norm^2 = 0)
+    (1, 1, 1, 1, 1, 1, 1, 1),  # 1   (norm^2 = 8)
+    (3, 1, 1, 1, 1, 1, 1, 1),  # 8   (norm^2 = 16)
+    (2, 2, 0, 0, 0, 0, 0, 0),  # 28  (norm^2 = 8)
+    (3, 3, 1, 1, 1, 1, 1, 1),  # 28  (norm^2 = 24)
+    (2, 2, 2, 2, 0, 0, 0, 0),  # 70  (norm^2 = 16)
+    (4, 2, 0, 0, 0, 0, 0, 0),  # 56  (norm^2 = 20)
+    (5, 1, 1, 1, 1, 1, 1, 1),  # 8   (norm^2 = 32)
+    (3, 3, 3, 1, 1, 1, 1, 1),  # 56  (norm^2 = 32)
+)
+
+_E8P_LUT_CACHE: Dict[torch.device, torch.Tensor] = {}
+_E8P_CB_FLOAT_CACHE: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _build_e8p_codebook_vectors() -> List[Tuple[int, ...]]:
+    vecs: List[Tuple[int, ...]] = []
+    for pat in _E8P_SHELL_PATTERNS:
+        vecs.extend(sorted(set(itertools.permutations(pat))))
+    assert len(vecs) == 256, f"Expected 256 E8P codebook entries, got {len(vecs)}"
+    return vecs
+
+
+def get_e8p_codebook_256(
+    device: Optional[Union[torch.device, str]] = None,
+) -> torch.Tensor:
+    """Return cached `(256,)` int32 E8P LUT on `device` matching `kernel-smith`'s exact CUDA format.
+
+    Each int32 packs 8 signed 4-bit coordinates `coord in [-7..7]` with offset `+8`
+    (`stored = coord + 8 in [1..15]`):
+        packed |= ((coord + 8) & 0xF) << (4 * j)
+    CUDA unpacks:
+        float(int((lut_word >> (4 * j)) & 0xFu) - 8)
+    """
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    cached = _E8P_LUT_CACHE.get(dev)
+    if cached is not None:
+        return cached
+
+    vecs = _build_e8p_codebook_vectors()
+    cb_int = torch.tensor(vecs, dtype=torch.int32, device=dev)  # (256, 8) in [0..5]
+    stored = (cb_int + 8) & 0xF  # [8..13] subset of [1..15]
+    lut = (
+        stored[:, 0]
+        | (stored[:, 1] << 4)
+        | (stored[:, 2] << 8)
+        | (stored[:, 3] << 12)
+        | (stored[:, 4] << 16)
+        | (stored[:, 5] << 20)
+        | (stored[:, 6] << 24)
+        | (stored[:, 7] << 28)
+    ).contiguous()
+    _E8P_LUT_CACHE[dev] = lut
+    return lut
+
+
+def _get_e8p_codebook_float(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    cached = _E8P_CB_FLOAT_CACHE.get(device)
+    if cached is not None:
+        return cached
+    lut = get_e8p_codebook_256(device)
+    shifts = torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+    cb = (((lut.unsqueeze(-1) >> shifts) & 0xF) - 8).to(torch.float32).contiguous()  # (256, 8)
+    cb_norm2 = (cb * cb).sum(dim=1).contiguous()  # (256,)
+    _E8P_CB_FLOAT_CACHE[device] = (cb, cb_norm2)
+    return cb, cb_norm2
+
+
+@torch.no_grad()
+def quantize_e8p_2bit(
+    W: torch.Tensor,
+    group_size: int = 64,
+    rms_alpha: float = 0.55,
+    chunk_blocks: int = 262144,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2-bit E8P lattice vector quantization (group-64) matching `kernel-smith`'s CUDA layout.
+
+    Args:
+        W: 2D float weight tensor `(N, K)` with `K % 64 == 0`.
+        group_size: Weights per BF16 scale (default 64 = eight 8D E8 blocks).
+        rms_alpha: Initial RMS-to-lattice scale multiplier (default 0.55, empirically optimal
+                   for Gaussian/Hadamard weights, followed by exact least-squares scale refit).
+        chunk_blocks: Max 8D blocks processed per nearest-neighbor GEMM chunk to bound peak VRAM.
+
+    Returns:
+        codes:  torch.uint16 `(N, K // 8)` where:
+                  - low byte  (`code & 0xFF`):       codebook index in `0..255`
+                  - high byte (`(code >> 8) & 0xFF`): 8 sign bits (`bit j = 1` iff `w_j < 0`)
+        scales: torch.bfloat16 `(N, K // 64)` per-group scale
+        lut:    torch.int32 `(256,)` E8P packed LUT from `get_e8p_codebook_256(W.device)`
+    """
+    if W.ndim != 2:
+        raise ValueError(f"Expected 2D weight tensor, got shape {tuple(W.shape)}")
+    N, K = W.shape
+    if group_size != 64:
+        raise ValueError(f"E8P 2-bit kernel requires group_size=64, got {group_size}")
+    if K % group_size != 0:
+        raise ValueError(f"K ({K}) must be divisible by {group_size}")
+
+    dev = W.device
+    n_groups = K // group_size
+    n_blocks = N * (K // 8)
+
+    lut = get_e8p_codebook_256(dev)
+    cb, cb_norm2 = _get_e8p_codebook_float(dev)  # (256, 8), (256,)
+
+    w_f32 = W.detach().to(torch.float32)
+    w_g = w_f32.reshape(N, n_groups, group_size)
+
+    # Initial per-group-64 scale from RMS
+    rms = w_g.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    s_init = rms * rms_alpha  # (N, G, 1)
+
+    w_norm = (w_g / s_init).reshape(n_blocks, 8)
+    abs_w = w_norm.abs()
+    neg_mask = w_norm < 0  # (n_blocks, 8) bool
+
+    # Pack 8 sign bits into high byte (bits 8..15)
+    bit_weights = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], device=dev, dtype=torch.int32)
+    sign_byte = (neg_mask.to(torch.int32) * bit_weights).sum(dim=-1)  # (n_blocks,) in [0..255]
+
+    # Chunked GPU GEMM nearest-neighbor search:
+    # argmin_i ||abs_w - cb_i||^2 = argmax_i (2 * abs_w @ cb.T - ||cb_i||^2)
+    idx_all = torch.empty(n_blocks, device=dev, dtype=torch.int32)
+    cb_t = cb.T.contiguous()  # (8, 256)
+    for start in range(0, n_blocks, chunk_blocks):
+        end = min(start + chunk_blocks, n_blocks)
+        scores = 2.0 * (abs_w[start:end] @ cb_t) - cb_norm2.unsqueeze(0)
+        idx_all[start:end] = scores.argmax(dim=-1).to(torch.int32)
+
+    # Exact closed-form least-squares scale refit per group of 64 weights
+    sgn = torch.where(neg_mask, -1.0, 1.0)
+    q_signed = (cb[idx_all.long()] * sgn).reshape(N, n_groups, group_size)
+    num = (w_g * q_signed).sum(dim=-1)
+    den = (q_signed * q_signed).sum(dim=-1).clamp_min(1e-8)
+    scales_opt = torch.where(den > 1e-7, num / den, s_init.squeeze(-1))
+    scales = scales_opt.to(torch.bfloat16).contiguous()
+
+    # Pack uint16 codes: low byte = idx, high byte = sign_byte
+    codes_i32 = (idx_all & 0xFF) | ((sign_byte & 0xFF) << 8)
+    codes = codes_i32.to(torch.uint16).reshape(N, K // 8).contiguous()
+
+    return codes, scales, lut
+
+
+@torch.no_grad()
+def dequant_e8p_2bit(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    lut: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Vectorized GPU dequantization matching `kernel-smith`'s E8P 2-bit CUDA kernel."""
+    N, n_blocks_row = codes.shape
+    K = n_blocks_row * 8
+    n_groups = K // 64
+    dev = codes.device
+
+    codes_i32 = codes.to(torch.int32)
+    idx = (codes_i32 & 0xFF).long()  # (N, K//8)
+    sign_byte = (codes_i32 >> 8) & 0xFF  # (N, K//8)
+
+    lut_words = lut[idx]  # (N, K//8) int32
+    nibble_shifts = torch.arange(0, 32, 4, device=dev, dtype=torch.int32)
+    coords = (((lut_words.unsqueeze(-1) >> nibble_shifts) & 0xF) - 8).to(torch.float32)  # (N, K//8, 8)
+
+    bit_shifts = torch.arange(0, 8, device=dev, dtype=torch.int32)
+    neg_bits = ((sign_byte.unsqueeze(-1) >> bit_shifts) & 1).to(torch.float32)
+    signs = 1.0 - 2.0 * neg_bits  # +1 if bit=0, -1 if bit=1
+
+    w = (coords * signs).reshape(N, n_groups, 64) * scales.to(torch.float32).unsqueeze(-1)
+    return w.reshape(N, K).to(out_dtype)

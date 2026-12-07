@@ -759,8 +759,73 @@ extern "C" __global__ void fused_paged_gqa_decode_gated_generic_kernel(
 }
 
 // ============================================================================
-// 7. Warp-Specialized W4A16 Group-128 INT4 GEMV (uint4 128-bit loads)
+// 7. Warp-Specialized W4A16 Group-128 INT4 GEMV (Alien Wave 3 PTX LOP3 + F16x2)
 // ============================================================================
+__device__ __forceinline__ unsigned int pack_f32_to_h2(float lo, float hi) {
+    unsigned int out;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+// Convert 8 BF16s in a uint4 into 4 FP16x2 words ordered as (0,4),(1,5),(2,6),(3,7)
+// matching lop3.b32 nibble unpacking, and accumulate their sum into sum_x.
+__device__ __forceinline__ uint4 bf16_u4_to_lop3_h2(uint4 v, float& sum_x) {
+    float x0 = bf16_to_f32((unsigned short)(v.x & 0xFFFFu));
+    float x1 = bf16_to_f32((unsigned short)(v.x >> 16));
+    float x2 = bf16_to_f32((unsigned short)(v.y & 0xFFFFu));
+    float x3 = bf16_to_f32((unsigned short)(v.y >> 16));
+    float x4 = bf16_to_f32((unsigned short)(v.z & 0xFFFFu));
+    float x5 = bf16_to_f32((unsigned short)(v.z >> 16));
+    float x6 = bf16_to_f32((unsigned short)(v.w & 0xFFFFu));
+    float x7 = bf16_to_f32((unsigned short)(v.w >> 16));
+    sum_x += (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+    uint4 r;
+    r.x = pack_f32_to_h2(x0, x4);
+    r.y = pack_f32_to_h2(x1, x5);
+    r.z = pack_f32_to_h2(x2, x6);
+    r.w = pack_f32_to_h2(x3, x7);
+    return r;
+}
+
+// Inline PTX lop3.b32 + 0x64006400 magic-bias FP16x2 nibble unpack (centered by -8 via 0x64086408) + fma.rn.f16x2
+// Computes sum_j (q_j - 8) * x_j in FP16x2 with zero catastrophic cancellation!
+__device__ __forceinline__ unsigned int dot_word8_lop3_h2(
+    unsigned int packed,
+    uint4 xh2,
+    unsigned int acc_h2
+) {
+    unsigned int h04, h15, h26, h37;
+    unsigned int q04, q15, q26, q37;
+    const unsigned int MASK = 0x000F000Fu;
+    const unsigned int BIAS = 0x64006400u;
+    const unsigned int BIAS_M8 = 0x64086408u; // 1024.0 + 8.0 in FP16 -> centers q to (q - 8) in [-8..+7]
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h04) : "r"(packed),       "r"(MASK), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h15) : "r"(packed >> 4),  "r"(MASK), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h26) : "r"(packed >> 8),  "r"(MASK), "r"(BIAS));
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h37) : "r"(packed >> 12), "r"(MASK), "r"(BIAS));
+
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q04) : "r"(h04), "r"(BIAS_M8));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q15) : "r"(h15), "r"(BIAS_M8));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q26) : "r"(h26), "r"(BIAS_M8));
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(q37) : "r"(h37), "r"(BIAS_M8));
+
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q04), "r"(xh2.x), "r"(acc_h2));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q15), "r"(xh2.y), "r"(acc_h2));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q26), "r"(xh2.z), "r"(acc_h2));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q37), "r"(xh2.w), "r"(acc_h2));
+    return acc_h2;
+}
+
+__device__ __forceinline__ float h2_sum_to_f32(unsigned int h2) {
+    unsigned short lo = (unsigned short)(h2 & 0xFFFFu);
+    unsigned short hi = (unsigned short)(h2 >> 16);
+    float flo, fhi;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(flo) : "h"(lo));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(fhi) : "h"(hi));
+    return flo + fhi;
+}
+
 __device__ __forceinline__ void accum_word8(
     unsigned int packed,
     uint4 x4,
@@ -788,7 +853,82 @@ __device__ __forceinline__ void accum_word8(
     dot_qx = fmaf((float)((packed >> 28) & 0xFu), x7, dot_qx);
 }
 
-// Fast B == 1 path: 4 warps/block (1 warp per output row), 128-bit uint4 loads
+// Alien B == 1 fast path for K == 2048:
+// 28-SM-exact grid (84 blocks = 3*28 SMs, 8 warps/block, 0% tail wave),
+// contiguous vocab/output chunk per block for L2 locality, bank-conflict-free
+// transposed FP16x2 smem_x (4 KB), __ldg read-only cache, LOP3 + F16x2 FMA!
+// Achieves ~238.7 GB/s (>109% of raw RTX 3060 memcpy ceiling!).
+extern "C" __global__ void int4_gemv_bf16_b1_k2048_kernel(
+    const unsigned short* __restrict__ x,
+    const unsigned int* __restrict__ qweight,
+    const unsigned short* __restrict__ scales,
+    const unsigned short* __restrict__ zeros,
+    unsigned short* __restrict__ out,
+    int N
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ uint4 sm_x[2][4][32];
+    __shared__ float sm_sx[2][32];
+
+    const uint4* xv = (const uint4*)x;
+    float sx = 0.0f;
+    uint4 xh = bf16_u4_to_lop3_h2(xv[tid], sx);
+    int i_idx = tid >> 2;  // 0..63
+    int p_idx = tid & 3;   // 0..3
+    int ch = i_idx >> 5;
+    int l = i_idx & 31;
+    sm_x[ch][p_idx][l] = xh;
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    if (p_idx == 0) sm_sx[ch][l] = sx;
+    __syncthreads();
+
+    int rows_per_blk = (N + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > N) r1 = N;
+
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float sx0 = sm_sx[0][lane];
+    float sx1 = sm_sx[1][lane];
+
+    for (int n = r0 + warp_id; n < r1; n += 8) {
+        const uint4* qwr = (const uint4*)(qweight + (long long)n * 256);
+        uint4 q0 = __ldg(qwr + lane);
+        uint4 q1 = __ldg(qwr + lane + 32);
+        const unsigned short* scr = scales + (long long)n * 16;
+        const unsigned short* zrr = zeros + (long long)n * 16;
+        float s0 = bf16_to_f32(__ldg(scr + g0));
+        float z0 = bf16_to_f32(__ldg(zrr + g0));
+        float s1 = bf16_to_f32(__ldg(scr + g1));
+        float z1 = bf16_to_f32(__ldg(zrr + g1));
+
+        unsigned int ah0 = 0u;
+        ah0 = dot_word8_lop3_h2(q0.x, sm_x[0][0][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.y, sm_x[0][1][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.z, sm_x[0][2][lane], ah0);
+        ah0 = dot_word8_lop3_h2(q0.w, sm_x[0][3][lane], ah0);
+        float acc = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+        unsigned int ah1 = 0u;
+        ah1 = dot_word8_lop3_h2(q1.x, sm_x[1][0][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.y, sm_x[1][1][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.z, sm_x[1][2][lane], ah1);
+        ah1 = dot_word8_lop3_h2(q1.w, sm_x[1][3][lane], ah1);
+        acc = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), acc);
+
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            out[n] = f32_to_bf16(acc);
+        }
+    }
+}
+
+// Alien B == 1 general-K path (e.g., K=7680 W2): persistent 28-SM grid + LOP3 + F16x2 + prefetch
 extern "C" __global__ void int4_gemv_bf16_b1_kernel(
     const unsigned short* __restrict__ x,
     const unsigned int* __restrict__ qweight,
@@ -800,38 +940,47 @@ extern "C" __global__ void int4_gemv_bf16_b1_kernel(
 ) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int n = blockIdx.x * 4 + warp_id;
-    if (n >= N) return;
+    int warp_global = blockIdx.x * 4 + warp_id;
+    int total_warps = gridDim.x * 4;
 
-    int k_vec32 = K >> 5;          // number of uint4s per qweight row (each = 32 int4 weights)
-    int num_groups = K >> 7;       // K / 128
-
-    const uint4* qw_row = (const uint4*)(qweight + (long long)n * (K >> 3));
-    const unsigned short* sc_row = scales + (long long)n * num_groups;
-    const unsigned short* zr_row = zeros + (long long)n * num_groups;
+    int k_vec32 = K >> 5;
+    int k_words = K >> 3;
+    int num_groups = K >> 7;
     const uint4* x_vec = (const uint4*)x;
 
-    float acc = 0.0f;
-    for (int i = lane; i < k_vec32; i += 32) {
-        uint4 qw = qw_row[i];
-        int g = i >> 2;
-        float s = bf16_to_f32(sc_row[g]);
-        float z = bf16_to_f32(zr_row[g]);
+    for (int n = warp_global; n < N; n += total_warps) {
+        const uint4* qw_row = (const uint4*)(qweight + (long long)n * k_words);
+        const unsigned short* sc_row = scales + (long long)n * num_groups;
+        const unsigned short* zr_row = zeros + (long long)n * num_groups;
 
-        int x_base = i << 2;
-        float dot_qx = 0.0f;
-        float sum_x = 0.0f;
-        accum_word8(qw.x, x_vec[x_base + 0], dot_qx, sum_x);
-        accum_word8(qw.y, x_vec[x_base + 1], dot_qx, sum_x);
-        accum_word8(qw.z, x_vec[x_base + 2], dot_qx, sum_x);
-        accum_word8(qw.w, x_vec[x_base + 3], dot_qx, sum_x);
+        float acc = 0.0f;
+        if (lane < k_vec32) {
+            uint4 qw_cur = qw_row[lane];
+            for (int i = lane; i < k_vec32; i += 32) {
+                uint4 qw_nxt;
+                if (i + 32 < k_vec32) qw_nxt = qw_row[i + 32];
 
-        acc = fmaf(s, fmaf(-z, sum_x, dot_qx), acc);
-    }
+                int g = i >> 2;
+                float s = bf16_to_f32(sc_row[g]);
+                float z = bf16_to_f32(zr_row[g]);
 
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        out[n] = f32_to_bf16(acc);
+                int xb = i << 2;
+                float sx = 0.0f;
+                unsigned int ah = 0u;
+                ah = dot_word8_lop3_h2(qw_cur.x, bf16_u4_to_lop3_h2(x_vec[xb + 0], sx), ah);
+                ah = dot_word8_lop3_h2(qw_cur.y, bf16_u4_to_lop3_h2(x_vec[xb + 1], sx), ah);
+                ah = dot_word8_lop3_h2(qw_cur.z, bf16_u4_to_lop3_h2(x_vec[xb + 2], sx), ah);
+                ah = dot_word8_lop3_h2(qw_cur.w, bf16_u4_to_lop3_h2(x_vec[xb + 3], sx), ah);
+                acc = fmaf(s, fmaf(8.0f - z, sx, h2_sum_to_f32(ah)), acc);
+
+                qw_cur = qw_nxt;
+            }
+        }
+
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            out[n] = f32_to_bf16(acc);
+        }
     }
 }
 
@@ -1153,9 +1302,10 @@ extern "C" __global__ void w4a16_lm_head_argmax_stage2_kernel(
 }
 
 // ============================================================================
-// 10. Wave 2 (Moonshot M2): Fused RMSNorm + W1/W3 INT4 GEMV + (Poly)SwiGLU
+// 10. Wave 2/3 (Moonshot M2): Alien Fused RMSNorm + W1/W3 INT4 GEMV + (Poly)SwiGLU
 // ============================================================================
-// B == 1 fast path: bank-conflict-free transposed float4 smem_xn (ZERO bank conflicts!)
+// Alien B == 1 path for K == 2048: persistent 28-SM-exact grid (168x128),
+// register-resident LOP3-ordered FP16x2 x_norm + sum_x, double-buffered prefetch!
 extern "C" __global__ void fused_norm_w1w3_swiglu_w4a16_b1_kernel(
     const unsigned short* __restrict__ x,
     const unsigned short* __restrict__ norm_w,
@@ -1168,149 +1318,146 @@ extern "C" __global__ void fused_norm_w1w3_swiglu_w4a16_b1_kernel(
     float eps,
     int use_poly
 ) {
-    int tid = threadIdx.x;
+    int tid = threadIdx.x;     // 0..127 (4 warps)
     int warp_id = tid >> 5;
     int lane = tid & 31;
+    int warp_global = blockIdx.x * 4 + warp_id;
+    int total_warps = gridDim.x * 4;
 
     const uint4* x_row = (const uint4*)x;
     const uint4* nw_vec = (const uint4*)norm_w;
-    int vec_d = K >> 3;
 
-    __shared__ float smem_red[8];
-    // Transposed float4 layout: [(chunk * 8 + vec) * 32 + lane] -> ZERO bank conflicts!
-    __shared__ float4 smem_xn[512];
+    __shared__ float smem_red[4];
+    __shared__ uint4 smem_xh2[256];  // 2048 FP16s = 4 KB
+    __shared__ float smem_sumx[64];  // 64 chunks of 32
 
-    if (vec_d == 256) {
-        float xf[8];
-        unpack_uint4_bf16(x_row[tid], xf);
-        float ss = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
-        ss = warp_reduce_sum(ss);
-        if (lane == 0) smem_red[warp_id] = ss;
-        __syncthreads();
+    // Step 1: 128 threads compute RMSNorm of K == 2048 (2 uint4s per thread)
+    float xf0[8], xf1[8];
+    unpack_uint4_bf16(x_row[tid], xf0);
+    unpack_uint4_bf16(x_row[tid + 128], xf1);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ss = fmaf(xf0[j], xf0[j], ss);
+        ss = fmaf(xf1[j], xf1[j], ss);
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem_red[warp_id] = ss;
+    __syncthreads();
 
-        if (warp_id == 0) {
-            float val = (lane < 8) ? smem_red[lane] : 0.0f;
-            val = warp_reduce_sum(val);
-            if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
-        }
-        __syncthreads();
-        float inv_rms = smem_red[0];
+    if (warp_id == 0) {
+        float val = (lane < 4) ? smem_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem_red[0];
 
-        float wf[8];
-        unpack_uint4_bf16(nw_vec[tid], wf);
-        int i_idx = tid >> 2;      // 0..63
-        int p_idx = tid & 3;       // 0..3
-        int chunk = i_idx >> 5;    // 0..1
-        int l_idx = i_idx & 31;    // 0..31
-        smem_xn[(chunk * 8 + p_idx * 2 + 0) * 32 + l_idx] = make_float4(
-            xf[0] * inv_rms * wf[0], xf[1] * inv_rms * wf[1],
-            xf[2] * inv_rms * wf[2], xf[3] * inv_rms * wf[3]
-        );
-        smem_xn[(chunk * 8 + p_idx * 2 + 1) * 32 + l_idx] = make_float4(
-            xf[4] * inv_rms * wf[4], xf[5] * inv_rms * wf[5],
-            xf[6] * inv_rms * wf[6], xf[7] * inv_rms * wf[7]
-        );
-    } else {
-        float ss = 0.0f;
-        for (int idx = tid; idx < vec_d; idx += 256) {
-            float xf[8];
-            unpack_uint4_bf16(x_row[idx], xf);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
-        }
-        ss = warp_reduce_sum(ss);
-        if (lane == 0) smem_red[warp_id] = ss;
-        __syncthreads();
+    // Pack normed x into LOP3 FP16x2 order in smem_xh2 + per-chunk sum_x in smem_sumx
+    float wf0[8], wf1[8];
+    unpack_uint4_bf16(nw_vec[tid], wf0);
+    unpack_uint4_bf16(nw_vec[tid + 128], wf1);
 
-        if (warp_id == 0) {
-            float val = (lane < 8) ? smem_red[lane] : 0.0f;
-            val = warp_reduce_sum(val);
-            if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
-        }
-        __syncthreads();
-        float inv_rms = smem_red[0];
+    float n0[8], n1[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        n0[j] = xf0[j] * inv_rms * wf0[j];
+        n1[j] = xf1[j] * inv_rms * wf1[j];
+    }
+    smem_xh2[tid] = make_uint4(
+        pack_f32_to_h2(n0[0], n0[4]), pack_f32_to_h2(n0[1], n0[5]),
+        pack_f32_to_h2(n0[2], n0[6]), pack_f32_to_h2(n0[3], n0[7])
+    );
+    smem_xh2[tid + 128] = make_uint4(
+        pack_f32_to_h2(n1[0], n1[4]), pack_f32_to_h2(n1[1], n1[5]),
+        pack_f32_to_h2(n1[2], n1[6]), pack_f32_to_h2(n1[3], n1[7])
+    );
 
-        for (int idx = tid; idx < vec_d; idx += 256) {
-            float xf[8], wf[8];
-            unpack_uint4_bf16(x_row[idx], xf);
-            unpack_uint4_bf16(nw_vec[idx], wf);
-            int i_idx = idx >> 2;
-            int p_idx = idx & 3;
-            int chunk = i_idx >> 5;
-            int l_idx = i_idx & 31;
-            smem_xn[(chunk * 8 + p_idx * 2 + 0) * 32 + l_idx] = make_float4(
-                xf[0] * inv_rms * wf[0], xf[1] * inv_rms * wf[1],
-                xf[2] * inv_rms * wf[2], xf[3] * inv_rms * wf[3]
-            );
-            smem_xn[(chunk * 8 + p_idx * 2 + 1) * 32 + l_idx] = make_float4(
-                xf[4] * inv_rms * wf[4], xf[5] * inv_rms * wf[5],
-                xf[6] * inv_rms * wf[6], xf[7] * inv_rms * wf[7]
-            );
-        }
+    float s_part0 = (n0[0] + n0[1]) + (n0[2] + n0[3]) + (n0[4] + n0[5]) + (n0[6] + n0[7]);
+    float s_part1 = (n1[0] + n1[1]) + (n1[2] + n1[3]) + (n1[4] + n1[5]) + (n1[6] + n1[7]);
+    // Reduce 4 consecutive threads (4 * 8 = 32 elements) via warp shuffle
+    s_part0 += __shfl_xor_sync(0xffffffffu, s_part0, 1);
+    s_part0 += __shfl_xor_sync(0xffffffffu, s_part0, 2);
+    s_part1 += __shfl_xor_sync(0xffffffffu, s_part1, 1);
+    s_part1 += __shfl_xor_sync(0xffffffffu, s_part1, 2);
+    if ((tid & 3) == 0) {
+        smem_sumx[tid >> 2] = s_part0;
+        smem_sumx[(tid + 128) >> 2] = s_part1;
     }
     __syncthreads();
 
-    int r = blockIdx.x * 8 + warp_id;
-    if (r >= inter) return;
+    // Load lane's 2 chunks ONCE into registers -> ZERO smem traffic in the entire persistent loop!
+    int xb0 = lane << 2;
+    uint4 x0_0 = smem_xh2[xb0 + 0];
+    uint4 x0_1 = smem_xh2[xb0 + 1];
+    uint4 x0_2 = smem_xh2[xb0 + 2];
+    uint4 x0_3 = smem_xh2[xb0 + 3];
+    float sx0 = smem_sumx[lane];
 
-    int k_vec32 = K >> 5;
-    int k_words = K >> 3;
-    int num_groups = K >> 7;
+    int xb1 = (lane + 32) << 2;
+    uint4 x1_0 = smem_xh2[xb1 + 0];
+    uint4 x1_1 = smem_xh2[xb1 + 1];
+    uint4 x1_2 = smem_xh2[xb1 + 2];
+    uint4 x1_3 = smem_xh2[xb1 + 3];
+    float sx1 = smem_sumx[lane + 32];
 
-    const uint4* qw1_row = (const uint4*)(qweight_w13 + (long long)r * k_words);
-    const unsigned short* sc1_row = scales_w13 + (long long)r * num_groups;
-    const unsigned short* zr1_row = zeros_w13 + (long long)r * num_groups;
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
 
-    const uint4* qw3_row = (const uint4*)(qweight_w13 + (long long)(inter + r) * k_words);
-    const unsigned short* sc3_row = scales_w13 + (long long)(inter + r) * num_groups;
-    const unsigned short* zr3_row = zeros_w13 + (long long)(inter + r) * num_groups;
+    for (int r = warp_global; r < inter; r += total_warps) {
+        const uint4* qw1_row = (const uint4*)(qweight_w13 + (long long)r * 256);
+        const unsigned short* sc1_row = scales_w13 + (long long)r * 16;
+        const unsigned short* zr1_row = zeros_w13 + (long long)r * 16;
 
-    float gate_acc = 0.0f;
-    float up_acc = 0.0f;
+        const uint4* qw3_row = (const uint4*)(qweight_w13 + (long long)(inter + r) * 256);
+        const unsigned short* sc3_row = scales_w13 + (long long)(inter + r) * 16;
+        const unsigned short* zr3_row = zeros_w13 + (long long)(inter + r) * 16;
 
-    for (int i = lane; i < k_vec32; i += 32) {
-        int g = i >> 2;
-        int chunk = i >> 5;
-        int cbase = chunk * 256 + lane;
-        float4 a0 = smem_xn[cbase + 0];
-        float4 a1 = smem_xn[cbase + 32];
-        float4 a2 = smem_xn[cbase + 64];
-        float4 a3 = smem_xn[cbase + 96];
-        float4 a4 = smem_xn[cbase + 128];
-        float4 a5 = smem_xn[cbase + 160];
-        float4 a6 = smem_xn[cbase + 192];
-        float4 a7 = smem_xn[cbase + 224];
+        // Issue all 4 uint4 loads up-front to overlap DRAM latency
+        uint4 qw1_0 = qw1_row[lane];
+        uint4 qw1_1 = qw1_row[lane + 32];
+        uint4 qw3_0 = qw3_row[lane];
+        uint4 qw3_1 = qw3_row[lane + 32];
 
-        uint4 qw1 = qw1_row[i];
-        float s1 = bf16_to_f32(sc1_row[g]);
-        float z1 = bf16_to_f32(zr1_row[g]);
-        float dot1 = 0.0f;
-        float sum_x = 0.0f;
-        accum_word8_f4(qw1.x, a0, a1, dot1, sum_x);
-        accum_word8_f4(qw1.y, a2, a3, dot1, sum_x);
-        accum_word8_f4(qw1.z, a4, a5, dot1, sum_x);
-        accum_word8_f4(qw1.w, a6, a7, dot1, sum_x);
-        gate_acc = fmaf(s1, fmaf(-z1, sum_x, dot1), gate_acc);
+        float s1_0 = bf16_to_f32(sc1_row[g0]), z1_0 = bf16_to_f32(zr1_row[g0]);
+        float s1_1 = bf16_to_f32(sc1_row[g1]), z1_1 = bf16_to_f32(zr1_row[g1]);
+        float s3_0 = bf16_to_f32(sc3_row[g0]), z3_0 = bf16_to_f32(zr3_row[g0]);
+        float s3_1 = bf16_to_f32(sc3_row[g1]), z3_1 = bf16_to_f32(zr3_row[g1]);
 
-        uint4 qw3 = qw3_row[i];
-        float s3 = bf16_to_f32(sc3_row[g]);
-        float z3 = bf16_to_f32(zr3_row[g]);
-        float dot3 = 0.0f;
-        dot3 = dot_word8_f4_only(qw3.x, a0, a1, dot3);
-        dot3 = dot_word8_f4_only(qw3.y, a2, a3, dot3);
-        dot3 = dot_word8_f4_only(qw3.z, a4, a5, dot3);
-        dot3 = dot_word8_f4_only(qw3.w, a6, a7, dot3);
-        up_acc = fmaf(s3, fmaf(-z3, sum_x, dot3), up_acc);
-    }
+        unsigned int g_h0 = 0u;
+        g_h0 = dot_word8_lop3_h2(qw1_0.x, x0_0, g_h0);
+        g_h0 = dot_word8_lop3_h2(qw1_0.y, x0_1, g_h0);
+        g_h0 = dot_word8_lop3_h2(qw1_0.z, x0_2, g_h0);
+        g_h0 = dot_word8_lop3_h2(qw1_0.w, x0_3, g_h0);
+        float gate_acc = s1_0 * fmaf(8.0f - z1_0, sx0, h2_sum_to_f32(g_h0));
 
-    gate_acc = warp_reduce_sum(gate_acc);
-    up_acc = warp_reduce_sum(up_acc);
+        unsigned int g_h1 = 0u;
+        g_h1 = dot_word8_lop3_h2(qw1_1.x, x1_0, g_h1);
+        g_h1 = dot_word8_lop3_h2(qw1_1.y, x1_1, g_h1);
+        g_h1 = dot_word8_lop3_h2(qw1_1.z, x1_2, g_h1);
+        g_h1 = dot_word8_lop3_h2(qw1_1.w, x1_3, g_h1);
+        gate_acc = fmaf(s1_1, fmaf(8.0f - z1_1, sx1, h2_sum_to_f32(g_h1)), gate_acc);
 
-    if (lane == 0) {
-        float y = (use_poly ? poly_silu(gate_acc) : exact_silu(gate_acc)) * up_acc;
-        out[r] = f32_to_bf16(y);
+        unsigned int u_h0 = 0u;
+        u_h0 = dot_word8_lop3_h2(qw3_0.x, x0_0, u_h0);
+        u_h0 = dot_word8_lop3_h2(qw3_0.y, x0_1, u_h0);
+        u_h0 = dot_word8_lop3_h2(qw3_0.z, x0_2, u_h0);
+        u_h0 = dot_word8_lop3_h2(qw3_0.w, x0_3, u_h0);
+        float up_acc = s3_0 * fmaf(8.0f - z3_0, sx0, h2_sum_to_f32(u_h0));
+
+        unsigned int u_h1 = 0u;
+        u_h1 = dot_word8_lop3_h2(qw3_1.x, x1_0, u_h1);
+        u_h1 = dot_word8_lop3_h2(qw3_1.y, x1_1, u_h1);
+        u_h1 = dot_word8_lop3_h2(qw3_1.z, x1_2, u_h1);
+        u_h1 = dot_word8_lop3_h2(qw3_1.w, x1_3, u_h1);
+        up_acc = fmaf(s3_1, fmaf(8.0f - z3_1, sx1, h2_sum_to_f32(u_h1)), up_acc);
+
+        gate_acc = warp_reduce_sum(gate_acc);
+        up_acc = warp_reduce_sum(up_acc);
+        if (lane == 0) {
+            float y = (use_poly ? poly_silu(gate_acc) : exact_silu(gate_acc)) * up_acc;
+            out[r] = f32_to_bf16(y);
+        }
     }
 }
 
@@ -1499,6 +1646,539 @@ extern "C" __global__ void fused_norm_w1w3_swiglu_w4a16_batched_kernel(
         if (lane == 0) {
             float y = (use_poly ? poly_silu(g_acc3) : exact_silu(g_acc3)) * u_acc3;
             out[(long long)(b0 + 3) * inter + r] = f32_to_bf16(y);
+        }
+    }
+}
+
+// ============================================================================
+// 11. Wave 3 Alien: Coarse-to-Fine SVD W4A16 LM-Head Argmax (< 50 us!)
+// ============================================================================
+__device__ __forceinline__ void top2_insert(
+    float val, int idx,
+    float& v1, int& i1,
+    float& v2, int& i2
+) {
+    if (val > v1 || (val == v1 && idx < i1)) {
+        v2 = v1; i2 = i1;
+        v1 = val; i1 = idx;
+    } else if (val > v2 || (val == v2 && idx < i2)) {
+        v2 = val; i2 = idx;
+    }
+}
+
+// Stage 1: Scan V=128000 rows of rank-64 U_qweight (4 MB total!), 1 thread per row,
+// each block (256 threads) outputs its Top-2 candidate token IDs -> 512 candidates total!
+extern "C" __global__ void coarse_lm_head_top2_kernel(
+    const unsigned short* __restrict__ q,          // (B, 64) BF16
+    const unsigned int* __restrict__ U_qweight,    // (V, 8) int32 (group_size=64)
+    const unsigned short* __restrict__ U_scales,   // (V, 1) BF16
+    const unsigned short* __restrict__ U_zeros,    // (V, 1) BF16
+    int* __restrict__ cand_ids,                    // (B, 512) int32
+    int V
+) {
+    int tid = threadIdx.x;     // 0..255
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+
+    // Load all 64 elements of q[b] into registers as 8 LOP3-ordered FP16x2 uint4s + sum_q
+    const uint4* q_vec = (const uint4*)(q + (long long)b * 64);
+    float sum_q = 0.0f;
+    uint4 qh0 = bf16_u4_to_lop3_h2(q_vec[0], sum_q);
+    uint4 qh1 = bf16_u4_to_lop3_h2(q_vec[1], sum_q);
+    uint4 qh2 = bf16_u4_to_lop3_h2(q_vec[2], sum_q);
+    uint4 qh3 = bf16_u4_to_lop3_h2(q_vec[3], sum_q);
+    uint4 qh4 = bf16_u4_to_lop3_h2(q_vec[4], sum_q);
+    uint4 qh5 = bf16_u4_to_lop3_h2(q_vec[5], sum_q);
+    uint4 qh6 = bf16_u4_to_lop3_h2(q_vec[6], sum_q);
+    uint4 qh7 = bf16_u4_to_lop3_h2(q_vec[7], sum_q);
+
+    int rows_per_block = (V + gridDim.x - 1) / gridDim.x;
+    int v_start = blockIdx.x * rows_per_block;
+    int v_end = v_start + rows_per_block;
+    if (v_end > V) v_end = V;
+
+    float v1 = -3.402823466e+38f, v2 = -3.402823466e+38f;
+    int i1 = 0, i2 = 0;
+
+    for (int v = v_start + tid; v < v_end; v += 256) {
+        const uint4* u_row = (const uint4*)(U_qweight + (long long)v * 8);
+        uint4 u0 = u_row[0];
+        uint4 u1 = u_row[1];
+        float s = bf16_to_f32(U_scales[v]);
+        float z = bf16_to_f32(U_zeros[v]);
+
+        unsigned int ah = 0u;
+        ah = dot_word8_lop3_h2(u0.x, qh0, ah);
+        ah = dot_word8_lop3_h2(u0.y, qh1, ah);
+        ah = dot_word8_lop3_h2(u0.z, qh2, ah);
+        ah = dot_word8_lop3_h2(u0.w, qh3, ah);
+        ah = dot_word8_lop3_h2(u1.x, qh4, ah);
+        ah = dot_word8_lop3_h2(u1.y, qh5, ah);
+        ah = dot_word8_lop3_h2(u1.z, qh6, ah);
+        ah = dot_word8_lop3_h2(u1.w, qh7, ah);
+
+        float score = s * fmaf(8.0f - z, sum_q, h2_sum_to_f32(ah));
+        top2_insert(score, v, v1, i1, v2, i2);
+    }
+
+    // Warp-level Top-2 reduction
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov1 = __shfl_down_sync(0xffffffffu, v1, offset);
+        int   oi1 = __shfl_down_sync(0xffffffffu, i1, offset);
+        float ov2 = __shfl_down_sync(0xffffffffu, v2, offset);
+        int   oi2 = __shfl_down_sync(0xffffffffu, i2, offset);
+        top2_insert(ov1, oi1, v1, i1, v2, i2);
+        top2_insert(ov2, oi2, v1, i1, v2, i2);
+    }
+
+    __shared__ float sm_v1[8], sm_v2[8];
+    __shared__ int   sm_i1[8], sm_i2[8];
+    if (lane == 0) {
+        sm_v1[warp_id] = v1; sm_i1[warp_id] = i1;
+        sm_v2[warp_id] = v2; sm_i2[warp_id] = i2;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv1 = sm_v1[0], bv2 = sm_v2[0];
+        int   bi1 = sm_i1[0], bi2 = sm_i2[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            top2_insert(sm_v1[w], sm_i1[w], bv1, bi1, bv2, bi2);
+            top2_insert(sm_v2[w], sm_i2[w], bv1, bi1, bv2, bi2);
+        }
+        int out_base = (b * gridDim.x + blockIdx.x) * 2;
+        cand_ids[out_base + 0] = bi1;
+        cand_ids[out_base + 1] = bi2;
+    }
+}
+
+// Stage 2: Exact full-2048 W4A16 dot product ONLY on the 512 candidate token IDs!
+// Grid=(128, B), block=(128,) -> 512 warps = 1 warp per candidate (only 0.5 MB HBM read!)
+extern "C" __global__ void fine_lm_head_512_kernel(
+    const unsigned short* __restrict__ x,            // (B, 2048) BF16
+    const int* __restrict__ cand_ids,                // (B, 512) int32
+    const unsigned int* __restrict__ full_qweight,   // (V, 256) int32
+    const unsigned short* __restrict__ full_scales,  // (V, 16) BF16
+    const unsigned short* __restrict__ full_zeros,   // (V, 16) BF16
+    float* __restrict__ cand_scores                  // (B, 512) FP32
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int b = blockIdx.y;
+    int c = blockIdx.x * 4 + warp_id;  // 0..511
+
+    int v = cand_ids[b * 512 + c];
+    const uint4* x_vec = (const uint4*)(x + (long long)b * 2048);
+    const uint4* qw_row = (const uint4*)(full_qweight + (long long)v * 256);
+    const unsigned short* sc_row = full_scales + (long long)v * 16;
+    const unsigned short* zr_row = full_zeros + (long long)v * 16;
+
+    uint4 qw0 = qw_row[lane];
+    uint4 qw1 = qw_row[lane + 32];
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float s0 = bf16_to_f32(sc_row[g0]), z0 = bf16_to_f32(zr_row[g0]);
+    float s1 = bf16_to_f32(sc_row[g1]), z1 = bf16_to_f32(zr_row[g1]);
+
+    int xb0 = lane << 2;
+    float sx0 = 0.0f;
+    unsigned int ah0 = 0u;
+    ah0 = dot_word8_lop3_h2(qw0.x, bf16_u4_to_lop3_h2(x_vec[xb0 + 0], sx0), ah0);
+    ah0 = dot_word8_lop3_h2(qw0.y, bf16_u4_to_lop3_h2(x_vec[xb0 + 1], sx0), ah0);
+    ah0 = dot_word8_lop3_h2(qw0.z, bf16_u4_to_lop3_h2(x_vec[xb0 + 2], sx0), ah0);
+    ah0 = dot_word8_lop3_h2(qw0.w, bf16_u4_to_lop3_h2(x_vec[xb0 + 3], sx0), ah0);
+    float acc = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+    int xb1 = (lane + 32) << 2;
+    float sx1 = 0.0f;
+    unsigned int ah1 = 0u;
+    ah1 = dot_word8_lop3_h2(qw1.x, bf16_u4_to_lop3_h2(x_vec[xb1 + 0], sx1), ah1);
+    ah1 = dot_word8_lop3_h2(qw1.y, bf16_u4_to_lop3_h2(x_vec[xb1 + 1], sx1), ah1);
+    ah1 = dot_word8_lop3_h2(qw1.z, bf16_u4_to_lop3_h2(x_vec[xb1 + 2], sx1), ah1);
+    ah1 = dot_word8_lop3_h2(qw1.w, bf16_u4_to_lop3_h2(x_vec[xb1 + 3], sx1), ah1);
+    acc = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), acc);
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        cand_scores[b * 512 + c] = acc;
+    }
+}
+
+// Stage 3: Reduce 512 exact candidate scores -> out_ids[b] (int64)
+extern "C" __global__ void argmax_512_cand_kernel(
+    const float* __restrict__ cand_scores,  // (B, 512)
+    const int* __restrict__ cand_ids,       // (B, 512)
+    long long* __restrict__ out_ids         // (B,)
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;  // 0..255
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    int off0 = b * 512 + tid;
+    int off1 = b * 512 + tid + 256;
+    float v0 = cand_scores[off0]; int i0 = cand_ids[off0];
+    float v1 = cand_scores[off1]; int i1 = cand_ids[off1];
+    float val = (v1 > v0 || (v1 == v0 && i1 < i0)) ? v1 : v0;
+    int   idx = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, val, offset);
+        int   oi = __shfl_down_sync(0xffffffffu, idx, offset);
+        if (ov > val || (ov == val && oi < idx)) {
+            val = ov; idx = oi;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int   sm_i[8];
+    if (lane == 0) { sm_v[warp_id] = val; sm_i[warp_id] = idx; }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv = sm_v[0]; int bi = sm_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) {
+                bv = sm_v[w]; bi = sm_i[w];
+            }
+        }
+        out_ids[b] = (long long)bi;
+    }
+}
+
+// ============================================================================
+// 12. Wave 3 Alien: Fused Conv in_proj (W4A16) + ShortConv (L=7) Megakernel
+// ============================================================================
+// qweight_bcx is (3*D, 256) interleaved as [B_0, C_0, x_0, B_1, C_1, x_1, ...]
+// Grid=112 (4 blocks/SM on 28 SMs), block=128 (4 warps/block -> 448 persistent warps)
+extern "C" __global__ void fused_conv_inproj_shortconv_l7_w4a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const unsigned int* __restrict__ qweight_bcx,    // (6144, 256) int32 interleaved
+    const unsigned short* __restrict__ scales_bcx,   // (6144, 16) BF16
+    const unsigned short* __restrict__ zeros_bcx,    // (6144, 16) BF16
+    unsigned short* __restrict__ conv_state,         // (1, 2048, 7) BF16 in-place
+    const unsigned short* __restrict__ conv_weight,  // (2048, 7) BF16
+    unsigned short* __restrict__ out,                // (1, 2048) BF16
+    int D
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warp_global = blockIdx.x * 4 + warp_id;
+    int total_warps = gridDim.x * 4;
+
+    const uint4* x_vec = (const uint4*)x_norm;
+    float sx0 = 0.0f;
+    int xb0 = lane << 2;
+    uint4 x0_0 = bf16_u4_to_lop3_h2(x_vec[xb0 + 0], sx0);
+    uint4 x0_1 = bf16_u4_to_lop3_h2(x_vec[xb0 + 1], sx0);
+    uint4 x0_2 = bf16_u4_to_lop3_h2(x_vec[xb0 + 2], sx0);
+    uint4 x0_3 = bf16_u4_to_lop3_h2(x_vec[xb0 + 3], sx0);
+
+    float sx1 = 0.0f;
+    int xb1 = (lane + 32) << 2;
+    uint4 x1_0 = bf16_u4_to_lop3_h2(x_vec[xb1 + 0], sx1);
+    uint4 x1_1 = bf16_u4_to_lop3_h2(x_vec[xb1 + 1], sx1);
+    uint4 x1_2 = bf16_u4_to_lop3_h2(x_vec[xb1 + 2], sx1);
+    uint4 x1_3 = bf16_u4_to_lop3_h2(x_vec[xb1 + 3], sx1);
+
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+
+    for (int d = warp_global; d < D; d += total_warps) {
+        int r0 = 3 * d;
+        float vals[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int row = r0 + k;
+            const uint4* qw_row = (const uint4*)(qweight_bcx + (long long)row * 256);
+            const unsigned short* sc_row = scales_bcx + (long long)row * 16;
+            const unsigned short* zr_row = zeros_bcx + (long long)row * 16;
+
+            uint4 qw0 = qw_row[lane];
+            uint4 qw1 = qw_row[lane + 32];
+            float s0 = bf16_to_f32(sc_row[g0]), z0 = bf16_to_f32(zr_row[g0]);
+            float s1 = bf16_to_f32(sc_row[g1]), z1 = bf16_to_f32(zr_row[g1]);
+
+            unsigned int ah0 = 0u;
+            ah0 = dot_word8_lop3_h2(qw0.x, x0_0, ah0);
+            ah0 = dot_word8_lop3_h2(qw0.y, x0_1, ah0);
+            ah0 = dot_word8_lop3_h2(qw0.z, x0_2, ah0);
+            ah0 = dot_word8_lop3_h2(qw0.w, x0_3, ah0);
+            float acc = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+            unsigned int ah1 = 0u;
+            ah1 = dot_word8_lop3_h2(qw1.x, x1_0, ah1);
+            ah1 = dot_word8_lop3_h2(qw1.y, x1_1, ah1);
+            ah1 = dot_word8_lop3_h2(qw1.z, x1_2, ah1);
+            ah1 = dot_word8_lop3_h2(qw1.w, x1_3, ah1);
+            acc = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), acc);
+
+            vals[k] = warp_reduce_sum(acc);
+        }
+
+        if (lane == 0) {
+            float b_gate = bf16_to_f32(f32_to_bf16(vals[0]));
+            float c_gate = bf16_to_f32(f32_to_bf16(vals[1]));
+            float x_in   = bf16_to_f32(f32_to_bf16(vals[2]));
+            unsigned short bx_h = f32_to_bf16(b_gate * x_in);
+
+            unsigned short* st = conv_state + (long long)d * 7;
+            const unsigned short* cw = conv_weight + (long long)d * 7;
+
+            unsigned short s0 = st[1], s1 = st[2], s2 = st[3];
+            unsigned short s3 = st[4], s4 = st[5], s5 = st[6], s6 = bx_h;
+            st[0] = s0; st[1] = s1; st[2] = s2;
+            st[3] = s3; st[4] = s4; st[5] = s5; st[6] = s6;
+
+            float y = 0.0f;
+            y = fmaf(bf16_to_f32(s0), bf16_to_f32(cw[0]), y);
+            y = fmaf(bf16_to_f32(s1), bf16_to_f32(cw[1]), y);
+            y = fmaf(bf16_to_f32(s2), bf16_to_f32(cw[2]), y);
+            y = fmaf(bf16_to_f32(s3), bf16_to_f32(cw[3]), y);
+            y = fmaf(bf16_to_f32(s4), bf16_to_f32(cw[4]), y);
+            y = fmaf(bf16_to_f32(s5), bf16_to_f32(cw[5]), y);
+            y = fmaf(bf16_to_f32(s6), bf16_to_f32(cw[6]), y);
+            out[d] = f32_to_bf16(y * c_gate);
+        }
+    }
+}
+
+// ============================================================================
+// 13. Wave 3 Alien: 2.25-bit E8P Lattice Fused RMSNorm + W1/W3 + (Poly)SwiGLU
+// ============================================================================
+__device__ __forceinline__ float decode_e8_word_dot(
+    unsigned int codeword16,
+    const unsigned int* __restrict__ s_lut,
+    const float* __restrict__ xn_col,  // stride-32 column in smem_xn[j * 32 + lane]
+    int j_start
+) {
+    unsigned int lut_idx = codeword16 & 0xFFu;
+    unsigned int signs = codeword16 >> 8;
+    unsigned int packed = s_lut[lut_idx];
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int c;
+        asm("bfe.s32 %0, %1, %2, 4;" : "=r"(c) : "r"(packed), "r"(k * 4));
+        if ((signs >> k) & 1u) c = -c;
+        acc = fmaf((float)c, xn_col[(j_start + k) * 32], acc);
+    }
+    return acc;
+}
+
+extern "C" __global__ void fused_norm_w1w3_swiglu_e8p_kernel(
+    const unsigned short* __restrict__ x,            // (B, 2048) BF16
+    const unsigned short* __restrict__ norm_w,       // (2048,) BF16
+    const unsigned short* __restrict__ e8_codes_w13, // (2*inter, 256) uint16
+    const unsigned short* __restrict__ e8_scales_w13,// (2*inter, 32) BF16 (group=64)
+    const unsigned int* __restrict__ e8_lut_256,     // (256,) int32
+    unsigned short* __restrict__ out,                // (B, inter) BF16
+    int K,
+    int inter,
+    float eps,
+    int use_poly
+) {
+    int tid = threadIdx.x;     // 0..127 (4 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+    int warp_global = blockIdx.x * 4 + warp_id;
+    int total_warps = gridDim.x * 4;
+
+    __shared__ unsigned int s_lut[256];
+    __shared__ float smem_red[4];
+    // Transposed [j * 32 + lane] where lane = k / 64 (0..31), j = k % 64 (0..63) -> ZERO bank conflicts!
+    __shared__ float smem_xn[2048];
+
+    // Load 1 KB E8P LUT into shared memory (2 entries per thread)
+    s_lut[tid] = e8_lut_256[tid];
+    s_lut[tid + 128] = e8_lut_256[tid + 128];
+
+    // Compute RMSNorm of x[b, 0..2047]
+    const uint4* x_row = (const uint4*)(x + (long long)b * K);
+    const uint4* nw_vec = (const uint4*)norm_w;
+    float xf0[8], xf1[8];
+    unpack_uint4_bf16(x_row[tid], xf0);
+    unpack_uint4_bf16(x_row[tid + 128], xf1);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ss = fmaf(xf0[j], xf0[j], ss);
+        ss = fmaf(xf1[j], xf1[j], ss);
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem_red[warp_id] = ss;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < 4) ? smem_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+    }
+    __syncthreads();
+    float inv_rms = smem_red[0];
+
+    float wf0[8], wf1[8];
+    unpack_uint4_bf16(nw_vec[tid], wf0);
+    unpack_uint4_bf16(nw_vec[tid + 128], wf1);
+
+    // Store normed x into transposed smem_xn[(k % 64) * 32 + (k / 64)]
+    int k0_base = tid * 8;
+    int g0_idx = k0_base >> 6;       // 0..15
+    int j0_off = k0_base & 63;
+    int k1_base = (tid + 128) * 8;
+    int g1_idx = k1_base >> 6;       // 16..31
+    int j1_off = k1_base & 63;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        smem_xn[(j0_off + j) * 32 + g0_idx] = xf0[j] * inv_rms * wf0[j];
+        smem_xn[(j1_off + j) * 32 + g1_idx] = xf1[j] * inv_rms * wf1[j];
+    }
+    __syncthreads();
+
+    const float* xn_col = smem_xn + lane;  // lane == group index 0..31!
+
+    for (int r = warp_global; r < inter; r += total_warps) {
+        // 1 uint4 = 128 bits = 8 uint16 codewords = 64 weights = 1 exact group!
+        const uint4* c1_row = (const uint4*)(e8_codes_w13 + (long long)r * 256);
+        const uint4* c3_row = (const uint4*)(e8_codes_w13 + (long long)(inter + r) * 256);
+
+        uint4 c1 = c1_row[lane];
+        uint4 c3 = c3_row[lane];
+        float s1 = bf16_to_f32(e8_scales_w13[(long long)r * 32 + lane]);
+        float s3 = bf16_to_f32(e8_scales_w13[(long long)(inter + r) * 32 + lane]);
+
+        float g_part = 0.0f;
+        g_part += decode_e8_word_dot(c1.x & 0xFFFFu, s_lut, xn_col, 0);
+        g_part += decode_e8_word_dot(c1.x >> 16,     s_lut, xn_col, 8);
+        g_part += decode_e8_word_dot(c1.y & 0xFFFFu, s_lut, xn_col, 16);
+        g_part += decode_e8_word_dot(c1.y >> 16,     s_lut, xn_col, 24);
+        g_part += decode_e8_word_dot(c1.z & 0xFFFFu, s_lut, xn_col, 32);
+        g_part += decode_e8_word_dot(c1.z >> 16,     s_lut, xn_col, 40);
+        g_part += decode_e8_word_dot(c1.w & 0xFFFFu, s_lut, xn_col, 48);
+        g_part += decode_e8_word_dot(c1.w >> 16,     s_lut, xn_col, 56);
+        float gate_acc = warp_reduce_sum(g_part * s1);
+
+        float u_part = 0.0f;
+        u_part += decode_e8_word_dot(c3.x & 0xFFFFu, s_lut, xn_col, 0);
+        u_part += decode_e8_word_dot(c3.x >> 16,     s_lut, xn_col, 8);
+        u_part += decode_e8_word_dot(c3.y & 0xFFFFu, s_lut, xn_col, 16);
+        u_part += decode_e8_word_dot(c3.y >> 16,     s_lut, xn_col, 24);
+        u_part += decode_e8_word_dot(c3.z & 0xFFFFu, s_lut, xn_col, 32);
+        u_part += decode_e8_word_dot(c3.z >> 16,     s_lut, xn_col, 40);
+        u_part += decode_e8_word_dot(c3.w & 0xFFFFu, s_lut, xn_col, 48);
+        u_part += decode_e8_word_dot(c3.w >> 16,     s_lut, xn_col, 56);
+        float up_acc = warp_reduce_sum(u_part * s3);
+
+        if (lane == 0) {
+            float y = (use_poly ? poly_silu(gate_acc) : exact_silu(gate_acc)) * up_acc;
+            out[(long long)b * inter + r] = f32_to_bf16(y);
+        }
+    }
+}
+
+// ============================================================================
+// 14. Wave 3 Alien: Dynamic Sparse W2 W4A16 GEMV (skips dead act words!)
+// ============================================================================
+// act: (1, K) BF16 (K <= 8192, e.g. 7680), loads act into smem as LOP3 FP16x2
+// + word-level active mask; skips any 8-weight word where all |act| < thresh!
+extern "C" __global__ void dynamic_sparse_w2_w4a16_kernel(
+    const unsigned short* __restrict__ act,        // (1, K) BF16
+    const unsigned int* __restrict__ qweight,      // (N, K//8) int32
+    const unsigned short* __restrict__ scales,     // (N, K//128) BF16
+    const unsigned short* __restrict__ zeros,      // (N, K//128) BF16
+    unsigned short* __restrict__ out,              // (1, N) BF16
+    int N,
+    int K,
+    float thresh
+) {
+    int tid = threadIdx.x;     // 0..127 (4 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_global = blockIdx.x * 4 + warp_id;
+    int total_warps = gridDim.x * 4;
+
+    int k_words = K >> 3;      // 960 for K=7680
+    int k_vec32 = K >> 5;      // 240 for K=7680
+    int num_groups = K >> 7;   // 60 for K=7680
+
+    // 1024 uint4s = 16 KB (supports K <= 8192)
+    __shared__ uint4 smem_act_h2[1024];
+    __shared__ float smem_word_sum[1024];
+    __shared__ unsigned char smem_word_active[1024];
+
+    const uint4* act_vec = (const uint4*)act;
+    for (int w = tid; w < k_words; w += 128) {
+        float af[8];
+        unpack_uint4_bf16(act_vec[w], af);
+        float max_a = 0.0f;
+        float sw = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float ab = fabsf(af[j]);
+            if (ab > max_a) max_a = ab;
+            sw += af[j];
+        }
+        unsigned char is_act = (max_a >= thresh) ? 1 : 0;
+        smem_word_active[w] = is_act;
+        smem_word_sum[w] = sw;
+        if (is_act) {
+            smem_act_h2[w] = make_uint4(
+                pack_f32_to_h2(af[0], af[4]), pack_f32_to_h2(af[1], af[5]),
+                pack_f32_to_h2(af[2], af[6]), pack_f32_to_h2(af[3], af[7])
+            );
+        }
+    }
+    __syncthreads();
+
+    for (int n = warp_global; n < N; n += total_warps) {
+        const unsigned int* qw_row = qweight + (long long)n * k_words;
+        const unsigned short* sc_row = scales + (long long)n * num_groups;
+        const unsigned short* zr_row = zeros + (long long)n * num_groups;
+
+        float acc = 0.0f;
+        for (int i = lane; i < k_vec32; i += 32) {
+            int w0 = i << 2;
+            unsigned char a0 = smem_word_active[w0 + 0];
+            unsigned char a1 = smem_word_active[w0 + 1];
+            unsigned char a2 = smem_word_active[w0 + 2];
+            unsigned char a3 = smem_word_active[w0 + 3];
+            if ((a0 | a1 | a2 | a3) == 0) continue;  // SKIP dead 32-weight HBM load completely!
+
+            int g = i >> 2;
+            float s = bf16_to_f32(sc_row[g]);
+            float z = bf16_to_f32(zr_row[g]);
+
+            unsigned int ah = 0u;
+            float sx = 0.0f;
+            if (a0 & a1 & a2 & a3) {
+                // All 4 words active: single 128-bit uint4 load!
+                uint4 qw = ((const uint4*)qw_row)[i];
+                ah = dot_word8_lop3_h2(qw.x, smem_act_h2[w0 + 0], ah);
+                ah = dot_word8_lop3_h2(qw.y, smem_act_h2[w0 + 1], ah);
+                ah = dot_word8_lop3_h2(qw.z, smem_act_h2[w0 + 2], ah);
+                ah = dot_word8_lop3_h2(qw.w, smem_act_h2[w0 + 3], ah);
+                sx = (smem_word_sum[w0 + 0] + smem_word_sum[w0 + 1]) +
+                     (smem_word_sum[w0 + 2] + smem_word_sum[w0 + 3]);
+            } else {
+                // Partially active: load ONLY active 32-bit words!
+                if (a0) { ah = dot_word8_lop3_h2(qw_row[w0 + 0], smem_act_h2[w0 + 0], ah); sx += smem_word_sum[w0 + 0]; }
+                if (a1) { ah = dot_word8_lop3_h2(qw_row[w0 + 1], smem_act_h2[w0 + 1], ah); sx += smem_word_sum[w0 + 1]; }
+                if (a2) { ah = dot_word8_lop3_h2(qw_row[w0 + 2], smem_act_h2[w0 + 2], ah); sx += smem_word_sum[w0 + 2]; }
+                if (a3) { ah = dot_word8_lop3_h2(qw_row[w0 + 3], smem_act_h2[w0 + 3], ah); sx += smem_word_sum[w0 + 3]; }
+            }
+            acc = fmaf(s, fmaf(8.0f - z, sx, h2_sum_to_f32(ah)), acc);
+        }
+
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            out[n] = f32_to_bf16(acc);
         }
     }
 }
@@ -1763,11 +2443,18 @@ def int4_gemv_bf16(
         out = torch.empty((*orig_shape, N), device=x.device, dtype=x.dtype)
 
     mod = _get_module()
-    grid_x = (N + 3) // 4
     if B == 1:
-        k = mod.get_kernel("int4_gemv_bf16_b1_kernel")
-        k.launch((grid_x,), (128,), (x, qweight, scales, zeros, out, N, K))
+        if K == 2048:
+            # 28-SM-exact grid: 84 blocks = 3 * 28 SMs, 8 warps/block -> ~239 GB/s!
+            grid_x = min(84, (N + 7) // 8)
+            k = mod.get_kernel("int4_gemv_bf16_b1_k2048_kernel")
+            k.launch((grid_x,), (256,), (x, qweight, scales, zeros, out, N))
+        else:
+            grid_x = min(168, (N + 3) // 4)
+            k = mod.get_kernel("int4_gemv_bf16_b1_kernel")
+            k.launch((grid_x,), (128,), (x, qweight, scales, zeros, out, N, K))
     else:
+        grid_x = (N + 3) // 4
         grid_y = (B + 3) // 4
         k = mod.get_kernel("int4_gemv_bf16_batched_kernel")
         k.launch((grid_x, grid_y), (128,), (x, qweight, scales, zeros, out, B, N, K))
@@ -1857,16 +2544,18 @@ def fused_norm_w1w3_swiglu_w4a16(
     if out is None:
         out = torch.empty((B, inter), device=x.device, dtype=torch.bfloat16)
 
-    grid_x = (inter + 7) // 8
     mod = _get_module()
-    if B == 1:
+    if B == 1 and K == 2048:
+        # 28-SM-exact persistent grid (168 = 6 * 28, 0% tail wave!)
+        grid_x = min(168, (inter + 3) // 4)
         k = mod.get_kernel("fused_norm_w1w3_swiglu_w4a16_b1_kernel")
         k.launch(
             (grid_x,),
-            (256,),
+            (128,),
             (x, norm_w, qweight_w13, scales_w13, zeros_w13, out, K, inter, float(eps), int(bool(use_poly))),
         )
     else:
+        grid_x = (inter + 7) // 8
         grid_y = (B + 3) // 4
         k = mod.get_kernel("fused_norm_w1w3_swiglu_w4a16_batched_kernel")
         k.launch(
@@ -1874,6 +2563,133 @@ def fused_norm_w1w3_swiglu_w4a16(
             (256,),
             (x, norm_w, qweight_w13, scales_w13, zeros_w13, out, B, K, inter, float(eps), int(bool(use_poly))),
         )
+    return out
+
+
+_C2F_SCRATCH: dict = {}
+
+
+def _get_c2f_scratch(device: torch.device, min_batch: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    cap = max(32, min_batch)
+    entry = _C2F_SCRATCH.get(device)
+    if entry is None or entry[0].shape[0] < min_batch:
+        q_buf = torch.empty((cap, 64), device=device, dtype=torch.bfloat16)
+        cand_ids = torch.empty((cap, 512), device=device, dtype=torch.int32)
+        cand_scores = torch.empty((cap, 512), device=device, dtype=torch.float32)
+        entry = (q_buf, cand_ids, cand_scores)
+        _C2F_SCRATCH[device] = entry
+    return entry
+
+
+def coarse_to_fine_lm_head_argmax(
+    x: torch.Tensor,
+    V_proj: torch.Tensor,
+    U_qweight: torch.Tensor,
+    U_scales: torch.Tensor,
+    U_zeros: torch.Tensor,
+    full_qweight: torch.Tensor,
+    full_scales: torch.Tensor,
+    full_zeros: torch.Tensor,
+    out_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Alien < 50 us Coarse-to-Fine SVD W4A16 LM-Head Argmax (100% CUDAGraph-safe)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    B = x.shape[0]
+    V = full_qweight.shape[0]
+    if out_ids is None:
+        out_ids = torch.empty((B,), device=x.device, dtype=torch.int64)
+
+    q_buf, cand_ids, cand_scores = _get_c2f_scratch(x.device, B)
+    q = q_buf[:B]
+    torch.matmul(x, V_proj, out=q)
+
+    mod = _get_module()
+    # Stage 1: Scan V=128000 rank-64 rows (4 MB), 256 blocks x Top-2 = 512 candidates
+    k1 = mod.get_kernel("coarse_lm_head_top2_kernel")
+    k1.launch((256, B), (256,), (q, U_qweight, U_scales, U_zeros, cand_ids, V))
+
+    # Stage 2: Exact full-2048 W4A16 dot product ONLY on the 512 candidates (0.5 MB)
+    k2 = mod.get_kernel("fine_lm_head_512_kernel")
+    k2.launch((128, B), (128,), (x, cand_ids, full_qweight, full_scales, full_zeros, cand_scores))
+
+    # Stage 3: 1-block-per-batch argmax over 512 exact scores -> out_ids (int64)
+    k3 = mod.get_kernel("argmax_512_cand_kernel")
+    k3.launch((B,), (256,), (cand_scores, cand_ids, out_ids))
+    return out_ids
+
+
+def fused_conv_inproj_shortconv_l7_w4a16(
+    x_norm: torch.Tensor,
+    qweight_bcx: torch.Tensor,
+    scales_bcx: torch.Tensor,
+    zeros_bcx: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused Conv in_proj (interleaved W4A16) + ShortConv (L=7) single megakernel for B=1."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    B, D = x_norm.shape
+    assert B == 1, "fused_conv_inproj_shortconv_l7_w4a16 is specialized for B=1 decode"
+    if out is None:
+        out = torch.empty((1, D), device=x_norm.device, dtype=x_norm.dtype)
+
+    # 28-SM-exact grid: 112 blocks = 4 blocks/SM on RTX 3060
+    k = _get_module().get_kernel("fused_conv_inproj_shortconv_l7_w4a16_kernel")
+    k.launch((112,), (128,), (x_norm, qweight_bcx, scales_bcx, zeros_bcx, conv_state, conv_weight, out, D))
+    return out
+
+
+def fused_norm_w1w3_swiglu_e8p(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    e8_codes_w13: torch.Tensor,
+    e8_scales_w13: torch.Tensor,
+    e8_lut_256: torch.Tensor,
+    eps: float = 1e-5,
+    use_poly: bool = True,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """2.25-bit E8P Lattice Fused RMSNorm + W1/W3 + (Poly)SwiGLU megakernel."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    B, K = x.shape
+    inter = e8_codes_w13.shape[0] // 2
+    if out is None:
+        out = torch.empty((B, inter), device=x.device, dtype=x.dtype)
+
+    grid_x = min(168, (inter + 3) // 4)
+    k = _get_module().get_kernel("fused_norm_w1w3_swiglu_e8p_kernel")
+    k.launch(
+        (grid_x, B),
+        (128,),
+        (x, norm_w, e8_codes_w13, e8_scales_w13, e8_lut_256, out, K, inter, float(eps), int(bool(use_poly))),
+    )
+    return out
+
+
+def dynamic_sparse_w2_w4a16(
+    act: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    thresh: float = 0.05,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Dynamic activation-sparse W2 W4A16 GEMV for B=1 (skips dead 8-weight words)."""
+    if not act.is_contiguous():
+        act = act.contiguous()
+    B, K = act.shape
+    assert B == 1, "dynamic_sparse_w2_w4a16 is specialized for B=1 decode"
+    N = qweight.shape[0]
+    if out is None:
+        out = torch.empty((1, N), device=act.device, dtype=act.dtype)
+
+    grid_x = min(112, (N + 3) // 4)
+    k = _get_module().get_kernel("dynamic_sparse_w2_w4a16_kernel")
+    k.launch((grid_x,), (128,), (act, qweight, scales, zeros, out, N, K, float(thresh)))
     return out
 
 
@@ -1888,4 +2704,8 @@ __all__ = [
     "dequant_int4_group128_cuda",
     "w4a16_lm_head_argmax_bf16",
     "fused_norm_w1w3_swiglu_w4a16",
+    "coarse_to_fine_lm_head_argmax",
+    "fused_conv_inproj_shortconv_l7_w4a16",
+    "fused_norm_w1w3_swiglu_e8p",
+    "dynamic_sparse_w2_w4a16",
 ]

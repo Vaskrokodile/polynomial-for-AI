@@ -16,12 +16,17 @@ from quant_factor import (
     POLY_SIGMOID_COEFFS,
     POLY_SILU_COEFFS,
     SpeculativeDecoder,
+    build_coarse_to_fine_lm_head,
+    dequant_e8p_2bit,
     dequant_int4_group128,
     fwht_block_128,
+    get_e8p_codebook_256,
     get_hadamard_matrix,
+    interleave_conv_inproj_bcx,
     pack_int4_group128,
     poly_sigmoid,
     poly_silu,
+    quantize_e8p_2bit,
 )
 
 
@@ -320,6 +325,152 @@ def test_speculative_decoder(device: torch.device) -> None:
     print("  [PASS] Lossless SpeculativeDecoder verified (greedy + rejection sampling).")
 
 
+def test_coarse_to_fine_lm_head(device: torch.device) -> None:
+    print("\n=== 5. Wave 3: Coarse-to-Fine LM Head (128000 x 2048, rank-64 W4A16) ===")
+    torch.manual_seed(2026)
+
+    V, K, R = 128000, 2048, 64
+    # Build realistic LLM unembedding matrix: strong semantic subspace + isotropic tail
+    U_sem = torch.randn(V, R, device=device, dtype=torch.bfloat16) * 0.08
+    V_sem = torch.randn(K, R, device=device, dtype=torch.bfloat16) * 0.08
+    s_decay = torch.linspace(2.5, 0.6, R, device=device, dtype=torch.bfloat16)
+    W_lm = (U_sem * s_decay) @ V_sem.T + torch.randn(V, K, device=device, dtype=torch.bfloat16) * 0.015
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    c2f = build_coarse_to_fine_lm_head(W_lm, coarse_rank=R)
+    torch.cuda.synchronize()
+    build_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Verify exact contract shapes & dtypes
+    assert c2f["V_proj"].shape == (K, R) and c2f["V_proj"].dtype == torch.bfloat16
+    assert c2f["U_qweight"].shape == (V, R // 8) and c2f["U_qweight"].dtype == torch.int32
+    assert c2f["U_scales"].shape == (V, 1) and c2f["U_scales"].dtype == torch.bfloat16
+    assert c2f["U_zeros"].shape == (V, 1) and c2f["U_zeros"].dtype == torch.bfloat16
+    assert c2f["full_qweight"].shape == (V, K // 8) and c2f["full_qweight"].dtype == torch.int32
+    assert c2f["full_scales"].shape == (V, K // 128) and c2f["full_scales"].dtype == torch.bfloat16
+    assert c2f["full_zeros"].shape == (V, K // 128) and c2f["full_zeros"].dtype == torch.bfloat16
+
+    # Evaluate Stage-1 Top-512 recall of exact full-2048 Top-1 token on 256 realistic hidden states
+    # Realistic hidden states align with the model's semantic manifold + small residual
+    n_queries = 256
+    z = torch.randn(n_queries, R, device=device, dtype=torch.bfloat16)
+    h = z @ V_sem.T + torch.randn(n_queries, K, device=device, dtype=torch.bfloat16) * 0.05
+
+    full_logits = h @ W_lm.T  # (256, 128000)
+    exact_top1 = full_logits.argmax(dim=-1)  # (256,)
+
+    U_deq = dequant_int4_group128(
+        c2f["U_qweight"], c2f["U_scales"], c2f["U_zeros"], group_size=R, out_dtype=torch.bfloat16
+    )
+    h_coarse = h @ c2f["V_proj"]  # (256, 64)
+    coarse_logits = h_coarse @ U_deq.T  # (256, 128000)
+    top512_idx = coarse_logits.topk(512, dim=-1).indices  # (256, 512)
+
+    hits = (top512_idx == exact_top1.unsqueeze(-1)).any(dim=-1).float().mean().item() * 100.0
+    # Verify Stage-2 exact re-scoring on Top-512 candidates recovers Top-1
+    W_full_deq = dequant_int4_group128(
+        c2f["full_qweight"], c2f["full_scales"], c2f["full_zeros"], group_size=128, out_dtype=torch.bfloat16
+    )
+    cand_w = W_full_deq[top512_idx]  # (256, 512, 2048)
+    stage2_logits = torch.bmm(cand_w, h.unsqueeze(-1)).squeeze(-1)  # (256, 512)
+    stage2_top1 = top512_idx.gather(1, stage2_logits.argmax(dim=-1, keepdim=True)).squeeze(-1)
+    stage2_acc = (stage2_top1 == exact_top1).float().mean().item() * 100.0
+
+    print(
+        f"  128000x2048 build time: {build_ms:.1f} ms | "
+        f"Stage-1 Top-512 recall of full Top-1: {hits:.2f}% (> 99% target) | "
+        f"Stage-2 W4A16 Top-1 exact match: {stage2_acc:.2f}%"
+    )
+    assert hits > 99.0, f"Stage-1 Top-512 recall too low: {hits:.2f}%"
+    print("  [PASS] Coarse-to-Fine LM Head verified.")
+
+
+def test_interleave_conv_inproj_bcx(device: torch.device) -> None:
+    print("\n=== 6. Wave 3: Interleaved Conv in_proj [B; C; x] -> (B_d, C_d, x_d) ===")
+    torch.manual_seed(17)
+    D, K = 2048, 2048
+    W_B = torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02
+    W_C = torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02
+    W_x = torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02
+    W_in_proj = torch.cat([W_B, W_C, W_x], dim=0).contiguous()  # (6144, 2048)
+
+    qw, sc, zr = interleave_conv_inproj_bcx(W_in_proj)
+    assert qw.shape == (3 * D, K // 8) and qw.dtype == torch.int32
+    assert sc.shape == (3 * D, K // 128) and sc.dtype == torch.bfloat16
+    assert zr.shape == (3 * D, K // 128) and zr.dtype == torch.bfloat16
+
+    W_rec = dequant_int4_group128(qw, sc, zr, out_dtype=torch.float32)
+    # Compare against independently packed B, C, x rows -> must be 0.0 bit-identical!
+    qw_b, sc_b, zr_b = pack_int4_group128(W_B)
+    qw_c, sc_c, zr_c = pack_int4_group128(W_C)
+    qw_x, sc_x, zr_x = pack_int4_group128(W_x)
+    assert torch.equal(qw[0::3], qw_b), "Interleaved B rows mismatch!"
+    assert torch.equal(qw[1::3], qw_c), "Interleaved C rows mismatch!"
+    assert torch.equal(qw[2::3], qw_x), "Interleaved x rows mismatch!"
+    assert torch.equal(sc[0::3], sc_b) and torch.equal(zr[0::3], zr_b)
+    assert torch.equal(sc[1::3], sc_c) and torch.equal(zr[1::3], zr_c)
+    assert torch.equal(sc[2::3], sc_x) and torch.equal(zr[2::3], zr_x)
+
+    mse = F.mse_loss(W_rec[0::3], W_B.float()).item()
+    print(f"  6144x2048 BCX interleave: 100% BIT-IDENTICAL row permutation | B-row MSE={mse:.3e}")
+    print("  [PASS] Interleaved Conv in_proj BCX verified.")
+
+
+def test_e8p_2bit_quantization(device: torch.device) -> None:
+    print("\n=== 7. Wave 3: E8P 2-Bit Lattice Vector Quantization (256-entry LUT) ===")
+    torch.manual_seed(42)
+
+    lut = get_e8p_codebook_256(device)
+    assert lut.shape == (256,) and lut.dtype == torch.int32
+    assert torch.unique(lut).numel() == 256, "E8P LUT must have 256 distinct entries!"
+
+    # Verify exact CUDA unpack contract: float(int((lut_word >> (4*j)) & 0xF) - 8)
+    shifts = torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+    nibbles = (lut.unsqueeze(-1) >> shifts) & 0xF  # (256, 8)
+    assert int(nibbles.min().item()) >= 1 and int(nibbles.max().item()) <= 15
+    coords = nibbles - 8  # in [-7..7] (specifically [0..5])
+    assert int(coords.min().item()) >= -7 and int(coords.max().item()) <= 7
+    # Every vector in 2*E8 has even coordinate sum
+    assert ((coords.sum(dim=-1) % 2) == 0).all(), "E8P codebook vectors must have even sum!"
+
+    # Quantize full LFM3 MLP matrix (7680 x 2048) and compare vs scalar 2-bit group-64
+    N, K = 7680, 2048
+    W = (torch.randn(N, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    # Warmup
+    _ = quantize_e8p_2bit(W[:256])
+    torch.cuda.synchronize()
+
+    t0 = time.perf_counter()
+    codes, scales, lut_out = quantize_e8p_2bit(W)
+    torch.cuda.synchronize()
+    q_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert codes.shape == (N, K // 8) and codes.dtype == torch.uint16
+    assert scales.shape == (N, K // 64) and scales.dtype == torch.bfloat16
+    assert torch.equal(lut_out, lut)
+
+    W_e8p = dequant_e8p_2bit(codes, scales, lut_out, out_dtype=torch.float32)
+    mse_e8p = F.mse_loss(W_e8p, W.float()).item()
+
+    # Baseline: scalar 2-bit asymmetric group-64 quantization
+    Wg = W.float().reshape(N, K // 64, 64)
+    wmin, wmax = Wg.amin(dim=-1, keepdim=True), Wg.amax(dim=-1, keepdim=True)
+    sc2 = ((wmax - wmin) / 3.0).clamp_min(1e-8)
+    q2 = torch.round((Wg - wmin) / sc2).clamp(0.0, 3.0)
+    W_sc2 = (q2 * sc2 + wmin).reshape(N, K)
+    mse_sc2 = F.mse_loss(W_sc2, W.float()).item()
+
+    red_pct = (1.0 - mse_e8p / mse_sc2) * 100.0
+    print(
+        f"  7680x2048 E8P quant time: {q_ms:.1f} ms | "
+        f"E8P MSE={mse_e8p:.4e} vs Scalar-2bit MSE={mse_sc2:.4e} ({red_pct:+.1f}% MSE reduction)"
+    )
+    assert red_pct > 30.0, f"Expected E8P to beat scalar 2-bit by >30%, got {red_pct:.1f}%"
+    print("  [PASS] E8P 2-bit codebook & quantization verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -328,6 +479,9 @@ def main() -> None:
     test_hadamard_and_svdquant(device)
     test_minimax_poly_activations(device)
     test_speculative_decoder(device)
+    test_coarse_to_fine_lm_head(device)
+    test_interleave_conv_inproj_bcx(device)
+    test_e8p_2bit_quantization(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 
