@@ -19,6 +19,7 @@ from quant_factor import (
     SpeculativeDecoder,
     build_coarse_to_fine_lm_head,
     calibrate_per_layer_gate_thresholds,
+    dequant_bitplane_w1_lop3,
     dequant_e8p_2bit,
     dequant_int4_group128,
     dequant_w3_splitplane_g64,
@@ -28,6 +29,7 @@ from quant_factor import (
     get_hadamard_matrix,
     interleave_conv_inproj_bcx,
     pack_bitplane_w1_int4,
+    pack_bitplane_w1_lop3,
     pack_fused_qkv_int4,
     pack_int4_group128,
     pack_w2_t_w3_splitplane_g64,
@@ -807,6 +809,66 @@ def test_exp2_w3_splitplane_and_hot_neuron_permute(device: torch.device) -> None
     print("  [PASS] Exp 2/3 W3 split-plane (g64) & hot-neuron permutation verified.")
 
 
+def test_exp4_bitplane_w1_lop3(device: torch.device) -> None:
+    print("\n=== 12. Exp 4: Sequential BitPlane-Sliced W1 for LOP3 + FP16x2 ===")
+    assert "pack_bitplane_w1_lop3" in quant_factor.__all__
+    assert "dequant_bitplane_w1_lop3" in quant_factor.__all__
+
+    torch.manual_seed(404)
+    R, K = 7680, 2048
+    W1 = (torch.randn(R, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    # Warmup
+    _ = pack_bitplane_w1_lop3(W1[:256])
+    torch.cuda.synchronize()
+
+    iters = 10
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        w1_hi, w1_lo, sc, zr = pack_bitplane_w1_lop3(W1)
+    torch.cuda.synchronize()
+    pack_ms = ((time.perf_counter() - t0) / iters) * 1000.0
+
+    assert w1_hi.shape == (R, K // 16) and w1_hi.dtype == torch.int32
+    assert w1_lo.shape == (R, K // 16) and w1_lo.dtype == torch.int32
+    assert sc.shape == (R, K // 128) and sc.dtype == torch.bfloat16
+    assert zr.shape == (R, K // 128) and zr.dtype == torch.bfloat16
+    plane_mb = w1_hi.numel() * 4 / (1000 * 1000)
+
+    # Sequential 2-bit unpack check: elem k at bits 2*k .. 2*k+1
+    shifts_2 = torch.arange(0, 32, 2, device=device, dtype=torch.int32)
+    q_hi = ((w1_hi.unsqueeze(-1) >> shifts_2) & 0x3).reshape(R, K)
+    q_lo = ((w1_lo.unsqueeze(-1) >> shifts_2) & 0x3).reshape(R, K)
+    q4_rebuilt = 4 * q_hi + q_lo
+
+    # Exact bit-identity vs pack_int4_group128
+    qw4_ref, sc_ref, zr_ref = pack_int4_group128(W1)
+    assert torch.equal(sc, sc_ref) and torch.equal(zr, zr_ref)
+    shifts_4 = torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+    q4_ref = ((qw4_ref.unsqueeze(-1) >> shifts_4) & 0xF).reshape(R, K)
+
+    q_max_abs = (q4_rebuilt - q4_ref).abs().max().item()
+    assert q_max_abs == 0, f"4*q_hi + q_lo != q4! max_abs={q_max_abs}"
+
+    # Exact dequant equivalence vs dequant_int4_group128 (FP32 and BF16)
+    w_lop3_f32 = dequant_bitplane_w1_lop3(w1_hi, w1_lo, sc, zr, out_dtype=torch.float32)
+    w_ref_f32 = dequant_int4_group128(qw4_ref, sc_ref, zr_ref, out_dtype=torch.float32)
+    f32_max_abs = (w_lop3_f32 - w_ref_f32).abs().max().item()
+    assert f32_max_abs == 0.0, f"FP32 dequant mismatch: {f32_max_abs}"
+
+    w_lop3_bf16 = dequant_bitplane_w1_lop3(w1_hi, w1_lo, sc, zr, out_dtype=torch.bfloat16)
+    w_ref_bf16 = dequant_int4_group128(qw4_ref, sc_ref, zr_ref, out_dtype=torch.bfloat16)
+    bf16_max_abs = (w_lop3_bf16.float() - w_ref_bf16.float()).abs().max().item()
+    assert bf16_max_abs == 0.0, f"BF16 dequant mismatch: {bf16_max_abs}"
+
+    print(
+        f"  7680x2048 LOP3 BitPlane W1 pack time: {pack_ms:.2f} ms | plane size={plane_mb:.2f} MB each\n"
+        f"  4*q_hi+q_lo vs q4 max_abs={q_max_abs:.1f} | "
+        f"dequant vs dequant_int4_group128: FP32={f32_max_abs:.1e}, BF16={bf16_max_abs:.1e}"
+    )
+    print("  [PASS] Exp 4 sequential BitPlane W1 (LOP3 + FP16x2) verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -822,6 +884,7 @@ def main() -> None:
     test_wave5_fused_qkv_and_layer_skip(device)
     test_wave6_bitplane_w1_and_gate_calibration(device)
     test_exp2_w3_splitplane_and_hot_neuron_permute(device)
+    test_exp4_bitplane_w1_lop3(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

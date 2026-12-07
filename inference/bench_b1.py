@@ -207,11 +207,11 @@ def print_honest_b1_leaderboard(
             f"{alien.get('alien_v7_w3_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Exp 3: alien_v7_w3_full_cached (W3)",
-            alien["alien_v7_w3_full_cached"]["decode_tok_s"],
-            alien["alien_v7_w3_full_cached"]["tpot_ms"],
-            alien["alien_v7_w3_full_cached"]["peak_vram_mb"],
-            f"{alien.get('alien_v7_w3_full_cached_fidelity', {}).get('cosine_similarity', 0):.4f}",
+            "Exp 4: alien_v8_bitplane_lop3 (24L)",
+            alien["alien_v8_bitplane_lop3"]["decode_tok_s"],
+            alien["alien_v8_bitplane_lop3"]["tpot_ms"],
+            alien["alien_v8_bitplane_lop3"]["peak_vram_mb"],
+            f"{alien.get('alien_v8_bitplane_lop3_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
             "Wave 6B: alien_v6_w4a8_spec (Code)",
@@ -372,34 +372,35 @@ def main() -> None:
     clear_cuda()
 
     # ------------------------------------------------------------------
-    # 5. Experiment 3 Mode E: alien_v7_w3_full_cached (W3A16 Cascaded + Hot-Neuron Perm + W3 Projs + U=16)
+    # 5. Experiment 4 Mode E: alien_v8_bitplane_lop3 (All 24L BitPlane-LOP3 2-bit Scout + Refine + W3 + U=16)
     # ------------------------------------------------------------------
-    print("\n=== Experiment 3 Mode 5: alien_v7_w3_full_cached (W3A16 Cascaded + Hot-Neuron L2 Perm + W3 Projs) ===")
-    eng_w3f = PolyInferEngine(
+    print("\n=== Experiment 4 Mode 5: alien_v8_bitplane_lop3 (All 24L 2-bit MSB Scout + LSB Refine + U=16) ===")
+    eng_v8 = PolyInferEngine(
         model_path=MODEL_ID,
-        mode="alien_v7_w3_full_cached",
+        mode="alien_v8_bitplane_lop3",
         max_batch=8,
         max_seq_len=1024,
         graph_batch_sizes=(1,),
         use_hadamard_w4a16=False,
         cascaded_gate_thresh=args.gate_thresh,
+        outer_gate_thresh=0.06,
         coarse_lm_rank=args.coarse_rank,
     )
     if ref is not None:
-        results["alien_v7_w3_full_cached_fidelity"] = check_b1_fidelity(eng_w3f, ref, "alien_v7_w3_full_cached")
-    results["alien_v7_w3_full_cached"] = bench_b1_mode(
-        eng_w3f, input_ids_1, DECODE_TOKENS, label="alien_v7_w3_full_cached"
+        results["alien_v8_bitplane_lop3_fidelity"] = check_b1_fidelity(eng_v8, ref, "alien_v8_bitplane_lop3")
+    results["alien_v8_bitplane_lop3"] = bench_b1_mode(
+        eng_v8, input_ids_1, DECODE_TOKENS, label="alien_v8_bitplane_lop3"
     )
     try:
         from transformers import AutoTokenizer
-        tok_w3f = AutoTokenizer.from_pretrained(str(eng_w3f.model_dir), trust_remote_code=True)
-        w3f_out, _ = eng_w3f.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
-        w3f_txt = tok_w3f.decode(w3f_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
-        print(f"  [alien_v7_w3_full_cached 20-tok sample]: {w3f_txt!r}")
-        results["alien_v7_w3_full_cached_sample_20tok"] = w3f_txt
+        tok_v8 = AutoTokenizer.from_pretrained(str(eng_v8.model_dir), trust_remote_code=True)
+        v8_out, _ = eng_v8.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
+        v8_txt = tok_v8.decode(v8_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
+        print(f"  [alien_v8_bitplane_lop3 20-tok sample]: {v8_txt!r}")
+        results["alien_v8_bitplane_lop3_sample_20tok"] = v8_txt
     except Exception:
         pass
-    del eng_w3f
+    del eng_v8
     clear_cuda()
 
     # ------------------------------------------------------------------

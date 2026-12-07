@@ -1839,6 +1839,110 @@ def permute_mlp_hot_neurons(
     return w1_p, w3_p, w2_p, perm
 
 
+# =============================================================================
+# 10. Experiment 4: Sequential BitPlane-Sliced W1 for LOP3 + FP16x2
+# =============================================================================
+
+
+def _pack_2bit_sequential(v: torch.Tensor) -> torch.Tensor:
+    """Pack 2-bit unsigned tensor `v (R, K)` in `{0, 1, 2, 3}` sequentially:
+    16 consecutive 2-bit elements per int32 (`elem k` at bits `2*k .. 2*k+1`).
+    """
+    R, K = v.shape
+    v16 = v.reshape(R, K // 16, 16)
+    return (
+        v16[..., 0]
+        | (v16[..., 1] << 2)
+        | (v16[..., 2] << 4)
+        | (v16[..., 3] << 6)
+        | (v16[..., 4] << 8)
+        | (v16[..., 5] << 10)
+        | (v16[..., 6] << 12)
+        | (v16[..., 7] << 14)
+        | (v16[..., 8] << 16)
+        | (v16[..., 9] << 18)
+        | (v16[..., 10] << 20)
+        | (v16[..., 11] << 22)
+        | (v16[..., 12] << 24)
+        | (v16[..., 13] << 26)
+        | (v16[..., 14] << 28)
+        | (v16[..., 15] << 30)
+    ).contiguous()
+
+
+@torch.no_grad()
+def pack_bitplane_w1_lop3(
+    weight: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack `W1 (R, K)` into sequential 2-bit MSB + 2-bit LSB planes for `LOP3 + FP16x2`
+    (zero shared-memory permutation required).
+
+    Uses the exact same per-group-128 asymmetric 4-bit quantization as `pack_int4_group128`:
+      - `q_hi = (q4 >> 2) & 3` -> `w1_hi: int32 (R, K // 16)` (16 consecutive 2-bit elems/uint32)
+      - `q_lo = q4 & 3`        -> `w1_lo: int32 (R, K // 16)` (16 consecutive 2-bit elems/uint32)
+      - `scales: bfloat16 (R, K // group_size)`
+      - `zeros:  bfloat16 (R, K // group_size)`
+    Guarantees `4 * q_hi + q_lo == q4` bit-exact (`max_abs = 0.0`).
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    R, K = weight.shape
+    if group_size % 16 != 0:
+        raise ValueError(f"group_size must be a multiple of 16, got {group_size}")
+    if K % group_size != 0:
+        raise ValueError(f"in_features ({K}) must be divisible by group_size ({group_size})")
+
+    n_groups = K // group_size
+    w_f32 = weight.detach().to(torch.float32).reshape(R, n_groups, group_size)
+
+    w_min = w_f32.amin(dim=-1)
+    w_max = w_f32.amax(dim=-1)
+    span = w_max - w_min
+
+    is_const = span < 1e-8
+    scale_f32 = torch.where(is_const, w_min.abs().clamp_min(1e-6), span / 15.0)
+    zero_f32 = -w_min / scale_f32
+
+    scales = scale_f32.to(torch.bfloat16).contiguous()
+    zeros = zero_f32.to(torch.bfloat16).contiguous()
+
+    inv_scale = 1.0 / scales.float().unsqueeze(-1)
+    zero_b = zeros.float().unsqueeze(-1)
+    q4 = torch.round(w_f32 * inv_scale + zero_b).clamp_(0.0, 15.0).to(torch.int32).reshape(R, K)
+
+    w1_hi = _pack_2bit_sequential((q4 >> 2) & 3)
+    w1_lo = _pack_2bit_sequential(q4 & 3)
+    return w1_hi, w1_lo, scales, zeros
+
+
+@torch.no_grad()
+def dequant_bitplane_w1_lop3(
+    w1_hi: torch.Tensor,
+    w1_lo: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Reference dequantizer for `pack_bitplane_w1_lop3` (bit-exact with `dequant_int4_group128`)."""
+    R, n_words = w1_hi.shape
+    K = n_words * 16
+    n_groups = K // group_size
+    dev = w1_hi.device
+
+    shifts = torch.arange(0, 32, 2, device=dev, dtype=torch.int32)
+    q_hi = ((w1_hi.unsqueeze(-1) >> shifts) & 0x3).reshape(R, K)
+    q_lo = ((w1_lo.unsqueeze(-1) >> shifts) & 0x3).reshape(R, K)
+    q4 = (q_hi << 2) | q_lo
+
+    w = (
+        q4.reshape(R, n_groups, group_size).to(torch.float32)
+        - zeros.to(torch.float32).unsqueeze(-1)
+    ) * scales.to(torch.float32).unsqueeze(-1)
+    return w.reshape(R, K).to(out_dtype)
+
+
 __all__ = [
     "GROUP_SIZE",
     "DEFAULT_SVD_SENSITIVE_NAMES",
@@ -1874,4 +1978,6 @@ __all__ = [
     "dequant_w3_splitplane_g64",
     "pack_w2_t_w3_splitplane_g64",
     "permute_mlp_hot_neurons",
+    "pack_bitplane_w1_lop3",
+    "dequant_bitplane_w1_lop3",
 ]
