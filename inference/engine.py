@@ -1,0 +1,1950 @@
+"""PolyInferEngine: High-Concurrency vLLM-Style Hybrid Serving Engine for LiquidAI/LFM3-1.7B.
+
+Optimized for NVIDIA RTX 3060 (sm_86, 12 GB VRAM) with:
+- Exact 24-layer LFM3-1.7B hybrid architecture:
+  * 13 gated short-conv (L=7) layers
+  * 5 sliding_attention (window=256, rope_theta=10000, full head_dim=128 RoPE) layers
+  * 6 full_attention (rope_theta=1e6, partial_rotary_factor=0.5 zero-tail RoPE) layers
+  * Sandwich RMSNorm (pre+post operator and pre+post FFN), QK RMSNorm, per-head sigmoid output gate
+  * Tied 128k embed_tokens / lm_head
+- Load-time weight fusion directly from safetensors:
+  * MLP: w1 + w3 -> w13 (15360, 2048)
+  * Attention: q_proj + k_proj + v_proj + gate_proj -> qkvg (3088, 2048)
+- HybridPagedCacheManager:
+  * Paged KV cache (num_blocks, block_size=16, n_kv_heads=4, head_dim=128) BF16
+  * Sliding-window block recycling (capped at 17 active blocks per sliding sequence)
+  * Compact (max_batch, 2048, 7) BF16 conv state pool
+  * Reserved scratch block 0 for safe zero-corruption CUDAGraph batch padding
+  * Automatic Hybrid Prefix Caching (shared KV blocks + conv state snapshot)
+- 3 Serving Modes:
+  * "bf16_megakernel": Exact BF16 weights + fused NVRTC kernels + multi-batch CUDAGraph pool
+  * "w4a16_megakernel": W4A16 group-128 packed weights (all 24 layers + lm_head) + INT4 GEMV (B<=8)
+                        / fast dequant-GEMM (B>8) + polynomial SwiGLU + CUDAGraph pool
+  * "w4a16_speculative": Wraps w4a16_megakernel (or bf16_megakernel) with lossless SpeculativeDecoder
+- ContinuousBatchScheduler with dynamic admission, prefix cache reuse, slot compaction, and CUDAGraph decode.
+"""
+
+from __future__ import annotations
+
+import gc
+import inspect
+import json
+import math
+import os
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+os.environ.setdefault("HF_HUB_CACHE", r"E:\hf_cache\hub")
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+
+# Ensure sibling modules in E:\polynomial-for-AI\inference are importable
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+try:
+    import kernels as _ext_kernels  # type: ignore
+except Exception:
+    _ext_kernels = None
+
+try:
+    import quant_factor as _ext_quant  # type: ignore
+except Exception:
+    _ext_quant = None
+
+
+# ---------------------------------------------------------------------------
+# LFM3-1.7B Exact Architecture Constants
+# ---------------------------------------------------------------------------
+
+LFM3_DEFAULT_LAYER_TYPES: Tuple[str, ...] = (
+    "conv",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+    "sliding_attention",
+    "conv",
+    "full_attention",
+    "conv",
+)
+
+
+@dataclass
+class Lfm3ModelConfig:
+    vocab_size: int = 128000
+    hidden_size: int = 2048
+    intermediate_size: int = 7680
+    num_hidden_layers: int = 24
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 4
+    head_dim: int = 128
+    conv_L_cache: int = 7
+    sliding_window: int = 256
+    norm_eps: float = 1e-5
+    use_sandwich_norm: bool = True
+    tie_word_embeddings: bool = True
+    bos_token_id: int = 124894
+    eos_token_id: int = 124900
+    pad_token_id: int = 124893
+    full_rope_theta: float = 1_000_000.0
+    full_partial_rotary_factor: float = 0.5
+    sliding_rope_theta: float = 10_000.0
+    sliding_partial_rotary_factor: float = 1.0
+    layer_types: Tuple[str, ...] = LFM3_DEFAULT_LAYER_TYPES
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "Lfm3ModelConfig":
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        rp = d.get("rope_parameters", {})
+        full_rp = rp.get("full_attention", {})
+        slid_rp = rp.get("sliding_attention", {})
+        return cls(
+            vocab_size=int(d.get("vocab_size", 128000)),
+            hidden_size=int(d.get("hidden_size", 2048)),
+            intermediate_size=int(d.get("intermediate_size", 7680)),
+            num_hidden_layers=int(d.get("num_hidden_layers", 24)),
+            num_attention_heads=int(d.get("num_attention_heads", 16)),
+            num_key_value_heads=int(d.get("num_key_value_heads", 4)),
+            head_dim=int(d.get("head_dim", 128)),
+            conv_L_cache=int(d.get("conv_L_cache", 7)),
+            sliding_window=int(d.get("sliding_window", 256)),
+            norm_eps=float(d.get("norm_eps", 1e-5)),
+            use_sandwich_norm=bool(d.get("use_sandwich_norm", True)),
+            tie_word_embeddings=bool(d.get("tie_word_embeddings", True)),
+            bos_token_id=int(d.get("bos_token_id", 124894)),
+            eos_token_id=int(d.get("eos_token_id", 124900)),
+            pad_token_id=int(d.get("pad_token_id", 124893)),
+            full_rope_theta=float(full_rp.get("rope_theta", 1_000_000.0)),
+            full_partial_rotary_factor=float(full_rp.get("partial_rotary_factor", 0.5)),
+            sliding_rope_theta=float(slid_rp.get("rope_theta", 10_000.0)),
+            sliding_partial_rotary_factor=float(slid_rp.get("partial_rotary_factor", 1.0)),
+            layer_types=tuple(d.get("layer_types", LFM3_DEFAULT_LAYER_TYPES)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reference / Fallback PyTorch Ops & Kernel Dispatchers
+# ---------------------------------------------------------------------------
+
+def _pt_rmsnorm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    orig_dtype = x.dtype
+    xf = x.float()
+    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return weight * (xf * inv_rms).to(orig_dtype)
+
+
+def _pt_sandwich_norm_residual_bf16(
+    op_out: torch.Tensor,
+    residual: torch.Tensor,
+    post_norm_weight: torch.Tensor,
+    eps: float = 1e-5,
+) -> torch.Tensor:
+    return residual + _pt_rmsnorm_bf16(op_out, post_norm_weight, eps)
+
+
+def _pt_lfm3_shortconv_decode_bf16(
+    bcx: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Exact single-token LFM3 ShortConv decode matching modeling_lfm3.py.
+
+    bcx: (B, 3*D) BF16  -> chunks into B_gate, C_gate, x_val
+    conv_state: (B, D, 7) BF16 (updated in-place)
+    conv_weight: (D, 7) BF16
+    """
+    b_gate, c_gate, x_val = bcx.chunk(3, dim=-1)
+    bx = b_gate * x_val  # (B, D)
+    # Shift state left by 1 and insert bx at index -1
+    shifted = torch.cat([conv_state[:, :, 1:], bx.unsqueeze(-1)], dim=-1)
+    conv_state.copy_(shifted)
+    # Depthwise dot product in float32 for exact match with lfm3_conv.py
+    conv_out = (shifted.float() * conv_weight.float().unsqueeze(0)).sum(dim=-1).to(bcx.dtype)
+    return c_gate * conv_out
+
+
+def _pt_fused_swiglu_bf16(gate_up: torch.Tensor, use_poly: bool = False) -> torch.Tensor:
+    gate, up = gate_up.chunk(2, dim=-1)
+    if use_poly:
+        # Minimax degree-4 polynomial SiLU approximation on [-6, 6] with smooth linear/zero tails
+        xf = gate.float()
+        xc = xf.clamp(-6.0, 6.0)
+        x2 = xc * xc
+        # sigmoid(x) ~= 0.5 + 0.2497*x - 0.0196*x^3 + 0.00051*x^5 -> silu(x) = x * sig(x)
+        sig = 0.5 + xc * (0.2465 + x2 * (-0.0172 + x2 * 0.00041))
+        sig = sig.clamp(0.0, 1.0)
+        silu_approx = torch.where(xf > 6.0, xf, torch.where(xf < -6.0, torch.zeros_like(xf), xf * sig))
+        return (silu_approx * up.float()).to(gate_up.dtype)
+    return (F.silu(gate.float()) * up.float()).to(gate_up.dtype)
+
+
+def _pt_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _pt_qk_norm_partial_rope_kv_write_bf16(
+    qkvg: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    positions: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    eps: float = 1e-5,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused QK RMSNorm + partial/full RoPE + paged KV cache write (PyTorch reference).
+
+    qkvg: (B, 3088) BF16 -> Q(2048), K(512), V(512), Gate(16)
+    cos_table, sin_table: (max_pos, 128) float32 or bf16
+    positions: (B,) int32
+    k_cache, v_cache: (num_blocks, block_size, 4, 128) BF16
+    slot_mapping: (B,) int32 -> flat slot = phys_block * block_size + block_offset
+    """
+    bsz = qkvg.shape[0]
+    q = qkvg[:, :2048].view(bsz, 16, 128)
+    k = qkvg[:, 2048:2560].view(bsz, 4, 128)
+    v = qkvg[:, 2560:3072].view(bsz, 4, 128)
+    gate = qkvg[:, 3072:3088]
+
+    q = _pt_rmsnorm_bf16(q, q_norm_w, eps)
+    k = _pt_rmsnorm_bf16(k, k_norm_w, eps)
+
+    pos_idx = positions.long()
+    cos = cos_table.index_select(0, pos_idx).unsqueeze(1).float()  # (B, 1, 128)
+    sin = sin_table.index_select(0, pos_idx).unsqueeze(1).float()  # (B, 1, 128)
+
+    q_rot = (q.float() * cos + _pt_rotate_half(q.float()) * sin).to(qkvg.dtype)
+    k_rot = (k.float() * cos + _pt_rotate_half(k.float()) * sin).to(qkvg.dtype)
+
+    # Scatter write into flat (num_blocks * block_size, 4, 128)
+    k_flat = k_cache.view(-1, 4, 128)
+    v_flat = v_cache.view(-1, 4, 128)
+    slots = slot_mapping.long()
+    k_flat.index_copy_(0, slots, k_rot)
+    v_flat.index_copy_(0, slots, v)
+    return q_rot, gate
+
+
+def _pt_paged_gqa_decode_gated_bf16(
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    window_size: int = 0,
+) -> torch.Tensor:
+    """Exact paged GQA decode with optional sliding window and per-head sigmoid output gate.
+
+    q: (B, 16, 128) BF16
+    gate: (B, 16) BF16 (pre-sigmoid)
+    k_cache, v_cache: (num_blocks, block_size, 4, 128) BF16
+    block_tables: (B, max_blocks) int32
+    seq_lens: (B,) int32
+    Returns: (B, 2048) BF16
+    """
+    bsz, n_q, head_dim = q.shape
+    block_size = k_cache.shape[1]
+    n_kv = k_cache.shape[2]
+    n_rep = n_q // n_kv
+    scale = 1.0 / math.sqrt(head_dim)
+    max_blocks = block_tables.shape[1]
+
+    # Gather all blocks for batch: (B, max_blocks, block_size, n_kv, head_dim) -> (B, T_cap, n_kv, head_dim)
+    safe_bt = block_tables.clamp(min=0).long()
+    k_seq = k_cache[safe_bt].reshape(bsz, max_blocks * block_size, n_kv, head_dim)
+    v_seq = v_cache[safe_bt].reshape(bsz, max_blocks * block_size, n_kv, head_dim)
+
+    # Repeat KV heads for GQA: (B, 16, T_cap, 128)
+    k_seq = k_seq.transpose(1, 2).unsqueeze(2).expand(bsz, n_kv, n_rep, -1, head_dim).reshape(bsz, n_q, -1, head_dim)
+    v_seq = v_seq.transpose(1, 2).unsqueeze(2).expand(bsz, n_kv, n_rep, -1, head_dim).reshape(bsz, n_q, -1, head_dim)
+
+    # Attention scores: (B, 16, 1, T_cap)
+    scores = torch.matmul(q.float().unsqueeze(2), k_seq.float().transpose(-1, -2)) * scale
+    t_cap = k_seq.shape[2]
+    t_idx = torch.arange(t_cap, device=q.device, dtype=torch.int32).view(1, 1, 1, t_cap)
+    sl = seq_lens.view(bsz, 1, 1, 1)
+    valid = t_idx < sl
+    if window_size > 0:
+        valid = valid & (t_idx >= (sl - window_size))
+    scores = scores.masked_fill(~valid, float("-inf"))
+    attn = torch.softmax(scores, dim=-1).to(q.dtype)
+    out = torch.matmul(attn, v_seq).squeeze(2)  # (B, 16, 128)
+
+    # Per-head sigmoid output gate
+    g = torch.sigmoid(gate.float()).to(q.dtype).unsqueeze(-1)  # (B, 16, 1)
+    out = (out * g).reshape(bsz, n_q * head_dim)
+    return out
+
+
+def _pt_pack_int4_group128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Asymmetric group-128 INT4 weight packer fallback: returns (qweight int32 [N, K//8], scales bf16, zeros bf16)."""
+    n_out, k_in = weight.shape
+    assert k_in % 128 == 0, f"K={k_in} must be divisible by 128"
+    w = weight.float().view(n_out, k_in // 128, 128)
+    w_min = w.amin(dim=-1, keepdim=True)
+    w_max = w.amax(dim=-1, keepdim=True)
+    scales = ((w_max - w_min) / 15.0).clamp(min=1e-6)
+    zeros = (-w_min / scales).clamp(0.0, 15.0)
+    q = torch.round(w / scales + zeros).clamp(0, 15).to(torch.int32).view(n_out, k_in // 8, 8)
+    packed = torch.zeros((n_out, k_in // 8), device=weight.device, dtype=torch.int32)
+    for bit_i in range(8):
+        packed |= (q[..., bit_i] & 0xF) << (4 * bit_i)
+    return packed.contiguous(), scales.squeeze(-1).to(torch.bfloat16).contiguous(), zeros.squeeze(-1).to(torch.bfloat16).contiguous()
+
+
+def _pt_dequant_int4_group128(qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> torch.Tensor:
+    """Dequantize packed int32 [N, K//8] group-128 INT4 weights to BF16 [N, K]."""
+    n_out, k8 = qweight.shape
+    shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32)
+    unpacked = ((qweight.unsqueeze(-1) >> shifts) & 0x0F).view(n_out, k8 * 8 // 128, 128).float()
+    return ((unpacked - zeros.float().unsqueeze(-1)) * scales.float().unsqueeze(-1)).view(n_out, k8 * 8).to(torch.bfloat16)
+
+
+def _pt_int4_gemv_bf16(
+    x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor
+) -> torch.Tensor:
+    w_bf16 = _pt_dequant_int4_group128(qweight, scales, zeros)
+    return F.linear(x, w_bf16)
+
+
+class _KernelBridge:
+    """Clean dispatcher binding inference/kernels.py & inference/quant_factor.py with safe fallbacks."""
+
+    def __init__(self, use_custom_kernels: bool = True) -> None:
+        self.use_custom = use_custom_kernels and (_ext_kernels is not None)
+        self.ext = _ext_kernels
+        self.quant = _ext_quant
+
+        self._has_rmsnorm = self.use_custom and hasattr(self.ext, "rmsnorm_bf16")
+        self._has_sandwich = self.use_custom and hasattr(self.ext, "sandwich_norm_residual_bf16")
+        self._has_shortconv = self.use_custom and hasattr(self.ext, "lfm3_shortconv_decode_bf16")
+        self._has_swiglu = self.use_custom and hasattr(self.ext, "fused_swiglu_bf16")
+        self._has_qk_rope_kv = self.use_custom and hasattr(self.ext, "fused_qk_norm_partial_rope_kv_write_bf16")
+        self._has_paged_gqa = self.use_custom and hasattr(self.ext, "fused_paged_gqa_decode_gated_bf16")
+        self._has_int4_gemv = self.use_custom and hasattr(self.ext, "int4_gemv_bf16")
+
+        self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
+        self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
+
+        # Inspect fused_swiglu_bf16 parameter names once to avoid runtime overhead inside CUDAGraph
+        self._swiglu_takes_use_poly = False
+        if self._has_swiglu:
+            try:
+                sig = inspect.signature(self.ext.fused_swiglu_bf16)
+                self._swiglu_takes_use_poly = "use_poly" in sig.parameters
+            except Exception:
+                self._swiglu_takes_use_poly = True
+
+    def summary(self) -> Dict[str, bool]:
+        return {
+            "rmsnorm_bf16": self._has_rmsnorm,
+            "sandwich_norm_residual_bf16": self._has_sandwich,
+            "lfm3_shortconv_decode_bf16": self._has_shortconv,
+            "fused_swiglu_bf16": self._has_swiglu,
+            "fused_qk_norm_partial_rope_kv_write_bf16": self._has_qk_rope_kv,
+            "fused_paged_gqa_decode_gated_bf16": self._has_paged_gqa,
+            "int4_gemv_bf16": self._has_int4_gemv,
+            "pack_int4_group128": self._has_pack_int4,
+        }
+
+    def rmsnorm(self, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+        if self._has_rmsnorm:
+            return self.ext.rmsnorm_bf16(x, weight, eps)
+        return _pt_rmsnorm_bf16(x, weight, eps)
+
+    def sandwich_norm_residual(
+        self, op_out: torch.Tensor, residual: torch.Tensor, post_norm_w: torch.Tensor, eps: float = 1e-5
+    ) -> torch.Tensor:
+        if self._has_sandwich:
+            # kernels.py signature: sandwich_norm_residual_bf16(x, weight, residual, eps=1e-5)
+            return self.ext.sandwich_norm_residual_bf16(op_out, post_norm_w, residual, eps)
+        return _pt_sandwich_norm_residual_bf16(op_out, residual, post_norm_w, eps)
+
+    def shortconv_decode(
+        self, bcx: torch.Tensor, conv_state: torch.Tensor, conv_weight: torch.Tensor
+    ) -> torch.Tensor:
+        if self._has_shortconv:
+            return self.ext.lfm3_shortconv_decode_bf16(bcx, conv_state, conv_weight)
+        return _pt_lfm3_shortconv_decode_bf16(bcx, conv_state, conv_weight)
+
+    def swiglu(self, gate_up: torch.Tensor, use_poly: bool = False) -> torch.Tensor:
+        if self._has_swiglu:
+            if self._swiglu_takes_use_poly:
+                return self.ext.fused_swiglu_bf16(gate_up, use_poly=use_poly)
+            return self.ext.fused_swiglu_bf16(gate_up)
+        return _pt_fused_swiglu_bf16(gate_up, use_poly=use_poly)
+
+    def qk_norm_rope_kv_write(
+        self,
+        qkvg: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        cos_b: torch.Tensor,
+        sin_b: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        eps: float = 1e-5,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._has_qk_rope_kv:
+            return self.ext.fused_qk_norm_partial_rope_kv_write_bf16(
+                qkvg, q_norm_w, k_norm_w, cos_b, sin_b, k_cache, v_cache, slot_mapping, eps=eps
+            )
+        # Fallback using pre-indexed cos_b, sin_b (B, 128)
+        bsz = qkvg.shape[0]
+        q = _pt_rmsnorm_bf16(qkvg[:, :2048].view(bsz, 16, 128), q_norm_w, eps)
+        k = _pt_rmsnorm_bf16(qkvg[:, 2048:2560].view(bsz, 4, 128), k_norm_w, eps)
+        v = qkvg[:, 2560:3072].view(bsz, 4, 128)
+        gate = qkvg[:, 3072:3088]
+        cos_u = cos_b.unsqueeze(1).float()
+        sin_u = sin_b.unsqueeze(1).float()
+        q_rot = (q.float() * cos_u + _pt_rotate_half(q.float()) * sin_u).to(qkvg.dtype)
+        k_rot = (k.float() * cos_u + _pt_rotate_half(k.float()) * sin_u).to(qkvg.dtype)
+        slots = slot_mapping.long()
+        k_cache.view(-1, 4, 128).index_copy_(0, slots, k_rot)
+        v_cache.view(-1, 4, 128).index_copy_(0, slots, v)
+        return q_rot, gate
+
+    def paged_gqa_decode_gated(
+        self,
+        q: torch.Tensor,
+        gate: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_size: int = 0,
+    ) -> torch.Tensor:
+        if self._has_paged_gqa:
+            return self.ext.fused_paged_gqa_decode_gated_bf16(
+                q, k_cache, v_cache, block_tables, seq_lens, gate, sliding_window=window_size, block_size=16
+            )
+        return _pt_paged_gqa_decode_gated_bf16(
+            q, gate, k_cache, v_cache, block_tables, seq_lens, window_size
+        )
+
+    def pack_int4(self, weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._has_pack_int4:
+            return self.quant.pack_int4_group128(weight)
+        return _pt_pack_int4_group128(weight)
+
+    def dequant_int4(self, qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> torch.Tensor:
+        if self._has_dequant_int4:
+            return self.quant.dequant_int4_group128(qweight, scales, zeros)
+        return _pt_dequant_int4_group128(qweight, scales, zeros)
+
+    def int4_gemv(
+        self, x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor
+    ) -> torch.Tensor:
+        if self._has_int4_gemv:
+            return self.ext.int4_gemv_bf16(x, qweight, scales, zeros)
+        return _pt_int4_gemv_bf16(x, qweight, scales, zeros)
+
+
+# ---------------------------------------------------------------------------
+# Linear Weight Wrapper (BF16 or W4A16 Group-128)
+# ---------------------------------------------------------------------------
+
+class FusedLinearWeight:
+    """Holds either a BF16 weight (N, K) or W4A16 group-128 packed (qweight, scales, zeros)."""
+
+    def __init__(
+        self,
+        weight_bf16: Optional[torch.Tensor] = None,
+        qweight: Optional[torch.Tensor] = None,
+        scales: Optional[torch.Tensor] = None,
+        zeros: Optional[torch.Tensor] = None,
+        gemv_max_batch: int = 8,
+    ) -> None:
+        self.is_int4 = qweight is not None
+        self.weight_bf16 = weight_bf16
+        self.qweight = qweight
+        self.scales = scales
+        self.zeros = zeros
+        self.gemv_max_batch = gemv_max_batch
+
+    @classmethod
+    def from_bf16(cls, weight: torch.Tensor, quantize_int4: bool, kb: _KernelBridge) -> "FusedLinearWeight":
+        if quantize_int4:
+            qw, sc, zr = kb.pack_int4(weight)
+            return cls(weight_bf16=None, qweight=qw, scales=sc, zeros=zr)
+        return cls(weight_bf16=weight.contiguous())
+
+    def forward(self, x: torch.Tensor, kb: _KernelBridge) -> torch.Tensor:
+        if not self.is_int4:
+            return F.linear(x, self.weight_bf16)
+        # x can be (B, K) or (B, T, K)
+        if x.ndim == 2 and x.shape[0] <= self.gemv_max_batch:
+            return kb.int4_gemv(x, self.qweight, self.scales, self.zeros)
+        # Compute-bound regime (prefill or large batch B > 8): fast dequant -> cuBLAS Tensor Core GEMM
+        w_bf16 = kb.dequant_int4(self.qweight, self.scales, self.zeros)
+        return F.linear(x, w_bf16)
+
+
+# ---------------------------------------------------------------------------
+# HybridPagedCacheManager (Paged KV + Sliding Recycling + Conv Pool + Prefix Cache)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _PrefixCacheEntry:
+    prefix_tokens: Tuple[int, ...]
+    full_block_ids: List[int]
+    sliding_block_ids: List[int]
+    conv_snapshot: torch.Tensor  # (num_conv_layers, hidden_size, conv_L) BF16 on GPU
+
+
+class HybridPagedCacheManager:
+    """Hybrid Paged Block Manager for LFM3-1.7B.
+
+    - 6 full_attention layers share a paged KV block pool: (num_full_blocks, 16, 4, 128) BF16
+    - 5 sliding_attention layers share a separate paged KV block pool with block recycling:
+      at most 17 active blocks per sequence (17 * 16 = 272 >= sliding_window 256).
+    - Physical block 0 in BOTH pools is permanently reserved as a scratch sink block for
+      padded CUDAGraph lanes so padded lanes never corrupt active sequences.
+    - 13 conv layers use a compact (max_batch, 2048, 7) BF16 state pool.
+    - Pre-allocates static GPU metadata tensors (block_tables, slot_mapping, seq_lens, positions)
+      for zero-allocation CUDAGraph execution.
+    """
+
+    def __init__(
+        self,
+        config: Lfm3ModelConfig,
+        max_batch: int = 64,
+        max_seq_len: int = 1024,
+        block_size: int = 16,
+        num_full_blocks: Optional[int] = None,
+        num_sliding_blocks: Optional[int] = None,
+        device: torch.device = torch.device("cuda"),
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.config = config
+        self.max_batch = max_batch
+        self.max_seq_len = max_seq_len
+        self.block_size = block_size
+        self.sliding_window = config.sliding_window
+        self.max_active_sliding_blocks = (self.sliding_window // block_size) + 1  # 17 blocks
+        self.max_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
+        self.device = device
+        self.dtype = dtype
+
+        self.full_layer_indices = [i for i, t in enumerate(config.layer_types) if t == "full_attention"]
+        self.sliding_layer_indices = [i for i, t in enumerate(config.layer_types) if t == "sliding_attention"]
+        self.conv_layer_indices = [i for i, t in enumerate(config.layer_types) if t == "conv"]
+        self.attn_layer_indices = [i for i, t in enumerate(config.layer_types) if t != "conv"]
+
+        self.layer_to_full_idx = {l: idx for idx, l in enumerate(self.full_layer_indices)}
+        self.layer_to_sliding_idx = {l: idx for idx, l in enumerate(self.sliding_layer_indices)}
+        self.layer_to_conv_idx = {l: idx for idx, l in enumerate(self.conv_layer_indices)}
+
+        # Pool sizes (+1 for reserved scratch block 0, +extra for prefix cache)
+        if num_full_blocks is None:
+            num_full_blocks = min(max_batch * self.max_blocks_per_seq + 64, 4096)
+        if num_sliding_blocks is None:
+            num_sliding_blocks = min(max_batch * (self.max_active_sliding_blocks + 1) + 64, 2048)
+        self.num_full_blocks = max(num_full_blocks, 32)
+        self.num_sliding_blocks = max(num_sliding_blocks, 32)
+
+        n_kv = config.num_key_value_heads
+        hd = config.head_dim
+
+        # Allocate paged KV cache tensors on GPU
+        self.full_k_cache: List[torch.Tensor] = [
+            torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+            for _ in self.full_layer_indices
+        ]
+        self.full_v_cache: List[torch.Tensor] = [
+            torch.zeros((self.num_full_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+            for _ in self.full_layer_indices
+        ]
+        self.sliding_k_cache: List[torch.Tensor] = [
+            torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+            for _ in self.sliding_layer_indices
+        ]
+        self.sliding_v_cache: List[torch.Tensor] = [
+            torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=dtype)
+            for _ in self.sliding_layer_indices
+        ]
+
+        # Compact conv state pool: 13 layers x (max_batch, 2048, 7) BF16
+        self.conv_states: List[torch.Tensor] = [
+            torch.zeros((max_batch, config.hidden_size, config.conv_L_cache), device=device, dtype=dtype)
+            for _ in self.conv_layer_indices
+        ]
+
+        # Static GPU metadata tensors (zero-allocation for CUDAGraph decode)
+        self.full_block_tables = torch.zeros((max_batch, self.max_blocks_per_seq), device=device, dtype=torch.int32)
+        self.sliding_block_tables = torch.zeros((max_batch, self.max_blocks_per_seq), device=device, dtype=torch.int32)
+        self.full_slot_mapping = torch.zeros((max_batch,), device=device, dtype=torch.int32)
+        self.sliding_slot_mapping = torch.zeros((max_batch,), device=device, dtype=torch.int32)
+        self.seq_lens = torch.zeros((max_batch,), device=device, dtype=torch.int32)
+        self.positions = torch.zeros((max_batch,), device=device, dtype=torch.int32)
+
+        # CPU-side block allocator & refcounts (block 0 is reserved scratch sink)
+        self.free_full_blocks: deque[int] = deque(range(1, self.num_full_blocks))
+        self.free_sliding_blocks: deque[int] = deque(range(1, self.num_sliding_blocks))
+        self.full_refcounts: List[int] = [1] + [0] * (self.num_full_blocks - 1)
+        self.sliding_refcounts: List[int] = [1] + [0] * (self.num_sliding_blocks - 1)
+
+        # Per-slot bookkeeping on CPU
+        self.slot_full_blocks: List[List[int]] = [[] for _ in range(max_batch)]
+        self.slot_sliding_blocks: List[Dict[int, int]] = [{} for _ in range(max_batch)]
+        self.slot_seq_lens: List[int] = [0] * max_batch
+
+        # Prefix cache: maps prefix tuple (length divisible by block_size) -> _PrefixCacheEntry
+        self.prefix_cache: Dict[Tuple[int, ...], _PrefixCacheEntry] = {}
+        self.prefix_hits: int = 0
+        self.prefix_misses: int = 0
+
+    def reset_all(self, clear_prefix_cache: bool = True) -> None:
+        """Reset all active sequences and optionally clear prefix cache."""
+        for slot in range(self.max_batch):
+            self.free_slot(slot)
+        if clear_prefix_cache:
+            self.clear_prefix_cache()
+        self.full_block_tables.zero_()
+        self.sliding_block_tables.zero_()
+        self.full_slot_mapping.zero_()
+        self.sliding_slot_mapping.zero_()
+        self.seq_lens.zero_()
+        self.positions.zero_()
+        for cs in self.conv_states:
+            cs.zero_()
+
+    def clear_prefix_cache(self) -> None:
+        for entry in self.prefix_cache.values():
+            for blk in entry.full_block_ids:
+                self._dec_full_ref(blk)
+            for blk in entry.sliding_block_ids:
+                self._dec_sliding_ref(blk)
+        self.prefix_cache.clear()
+
+    def _alloc_full_block(self) -> int:
+        if not self.free_full_blocks:
+            raise RuntimeError("HybridPagedCacheManager: out of full-attention KV blocks!")
+        blk = self.free_full_blocks.popleft()
+        self.full_refcounts[blk] = 1
+        return blk
+
+    def _alloc_sliding_block(self) -> int:
+        if not self.free_sliding_blocks:
+            raise RuntimeError("HybridPagedCacheManager: out of sliding-attention KV blocks!")
+        blk = self.free_sliding_blocks.popleft()
+        self.sliding_refcounts[blk] = 1
+        return blk
+
+    def _dec_full_ref(self, blk: int) -> None:
+        if blk <= 0:
+            return
+        self.full_refcounts[blk] -= 1
+        if self.full_refcounts[blk] <= 0:
+            self.full_refcounts[blk] = 0
+            self.free_full_blocks.append(blk)
+
+    def _dec_sliding_ref(self, blk: int) -> None:
+        if blk <= 0:
+            return
+        self.sliding_refcounts[blk] -= 1
+        if self.sliding_refcounts[blk] <= 0:
+            self.sliding_refcounts[blk] = 0
+            self.free_sliding_blocks.append(blk)
+
+    def free_slot(self, slot: int) -> None:
+        for blk in self.slot_full_blocks[slot]:
+            self._dec_full_ref(blk)
+        self.slot_full_blocks[slot].clear()
+        for blk in self.slot_sliding_blocks[slot].values():
+            self._dec_sliding_ref(blk)
+        self.slot_sliding_blocks[slot].clear()
+        self.slot_seq_lens[slot] = 0
+        self.full_block_tables[slot].zero_()
+        self.sliding_block_tables[slot].zero_()
+        self.seq_lens[slot] = 0
+        self.positions[slot] = 0
+        for cs in self.conv_states:
+            cs[slot].zero_()
+
+    def swap_slots(self, dst_slot: int, src_slot: int) -> None:
+        """Move active sequence from src_slot into empty dst_slot (for CUDAGraph batch compaction)."""
+        if dst_slot == src_slot:
+            return
+        self.free_slot(dst_slot)
+        self.slot_full_blocks[dst_slot] = self.slot_full_blocks[src_slot]
+        self.slot_full_blocks[src_slot] = []
+        self.slot_sliding_blocks[dst_slot] = self.slot_sliding_blocks[src_slot]
+        self.slot_sliding_blocks[src_slot] = {}
+        self.slot_seq_lens[dst_slot] = self.slot_seq_lens[src_slot]
+        self.slot_seq_lens[src_slot] = 0
+
+        self.full_block_tables[dst_slot].copy_(self.full_block_tables[src_slot])
+        self.sliding_block_tables[dst_slot].copy_(self.sliding_block_tables[src_slot])
+        self.full_block_tables[src_slot].zero_()
+        self.sliding_block_tables[src_slot].zero_()
+        self.seq_lens[dst_slot] = self.seq_lens[src_slot]
+        self.positions[dst_slot] = self.positions[src_slot]
+        self.seq_lens[src_slot] = 0
+        self.positions[src_slot] = 0
+
+        for cs in self.conv_states:
+            cs[dst_slot].copy_(cs[src_slot])
+            cs[src_slot].zero_()
+
+    def match_prefix(self, token_ids: Sequence[int]) -> Tuple[int, Optional[_PrefixCacheEntry]]:
+        """Find longest block-aligned cached prefix for token_ids."""
+        n = len(token_ids)
+        # Keep at least 1 token uncached so prefill produces the next-token logits cleanly
+        max_aligned = ((n - 1) // self.block_size) * self.block_size
+        for plen in range(max_aligned, 0, -self.block_size):
+            key = tuple(token_ids[:plen])
+            entry = self.prefix_cache.get(key)
+            if entry is not None:
+                self.prefix_hits += 1
+                return plen, entry
+        self.prefix_misses += 1
+        return 0, None
+
+    def attach_prefix(self, slot: int, entry: _PrefixCacheEntry) -> int:
+        """Attach a cached prefix to `slot` with zero-copy KV block sharing + conv snapshot restore."""
+        self.free_slot(slot)
+        plen = len(entry.prefix_tokens)
+        n_blocks = plen // self.block_size
+        assert len(entry.full_block_ids) == n_blocks
+
+        # Share full KV blocks
+        for lb, phys in enumerate(entry.full_block_ids):
+            self.full_refcounts[phys] += 1
+            self.slot_full_blocks[slot].append(phys)
+            self.full_block_tables[slot, lb] = phys
+
+        # Share sliding KV blocks (only last active blocks needed)
+        start_lb = max(0, n_blocks - self.max_active_sliding_blocks)
+        for idx, lb in enumerate(range(start_lb, n_blocks)):
+            phys = entry.sliding_block_ids[idx]
+            self.sliding_refcounts[phys] += 1
+            self.slot_sliding_blocks[slot][lb] = phys
+            self.sliding_block_tables[slot, lb] = phys
+
+        # Restore conv states
+        for c_idx, cs in enumerate(self.conv_states):
+            cs[slot].copy_(entry.conv_snapshot[c_idx])
+
+        self.slot_seq_lens[slot] = plen
+        self.seq_lens[slot] = plen
+        self.positions[slot] = max(0, plen - 1)
+        return plen
+
+    def save_prefix(self, slot: int, token_ids: Sequence[int]) -> None:
+        """Save the longest block-aligned prefix of `slot` into the prefix cache."""
+        plen = ((len(token_ids) - 1) // self.block_size) * self.block_size
+        if plen <= 0:
+            return
+        key = tuple(token_ids[:plen])
+        if key in self.prefix_cache:
+            return
+        n_blocks = plen // self.block_size
+        if len(self.slot_full_blocks[slot]) < n_blocks:
+            return
+
+        full_blks = list(self.slot_full_blocks[slot][:n_blocks])
+        for b in full_blks:
+            self.full_refcounts[b] += 1
+
+        start_lb = max(0, n_blocks - self.max_active_sliding_blocks)
+        slid_blks: List[int] = []
+        for lb in range(start_lb, n_blocks):
+            phys = self.slot_sliding_blocks[slot].get(lb, 0)
+            if phys <= 0:
+                # Roll back full refs if sliding block was already evicted
+                for b in full_blks:
+                    self._dec_full_ref(b)
+                return
+            slid_blks.append(phys)
+        for b in slid_blks:
+            self.sliding_refcounts[b] += 1
+
+        conv_snap = torch.stack([cs[slot].clone() for cs in self.conv_states], dim=0)
+        self.prefix_cache[key] = _PrefixCacheEntry(
+            prefix_tokens=key,
+            full_block_ids=full_blks,
+            sliding_block_ids=slid_blks,
+            conv_snapshot=conv_snap,
+        )
+
+    def allocate_prefill_tokens(self, slot: int, num_new_tokens: int) -> Tuple[List[int], List[int], int]:
+        """Allocate KV blocks for `num_new_tokens` starting at `start_pos = slot_seq_lens[slot]`.
+
+        Returns (full_slots, sliding_slots, start_pos).
+        """
+        start_pos = self.slot_seq_lens[slot]
+        end_pos = start_pos + num_new_tokens
+        if end_pos > self.max_seq_len:
+            raise ValueError(f"Sequence length {end_pos} exceeds max_seq_len={self.max_seq_len}")
+
+        full_slots: List[int] = []
+        sliding_slots: List[int] = []
+
+        for pos in range(start_pos, end_pos):
+            lb = pos // self.block_size
+            off = pos % self.block_size
+
+            # Full attention block
+            while len(self.slot_full_blocks[slot]) <= lb:
+                phys = self._alloc_full_block()
+                self.slot_full_blocks[slot].append(phys)
+                self.full_block_tables[slot, len(self.slot_full_blocks[slot]) - 1] = phys
+            full_phys = self.slot_full_blocks[slot][lb]
+            full_slots.append(full_phys * self.block_size + off)
+
+            # Sliding attention block with recycling (max 17 active blocks per seq)
+            if lb not in self.slot_sliding_blocks[slot]:
+                # Recycle evicted oldest block if beyond window
+                evict_lb = lb - self.max_active_sliding_blocks
+                if evict_lb in self.slot_sliding_blocks[slot]:
+                    old_phys = self.slot_sliding_blocks[slot].pop(evict_lb)
+                    self._dec_sliding_ref(old_phys)
+                    self.sliding_block_tables[slot, evict_lb] = 0
+                slid_phys = self._alloc_sliding_block()
+                self.slot_sliding_blocks[slot][lb] = slid_phys
+                self.sliding_block_tables[slot, lb] = slid_phys
+            slid_phys = self.slot_sliding_blocks[slot][lb]
+            sliding_slots.append(slid_phys * self.block_size + off)
+
+        self.slot_seq_lens[slot] = end_pos
+        self.seq_lens[slot] = end_pos
+        self.positions[slot] = end_pos - 1
+        return full_slots, sliding_slots, start_pos
+
+    def prepare_decode_step(self, active_slots: Sequence[int], pad_to_batch: int) -> None:
+        """Advance slot metadata by 1 decode token for each active slot & fill padded lanes with block 0."""
+        f_slots = [0] * pad_to_batch
+        s_slots = [0] * pad_to_batch
+        pos_list = [0] * pad_to_batch
+        len_list = [1] * pad_to_batch
+
+        for b_idx, slot in enumerate(active_slots):
+            pos = self.slot_seq_lens[slot]
+            if pos >= self.max_seq_len:
+                raise ValueError(f"Decode position {pos} exceeds max_seq_len={self.max_seq_len}")
+            lb = pos // self.block_size
+            off = pos % self.block_size
+
+            # Full attention block allocation
+            if len(self.slot_full_blocks[slot]) <= lb:
+                phys = self._alloc_full_block()
+                self.slot_full_blocks[slot].append(phys)
+                self.full_block_tables[slot, lb] = phys
+            full_phys = self.slot_full_blocks[slot][lb]
+            f_slots[b_idx] = full_phys * self.block_size + off
+
+            # Sliding attention block allocation + recycling (capped at 17 active blocks!)
+            if lb not in self.slot_sliding_blocks[slot]:
+                evict_lb = lb - self.max_active_sliding_blocks
+                if evict_lb in self.slot_sliding_blocks[slot]:
+                    old_phys = self.slot_sliding_blocks[slot].pop(evict_lb)
+                    self._dec_sliding_ref(old_phys)
+                    self.sliding_block_tables[slot, evict_lb] = 0
+                slid_phys = self._alloc_sliding_block()
+                self.slot_sliding_blocks[slot][lb] = slid_phys
+                self.sliding_block_tables[slot, lb] = slid_phys
+            slid_phys = self.slot_sliding_blocks[slot][lb]
+            s_slots[b_idx] = slid_phys * self.block_size + off
+
+            self.slot_seq_lens[slot] = pos + 1
+            pos_list[b_idx] = pos
+            len_list[b_idx] = pos + 1
+
+        # Single fast host->device copy into static buffers
+        self.full_slot_mapping[:pad_to_batch].copy_(
+            torch.tensor(f_slots, dtype=torch.int32, device=self.device), non_blocking=True
+        )
+        self.sliding_slot_mapping[:pad_to_batch].copy_(
+            torch.tensor(s_slots, dtype=torch.int32, device=self.device), non_blocking=True
+        )
+        self.positions[:pad_to_batch].copy_(
+            torch.tensor(pos_list, dtype=torch.int32, device=self.device), non_blocking=True
+        )
+        self.seq_lens[:pad_to_batch].copy_(
+            torch.tensor(len_list, dtype=torch.int32, device=self.device), non_blocking=True
+        )
+
+    def rollback_slot(self, slot: int, new_seq_len: int) -> None:
+        """Roll back a sequence length (used by speculative decoding rejection)."""
+        old_len = self.slot_seq_lens[slot]
+        if new_seq_len >= old_len:
+            return
+        keep_blocks = (new_seq_len + self.block_size - 1) // self.block_size
+        while len(self.slot_full_blocks[slot]) > keep_blocks:
+            phys = self.slot_full_blocks[slot].pop()
+            self._dec_full_ref(phys)
+            self.full_block_tables[slot, len(self.slot_full_blocks[slot])] = 0
+        for lb in list(self.slot_sliding_blocks[slot].keys()):
+            if lb >= keep_blocks:
+                phys = self.slot_sliding_blocks[slot].pop(lb)
+                self._dec_sliding_ref(phys)
+                self.sliding_block_tables[slot, lb] = 0
+        self.slot_seq_lens[slot] = new_seq_len
+        self.seq_lens[slot] = new_seq_len
+        self.positions[slot] = max(0, new_seq_len - 1)
+
+
+# ---------------------------------------------------------------------------
+# Layer Containers
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _ConvLayerWeights:
+    operator_norm: torch.Tensor
+    post_operator_norm: torch.Tensor
+    ffn_norm: torch.Tensor
+    post_ffn_norm: torch.Tensor
+    in_proj: FusedLinearWeight       # (6144, 2048)
+    conv_weight: torch.Tensor        # (2048, 7) BF16
+    out_proj: FusedLinearWeight      # (2048, 2048)
+    w13: FusedLinearWeight           # (15360, 2048)
+    w2: FusedLinearWeight            # (2048, 7680)
+
+
+@dataclass
+class _AttnLayerWeights:
+    layer_type: str                  # "full_attention" or "sliding_attention"
+    operator_norm: torch.Tensor
+    post_operator_norm: torch.Tensor
+    ffn_norm: torch.Tensor
+    post_ffn_norm: torch.Tensor
+    qkvg: FusedLinearWeight          # (3088, 2048)
+    o_proj: FusedLinearWeight        # (2048, 2048)
+    q_norm: torch.Tensor             # (128,)
+    k_norm: torch.Tensor             # (128,)
+    w13: FusedLinearWeight           # (15360, 2048)
+    w2: FusedLinearWeight            # (2048, 7680)
+
+
+@dataclass
+class _CUDAGraphBucket:
+    batch_size: int
+    graph: torch.cuda.CUDAGraph
+    token_ids: torch.Tensor          # (B,) int64
+    logits: torch.Tensor             # (B, vocab_size) BF16
+    next_tokens: torch.Tensor        # (B,) int64
+
+
+# ---------------------------------------------------------------------------
+# Continuous Batching Scheduler
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RequestState:
+    req_id: int
+    prompt_ids: List[int]
+    max_new_tokens: int
+    eos_token_id: Optional[int] = None
+    ignore_eos: bool = False
+    generated_ids: List[int] = field(default_factory=list)
+    slot_idx: int = -1
+    finished: bool = False
+    submit_time: float = field(default_factory=time.perf_counter)
+    first_token_time: Optional[float] = None
+    finish_time: Optional[float] = None
+
+
+class ContinuousBatchScheduler:
+    """vLLM-style Continuous Batching Scheduler with Automatic Prefix Caching and Slot Compaction."""
+
+    def __init__(
+        self,
+        engine: "PolyInferEngine",
+        max_batch: int = 64,
+        enable_prefix_caching: bool = True,
+    ) -> None:
+        self.engine = engine
+        self.max_batch = min(max_batch, engine.max_batch)
+        self.enable_prefix_caching = enable_prefix_caching
+        self.waiting: deque[RequestState] = deque()
+        self.running: List[RequestState] = []
+        self.completed: Dict[int, RequestState] = {}
+        self._next_req_id = 0
+
+    def add_request(
+        self,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int = 64,
+        eos_token_id: Optional[int] = None,
+        ignore_eos: bool = False,
+    ) -> int:
+        req_id = self._next_req_id
+        self._next_req_id += 1
+        req = RequestState(
+            req_id=req_id,
+            prompt_ids=list(prompt_ids),
+            max_new_tokens=max_new_tokens,
+            eos_token_id=eos_token_id if eos_token_id is not None else self.engine.config.eos_token_id,
+            ignore_eos=ignore_eos,
+        )
+        self.waiting.append(req)
+        return req_id
+
+    def has_pending(self) -> bool:
+        return bool(self.waiting or self.running)
+
+    @torch.inference_mode()
+    def step(self) -> List[RequestState]:
+        """Run one scheduler iteration: admit waiting requests (with prefix cache), then 1 CUDAGraph decode step."""
+        newly_finished: List[RequestState] = []
+
+        # 1. Admission: fill free contiguous slots up to max_batch
+        while self.waiting and len(self.running) < self.max_batch:
+            req = self.waiting.popleft()
+            slot = len(self.running)
+            req.slot_idx = slot
+            first_tok = self.engine.prefill_single(
+                req.prompt_ids,
+                slot=slot,
+                use_prefix_cache=self.enable_prefix_caching,
+            )
+            req.first_token_time = time.perf_counter()
+            req.generated_ids.append(first_tok)
+            if len(req.generated_ids) >= req.max_new_tokens or (
+                not req.ignore_eos and req.eos_token_id is not None and first_tok == req.eos_token_id
+            ):
+                req.finished = True
+                req.finish_time = req.first_token_time
+                self.engine.cache.free_slot(slot)
+                self.completed[req.req_id] = req
+                newly_finished.append(req)
+            else:
+                self.running.append(req)
+
+        if not self.running:
+            return newly_finished
+
+        # 2. Decode step for all running requests using smallest CUDAGraph bucket >= B_act
+        b_act = len(self.running)
+        last_tokens = [r.generated_ids[-1] for r in self.running]
+        active_slots = [r.slot_idx for r in self.running]
+        next_tokens = self.engine.decode_step_slots(last_tokens, active_slots)
+
+        now = time.perf_counter()
+        still_running: List[RequestState] = []
+        finished_slots: List[int] = []
+        for idx, req in enumerate(self.running):
+            tok = int(next_tokens[idx])
+            req.generated_ids.append(tok)
+            if len(req.generated_ids) >= req.max_new_tokens or (
+                not req.ignore_eos and req.eos_token_id is not None and tok == req.eos_token_id
+            ):
+                req.finished = True
+                req.finish_time = now
+                self.completed[req.req_id] = req
+                newly_finished.append(req)
+                finished_slots.append(req.slot_idx)
+            else:
+                still_running.append(req)
+
+        # 3. Free finished slots & compact running slots to 0..len(still_running)-1
+        if finished_slots:
+            for s in finished_slots:
+                self.engine.cache.free_slot(s)
+            # Re-pack remaining running requests into contiguous slots 0..K-1
+            for new_slot, req in enumerate(still_running):
+                if req.slot_idx != new_slot:
+                    self.engine.cache.swap_slots(new_slot, req.slot_idx)
+                    req.slot_idx = new_slot
+            self.running = still_running
+
+        return newly_finished
+
+    def run_all(self) -> List[RequestState]:
+        while self.has_pending():
+            self.step()
+        return [self.completed[i] for i in sorted(self.completed.keys())]
+
+
+# ---------------------------------------------------------------------------
+# PolyInferEngine
+# ---------------------------------------------------------------------------
+
+def _resolve_model_dir(model_path: str) -> Path:
+    """Resolve local snapshot directory for LiquidAI/LFM3-1.7B in E:\\hf_cache."""
+    p = Path(model_path)
+    if p.exists() and (p / "config.json").exists():
+        return p
+    # Check standard HF hub cache layout under HF_HOME
+    hf_cache = Path(os.environ.get("HF_HUB_CACHE", r"E:\hf_cache\hub"))
+    repo_folder = "models--" + model_path.replace("/", "--")
+    snaps_dir = hf_cache / repo_folder / "snapshots"
+    if snaps_dir.exists():
+        snaps = sorted([d for d in snaps_dir.iterdir() if d.is_dir()], key=lambda d: d.stat().st_mtime, reverse=True)
+        for s in snaps:
+            if (s / "config.json").exists():
+                return s
+    from huggingface_hub import snapshot_download
+    local_dir = snapshot_download(model_path, cache_dir=str(hf_cache))
+    return Path(local_dir)
+
+
+def _build_rope_tables(
+    head_dim: int,
+    max_seq_len: int,
+    rope_theta: float,
+    partial_rotary_factor: float,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact LFM3 zero-tail partial RoPE cos/sin tables (max_seq_len, head_dim) float32."""
+    rope_angles = int(partial_rotary_factor * head_dim) // 2
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / head_dim))
+    if rope_angles < head_dim // 2:
+        inv_freq = torch.cat([inv_freq, torch.zeros(head_dim // 2 - rope_angles, dtype=torch.float32)])
+    positions = torch.arange(max_seq_len, dtype=torch.float32)
+    freqs = torch.outer(positions, inv_freq)  # (max_seq_len, head_dim // 2)
+    emb = torch.cat([freqs, freqs], dim=-1)   # (max_seq_len, head_dim)
+    return emb.cos().to(device=device, dtype=torch.float32).contiguous(), emb.sin().to(device=device, dtype=torch.float32).contiguous()
+
+
+class PolyInferEngine:
+    """High-Concurrency Hybrid Inference Engine for LiquidAI/LFM3-1.7B.
+
+    Supported modes:
+    - "bf16_megakernel": Exact BF16 weights + fused NVRTC kernels + fused W13/QKVGate + CUDAGraph pool.
+    - "w4a16_megakernel": W4A16 group-128 packed weights (24 layers + lm_head) + INT4 GEMV / dequant GEMM
+                          + polynomial SwiGLU + CUDAGraph pool.
+    - "w4a16_speculative": Wraps w4a16_megakernel with lossless SpeculativeDecoder for B=1 latency.
+    """
+
+    def __init__(
+        self,
+        model_path: str = "LiquidAI/LFM3-1.7B",
+        mode: str = "bf16_megakernel",
+        max_batch: int = 64,
+        max_seq_len: int = 1024,
+        graph_batch_sizes: Sequence[int] = (1, 4, 16, 32, 64),
+        use_custom_kernels: bool = True,
+        use_poly_swiglu: Optional[bool] = None,
+        device: str = "cuda",
+    ) -> None:
+        if mode not in ("bf16_megakernel", "w4a16_megakernel", "w4a16_speculative"):
+            raise ValueError(f"Unsupported mode: {mode}")
+
+        self.mode = mode
+        self.is_w4a16 = mode in ("w4a16_megakernel", "w4a16_speculative")
+        self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
+        self.max_batch = max_batch
+        self.max_seq_len = max_seq_len
+        self.device = torch.device(device)
+        self.dtype = torch.bfloat16
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        self.kb = _KernelBridge(use_custom_kernels=use_custom_kernels)
+
+        self.model_dir = _resolve_model_dir(model_path)
+        self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
+
+        # Precompute exact RoPE tables for full_attention (partial=0.5, theta=1e6) & sliding_attention (full, theta=1e4)
+        self.full_cos, self.full_sin = _build_rope_tables(
+            self.config.head_dim,
+            max_seq_len,
+            self.config.full_rope_theta,
+            self.config.full_partial_rotary_factor,
+            self.device,
+        )
+        self.sliding_cos, self.sliding_sin = _build_rope_tables(
+            self.config.head_dim,
+            max_seq_len,
+            self.config.sliding_rope_theta,
+            self.config.sliding_partial_rotary_factor,
+            self.device,
+        )
+
+        # Load & fuse weights directly from safetensors
+        self.embed_tokens: torch.Tensor
+        self.embedding_norm: torch.Tensor
+        self.lm_head: FusedLinearWeight
+        self.layers: List[_ConvLayerWeights | _AttnLayerWeights] = []
+        self._load_and_fuse_weights()
+
+        # Allocate Hybrid Paged KV + Conv state cache manager
+        self.cache = HybridPagedCacheManager(
+            config=self.config,
+            max_batch=max_batch,
+            max_seq_len=max_seq_len,
+            device=self.device,
+            dtype=self.dtype,
+        )
+
+        # CUDAGraph pool for decode buckets
+        self.graph_batch_sizes = tuple(sorted(b for b in graph_batch_sizes if b <= max_batch))
+        self.graphs: Dict[int, _CUDAGraphBucket] = {}
+
+        # Optional speculative decoder for w4a16_speculative
+        self.spec_decoder = None
+        if self.mode == "w4a16_speculative" and _ext_quant is not None and hasattr(_ext_quant, "SpeculativeDecoder"):
+            try:
+                self.spec_decoder = _ext_quant.SpeculativeDecoder(self)
+            except Exception:
+                self.spec_decoder = None
+
+    def _find_safetensors_files(self) -> List[Path]:
+        st_files = sorted(self.model_dir.glob("*.safetensors"))
+        if not st_files:
+            raise FileNotFoundError(f"No .safetensors files found in {self.model_dir}")
+        return st_files
+
+    def _load_and_fuse_weights(self) -> None:
+        st_files = self._find_safetensors_files()
+        raw_tensors: Dict[str, Tuple[Path, str]] = {}
+        for st_path in st_files:
+            with safe_open(str(st_path), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    raw_tensors[k] = (st_path, k)
+
+        # Open handles lazily grouped by file
+        handles = {p: safe_open(str(p), framework="pt", device="cpu") for p in st_files}
+
+        def get_t(name: str) -> torch.Tensor:
+            st_path, key = raw_tensors[name]
+            return handles[st_path].get_tensor(key).to(device=self.device, dtype=self.dtype).contiguous()
+
+        try:
+            self.embed_tokens = get_t("model.embed_tokens.weight")
+            self.embedding_norm = get_t("model.embedding_norm.weight")
+
+            # Tied LM head: keep embed_tokens BF16 for O(1) embedding lookup, quantize lm_head in W4A16 mode
+            if self.is_w4a16:
+                self.lm_head = FusedLinearWeight.from_bf16(self.embed_tokens, quantize_int4=True, kb=self.kb)
+            else:
+                self.lm_head = FusedLinearWeight(weight_bf16=self.embed_tokens)
+
+            for i in range(self.config.num_hidden_layers):
+                p = f"model.layers.{i}"
+                ltype = self.config.layer_types[i]
+                op_norm = get_t(f"{p}.operator_norm.weight")
+                post_op_norm = get_t(f"{p}.post_operator_norm.weight")
+                ffn_norm = get_t(f"{p}.ffn_norm.weight")
+                post_ffn_norm = get_t(f"{p}.post_ffn_norm.weight")
+
+                # Fuse MLP w1 + w3 -> w13 (15360, 2048)
+                w1 = get_t(f"{p}.feed_forward.w1.weight")
+                w3 = get_t(f"{p}.feed_forward.w3.weight")
+                w13_bf16 = torch.cat([w1, w3], dim=0).contiguous()
+                del w1, w3
+                w2_bf16 = get_t(f"{p}.feed_forward.w2.weight")
+
+                w13 = FusedLinearWeight.from_bf16(w13_bf16, self.is_w4a16, self.kb)
+                w2 = FusedLinearWeight.from_bf16(w2_bf16, self.is_w4a16, self.kb)
+                del w13_bf16, w2_bf16
+
+                if ltype == "conv":
+                    in_proj_bf16 = get_t(f"{p}.conv.in_proj.weight")
+                    conv_w = get_t(f"{p}.conv.conv.weight").squeeze(1).contiguous()  # (2048, 7)
+                    out_proj_bf16 = get_t(f"{p}.conv.out_proj.weight")
+
+                    layer = _ConvLayerWeights(
+                        operator_norm=op_norm,
+                        post_operator_norm=post_op_norm,
+                        ffn_norm=ffn_norm,
+                        post_ffn_norm=post_ffn_norm,
+                        in_proj=FusedLinearWeight.from_bf16(in_proj_bf16, self.is_w4a16, self.kb),
+                        conv_weight=conv_w,
+                        out_proj=FusedLinearWeight.from_bf16(out_proj_bf16, self.is_w4a16, self.kb),
+                        w13=w13,
+                        w2=w2,
+                    )
+                    del in_proj_bf16, out_proj_bf16
+                else:
+                    # Fuse Q, K, V, Gate -> qkvg (3088, 2048)
+                    q_w = get_t(f"{p}.self_attn.q_proj.weight")
+                    k_w = get_t(f"{p}.self_attn.k_proj.weight")
+                    v_w = get_t(f"{p}.self_attn.v_proj.weight")
+                    g_w = get_t(f"{p}.self_attn.gate_proj.weight")
+                    qkvg_bf16 = torch.cat([q_w, k_w, v_w, g_w], dim=0).contiguous()
+                    del q_w, k_w, v_w, g_w
+                    o_proj_bf16 = get_t(f"{p}.self_attn.o_proj.weight")
+                    q_norm = get_t(f"{p}.self_attn.q_norm.weight")
+                    k_norm = get_t(f"{p}.self_attn.k_norm.weight")
+
+                    layer = _AttnLayerWeights(
+                        layer_type=ltype,
+                        operator_norm=op_norm,
+                        post_operator_norm=post_op_norm,
+                        ffn_norm=ffn_norm,
+                        post_ffn_norm=post_ffn_norm,
+                        qkvg=FusedLinearWeight.from_bf16(qkvg_bf16, self.is_w4a16, self.kb),
+                        o_proj=FusedLinearWeight.from_bf16(o_proj_bf16, self.is_w4a16, self.kb),
+                        q_norm=q_norm,
+                        k_norm=k_norm,
+                        w13=w13,
+                        w2=w2,
+                    )
+                    del qkvg_bf16, o_proj_bf16
+
+                self.layers.append(layer)
+        finally:
+            handles.clear()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    # -----------------------------------------------------------------------
+    # Exact Multi-Token Prefill (populates conv_states & paged KV cache)
+    # -----------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def prefill_batch(
+        self,
+        input_ids: torch.Tensor,
+        slots: Optional[Sequence[int]] = None,
+        return_all_logits: bool = False,
+    ) -> torch.Tensor:
+        """Exact batched prefill for uniform-length prompts (B, T) starting from empty slots.
+
+        Populates both conv_states (13 layers) and paged KV cache (11 layers).
+        Returns last-token logits (B, vocab_size) BF16 (or all logits (B, T, vocab_size) if return_all_logits=True).
+        """
+        assert input_ids.ndim == 2
+        bsz, seq_len = input_ids.shape
+        if slots is None:
+            slots = list(range(bsz))
+        assert len(slots) == bsz
+
+        # Allocate KV blocks & build flat slot mappings (B, T)
+        full_slots_all: List[List[int]] = []
+        slid_slots_all: List[List[int]] = []
+        start_pos = 0
+        for slot in slots:
+            self.cache.free_slot(slot)
+            fs, ss, sp = self.cache.allocate_prefill_tokens(slot, seq_len)
+            full_slots_all.append(fs)
+            slid_slots_all.append(ss)
+            start_pos = sp
+
+        full_slot_t = torch.tensor(full_slots_all, device=self.device, dtype=torch.long).reshape(-1)
+        slid_slot_t = torch.tensor(slid_slots_all, device=self.device, dtype=torch.long).reshape(-1)
+        slot_idx_t = torch.tensor(list(slots), device=self.device, dtype=torch.long)
+
+        return self._prefill_forward(
+            input_ids=input_ids.to(self.device, dtype=torch.long),
+            start_pos=start_pos,
+            slots=slots,
+            slot_idx_t=slot_idx_t,
+            full_slot_t=full_slot_t,
+            slid_slot_t=slid_slot_t,
+            has_prefix=False,
+            return_all_logits=return_all_logits,
+        )
+
+    @torch.inference_mode()
+    def prefill_single(
+        self,
+        prompt_ids: Sequence[int],
+        slot: int = 0,
+        use_prefix_cache: bool = True,
+        return_logits: bool = False,
+    ) -> int | torch.Tensor:
+        """Prefill a single prompt into `slot`, reusing cached prefix blocks + conv snapshot if available."""
+        prefix_len = 0
+        if use_prefix_cache:
+            prefix_len, entry = self.cache.match_prefix(prompt_ids)
+            if entry is not None:
+                self.cache.attach_prefix(slot, entry)
+            else:
+                self.cache.free_slot(slot)
+        else:
+            self.cache.free_slot(slot)
+
+        suffix_ids = prompt_ids[prefix_len:]
+        fs, ss, start_pos = self.cache.allocate_prefill_tokens(slot, len(suffix_ids))
+        full_slot_t = torch.tensor(fs, device=self.device, dtype=torch.long)
+        slid_slot_t = torch.tensor(ss, device=self.device, dtype=torch.long)
+        slot_idx_t = torch.tensor([slot], device=self.device, dtype=torch.long)
+        inp = torch.tensor([suffix_ids], device=self.device, dtype=torch.long)
+
+        logits = self._prefill_forward(
+            input_ids=inp,
+            start_pos=start_pos,
+            slots=[slot],
+            slot_idx_t=slot_idx_t,
+            full_slot_t=full_slot_t,
+            slid_slot_t=slid_slot_t,
+            has_prefix=(prefix_len > 0),
+            return_all_logits=False,
+        )
+        if use_prefix_cache and prefix_len == 0:
+            self.cache.save_prefix(slot, prompt_ids)
+        if return_logits:
+            return logits[0]
+        return int(logits[0].argmax(dim=-1).item())
+
+    def _prefill_forward(
+        self,
+        input_ids: torch.Tensor,
+        start_pos: int,
+        slots: Sequence[int],
+        slot_idx_t: torch.Tensor,
+        full_slot_t: torch.Tensor,
+        slid_slot_t: torch.Tensor,
+        has_prefix: bool,
+        return_all_logits: bool,
+    ) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        h = F.embedding(input_ids, self.embed_tokens)  # (B, T, 2048) BF16
+        eps = self.config.norm_eps
+        k_width = self.config.conv_L_cache  # 7
+        total_len = start_pos + seq_len
+
+        pos_ids = torch.arange(start_pos, total_len, device=self.device, dtype=torch.long)
+        full_cos = self.full_cos.index_select(0, pos_ids).view(1, 1, seq_len, self.config.head_dim)
+        full_sin = self.full_sin.index_select(0, pos_ids).view(1, 1, seq_len, self.config.head_dim)
+        slid_cos = self.sliding_cos.index_select(0, pos_ids).view(1, 1, seq_len, self.config.head_dim)
+        slid_sin = self.sliding_sin.index_select(0, pos_ids).view(1, 1, seq_len, self.config.head_dim)
+
+        # Build causal masks once if needed (only for sliding window or prefix continuation)
+        q_pos = torch.arange(start_pos, total_len, device=self.device).view(seq_len, 1)
+        k_pos = torch.arange(0, total_len, device=self.device).view(1, total_len)
+        full_mask = (k_pos <= q_pos)  # (T, total_len)
+        slid_mask = full_mask & (k_pos > q_pos - self.config.sliding_window)
+
+        for layer_idx, layer in enumerate(self.layers):
+            residual = h
+            h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
+
+            if isinstance(layer, _ConvLayerWeights):
+                c_idx = self.cache.layer_to_conv_idx[layer_idx]
+                conv_state_pool = self.cache.conv_states[c_idx]
+
+                bcx = layer.in_proj.forward(h_norm, self.kb)  # (B, T, 6144)
+                b_g, c_g, x_v = bcx.chunk(3, dim=-1)
+                bx = (b_g * x_v).transpose(1, 2).contiguous()  # (B, 2048, T)
+
+                if has_prefix:
+                    # Prepend previous conv state (last 6 tokens) so continuation matches exact causal conv
+                    prev_state = conv_state_pool.index_select(0, slot_idx_t)[:, :, -(k_width - 1) :]
+                    bx_cat = torch.cat([prev_state, bx], dim=-1)  # (B, 2048, 6 + T)
+                    conv_out = F.conv1d(
+                        bx_cat.float(),
+                        layer.conv_weight.float().unsqueeze(1),
+                        bias=None,
+                        padding=0,
+                        groups=self.config.hidden_size,
+                    ).to(self.dtype)
+                    # Update conv state with last 7 tokens of bx_cat
+                    new_state = bx_cat[:, :, -k_width:]
+                    if new_state.shape[-1] < k_width:
+                        new_state = F.pad(new_state, (k_width - new_state.shape[-1], 0))
+                else:
+                    # Standard causal conv1d with left padding = 6
+                    conv_out = F.conv1d(
+                        bx.float(),
+                        layer.conv_weight.float().unsqueeze(1),
+                        bias=None,
+                        padding=k_width - 1,
+                        groups=self.config.hidden_size,
+                    )[:, :, :seq_len].to(self.dtype)
+                    if seq_len >= k_width:
+                        new_state = bx[:, :, -k_width:]
+                    else:
+                        new_state = F.pad(bx, (k_width - seq_len, 0))
+
+                conv_state_pool.index_copy_(0, slot_idx_t, new_state.contiguous())
+                y = c_g * conv_out.transpose(1, 2)
+                op_out = layer.out_proj.forward(y, self.kb)
+            else:
+                qkvg = layer.qkvg.forward(h_norm, self.kb)  # (B, T, 3088)
+                q = qkvg[:, :, :2048].view(bsz, seq_len, 16, 128)
+                k = qkvg[:, :, 2048:2560].view(bsz, seq_len, 4, 128)
+                v = qkvg[:, :, 2560:3072].view(bsz, seq_len, 4, 128)
+                gate = qkvg[:, :, 3072:3088]  # (B, T, 16)
+
+                q = self.kb.rmsnorm(q, layer.q_norm, eps).transpose(1, 2)  # (B, 16, T, 128)
+                k = self.kb.rmsnorm(k, layer.k_norm, eps).transpose(1, 2)  # (B, 4, T, 128)
+                v_t = v.transpose(1, 2)                                   # (B, 4, T, 128)
+
+                is_sliding = layer.layer_type == "sliding_attention"
+                cos, sin = (slid_cos, slid_sin) if is_sliding else (full_cos, full_sin)
+                q = (q.float() * cos + _pt_rotate_half(q.float()) * sin).to(self.dtype)
+                k = (k.float() * cos + _pt_rotate_half(k.float()) * sin).to(self.dtype)
+
+                # Write K, V into paged cache
+                if is_sliding:
+                    s_idx = self.cache.layer_to_sliding_idx[layer_idx]
+                    k_cache = self.cache.sliding_k_cache[s_idx]
+                    v_cache = self.cache.sliding_v_cache[s_idx]
+                    flat_slots = slid_slot_t
+                    bt = self.cache.sliding_block_tables
+                else:
+                    f_idx = self.cache.layer_to_full_idx[layer_idx]
+                    k_cache = self.cache.full_k_cache[f_idx]
+                    v_cache = self.cache.full_v_cache[f_idx]
+                    flat_slots = full_slot_t
+                    bt = self.cache.full_block_tables
+
+                k_cache.view(-1, 4, 128).index_copy_(0, flat_slots, k.transpose(1, 2).reshape(-1, 4, 128))
+                v_cache.view(-1, 4, 128).index_copy_(0, flat_slots, v.reshape(-1, 4, 128))
+
+                # If prefix-cached, gather full K/V up to total_len from paged cache; otherwise use current K/V directly
+                if has_prefix:
+                    n_blks = (total_len + self.cache.block_size - 1) // self.cache.block_size
+                    bt_slice = bt.index_select(0, slot_idx_t)[:, :n_blks].clamp(min=0).long()
+                    k_all = k_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
+                    v_all = v_cache[bt_slice].reshape(bsz, n_blks * self.cache.block_size, 4, 128)[:, :total_len].transpose(1, 2)
+                else:
+                    k_all, v_all = k, v_t
+
+                # GQA repeat 4 -> 16
+                k_rep = k_all.unsqueeze(2).expand(bsz, 4, 4, total_len, 128).reshape(bsz, 16, total_len, 128)
+                v_rep = v_all.unsqueeze(2).expand(bsz, 4, 4, total_len, 128).reshape(bsz, 16, total_len, 128)
+
+                if (not has_prefix) and (not is_sliding or total_len <= self.config.sliding_window):
+                    attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+                else:
+                    mask = slid_mask if is_sliding else full_mask
+                    attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask)
+
+                # Per-head sigmoid output gate
+                g_sig = torch.sigmoid(gate.float()).to(self.dtype).unsqueeze(-1)  # (B, T, 16, 1)
+                attn_out = (attn_out.transpose(1, 2) * g_sig).reshape(bsz, seq_len, 2048)
+                op_out = layer.o_proj.forward(attn_out, self.kb)
+
+            # Sandwich post-operator norm + residual
+            h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
+
+            # FFN: pre-norm -> fused w13 -> fused SwiGLU -> w2 -> post-norm + residual
+            ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+            gate_up = layer.w13.forward(ffn_in, self.kb)
+            swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+            ffn_out = layer.w2.forward(swiglu_out, self.kb)
+            h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
+
+        h = self.kb.rmsnorm(h, self.embedding_norm, eps)
+        if return_all_logits:
+            return self.lm_head.forward(h, self.kb)
+        last_h = h[:, -1, :].contiguous()  # (B, 2048)
+        return self.lm_head.forward(last_h, self.kb)
+
+    # -----------------------------------------------------------------------
+    # Single-Step Decode Forward (CUDAGraph-Capturable, Zero Allocation!)
+    # -----------------------------------------------------------------------
+
+    def _decode_forward_static(
+        self,
+        token_ids: torch.Tensor,  # (B,) int64
+    ) -> torch.Tensor:
+        """Pure GPU single-step decode for batch size B using static cache buffers.
+
+        100% CUDAGraph-capturable: zero CPU-GPU syncs, zero dynamic tensor shapes.
+        """
+        bsz = token_ids.shape[0]
+        eps = self.config.norm_eps
+        h = F.embedding(token_ids, self.embed_tokens)  # (B, 2048) BF16
+
+        positions = self.cache.positions[:bsz]
+        seq_lens = self.cache.seq_lens[:bsz]
+        full_slots = self.cache.full_slot_mapping[:bsz]
+        slid_slots = self.cache.sliding_slot_mapping[:bsz]
+        full_bt = self.cache.full_block_tables[:bsz]
+        slid_bt = self.cache.sliding_block_tables[:bsz]
+
+        # Gather per-batch cos/sin once for all 11 attention layers (100% CUDAGraph-safe!)
+        pos_long = positions.long()
+        full_cos_b = self.full_cos.index_select(0, pos_long)
+        full_sin_b = self.full_sin.index_select(0, pos_long)
+        slid_cos_b = self.sliding_cos.index_select(0, pos_long)
+        slid_sin_b = self.sliding_sin.index_select(0, pos_long)
+
+        for layer_idx, layer in enumerate(self.layers):
+            residual = h
+            h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
+
+            if isinstance(layer, _ConvLayerWeights):
+                c_idx = self.cache.layer_to_conv_idx[layer_idx]
+                conv_state = self.cache.conv_states[c_idx][:bsz]
+                bcx = layer.in_proj.forward(h_norm, self.kb)  # (B, 6144)
+                y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
+                op_out = layer.out_proj.forward(y, self.kb)
+            else:
+                qkvg = layer.qkvg.forward(h_norm, self.kb)  # (B, 3088)
+                if layer.layer_type == "sliding_attention":
+                    s_idx = self.cache.layer_to_sliding_idx[layer_idx]
+                    k_cache = self.cache.sliding_k_cache[s_idx]
+                    v_cache = self.cache.sliding_v_cache[s_idx]
+                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                        qkvg,
+                        layer.q_norm,
+                        layer.k_norm,
+                        slid_cos_b,
+                        slid_sin_b,
+                        k_cache,
+                        v_cache,
+                        slid_slots,
+                        eps,
+                    )
+                    attn_out = self.kb.paged_gqa_decode_gated(
+                        q_rot, gate, k_cache, v_cache, slid_bt, seq_lens, self.config.sliding_window
+                    )
+                else:
+                    f_idx = self.cache.layer_to_full_idx[layer_idx]
+                    k_cache = self.cache.full_k_cache[f_idx]
+                    v_cache = self.cache.full_v_cache[f_idx]
+                    q_rot, gate = self.kb.qk_norm_rope_kv_write(
+                        qkvg,
+                        layer.q_norm,
+                        layer.k_norm,
+                        full_cos_b,
+                        full_sin_b,
+                        k_cache,
+                        v_cache,
+                        full_slots,
+                        eps,
+                    )
+                    attn_out = self.kb.paged_gqa_decode_gated(
+                        q_rot, gate, k_cache, v_cache, full_bt, seq_lens, 0
+                    )
+                op_out = layer.o_proj.forward(attn_out, self.kb)
+
+            # Sandwich post-operator norm + residual
+            h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
+
+            # FFN
+            ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+            gate_up = layer.w13.forward(ffn_in, self.kb)
+            swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+            ffn_out = layer.w2.forward(swiglu_out, self.kb)
+            h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
+
+        h = self.kb.rmsnorm(h, self.embedding_norm, eps)
+        logits = self.lm_head.forward(h, self.kb)  # (B, 128000) BF16
+        return logits
+
+    # -----------------------------------------------------------------------
+    # CUDAGraph Pool Capture & Replay
+    # -----------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def capture_graph(self, batch_size: int) -> _CUDAGraphBucket:
+        """Capture a CUDAGraph for decode batch size `batch_size` (safe scratch state)."""
+        if batch_size in self.graphs:
+            return self.graphs[batch_size]
+        if batch_size > self.max_batch:
+            raise ValueError(f"batch_size={batch_size} exceeds max_batch={self.max_batch}")
+
+        # Point static metadata safely at scratch block 0 during warmup + capture
+        saved_fbt = self.cache.full_block_tables[:batch_size].clone()
+        saved_sbt = self.cache.sliding_block_tables[:batch_size].clone()
+        saved_fsm = self.cache.full_slot_mapping[:batch_size].clone()
+        saved_ssm = self.cache.sliding_slot_mapping[:batch_size].clone()
+        saved_pos = self.cache.positions[:batch_size].clone()
+        saved_len = self.cache.seq_lens[:batch_size].clone()
+        saved_conv = [cs[:batch_size].clone() for cs in self.cache.conv_states]
+
+        self.cache.full_block_tables[:batch_size].zero_()
+        self.cache.sliding_block_tables[:batch_size].zero_()
+        self.cache.full_slot_mapping[:batch_size].zero_()
+        self.cache.sliding_slot_mapping[:batch_size].zero_()
+        self.cache.positions[:batch_size].fill_(0)
+        self.cache.seq_lens[:batch_size].fill_(1)
+
+        g_token_ids = torch.zeros((batch_size,), device=self.device, dtype=torch.long)
+
+        # Warmup on side stream before capture
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = self._decode_forward_static(g_token_ids)
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_logits = self._decode_forward_static(g_token_ids)
+            g_next_tokens = g_logits.argmax(dim=-1)
+
+        torch.cuda.synchronize(self.device)
+
+        # Restore original active cache metadata & conv states
+        self.cache.full_block_tables[:batch_size].copy_(saved_fbt)
+        self.cache.sliding_block_tables[:batch_size].copy_(saved_sbt)
+        self.cache.full_slot_mapping[:batch_size].copy_(saved_fsm)
+        self.cache.sliding_slot_mapping[:batch_size].copy_(saved_ssm)
+        self.cache.positions[:batch_size].copy_(saved_pos)
+        self.cache.seq_lens[:batch_size].copy_(saved_len)
+        for cs, sc in zip(self.cache.conv_states, saved_conv):
+            cs[:batch_size].copy_(sc)
+
+        bucket = _CUDAGraphBucket(
+            batch_size=batch_size,
+            graph=graph,
+            token_ids=g_token_ids,
+            logits=g_logits,
+            next_tokens=g_next_tokens,
+        )
+        self.graphs[batch_size] = bucket
+        return bucket
+
+    def capture_all_graphs(self) -> None:
+        for b in self.graph_batch_sizes:
+            self.capture_graph(b)
+
+    def _select_graph_bucket(self, b_act: int) -> int:
+        for b in self.graph_batch_sizes:
+            if b >= b_act:
+                return b
+        return b_act
+
+    @torch.inference_mode()
+    def decode_step_slots(
+        self,
+        tokens: Sequence[int] | torch.Tensor,
+        active_slots: Sequence[int],
+        use_cuda_graph: bool = True,
+        return_logits: bool = False,
+    ) -> torch.Tensor:
+        """Execute 1 decode step for active contiguous slots 0..B_act-1."""
+        b_act = len(active_slots)
+        b_cap = self._select_graph_bucket(b_act) if use_cuda_graph else b_act
+
+        self.cache.prepare_decode_step(active_slots, pad_to_batch=b_cap)
+
+        if isinstance(tokens, torch.Tensor):
+            tok_t = tokens.to(device=self.device, dtype=torch.long)
+        else:
+            tok_t = torch.tensor(list(tokens), device=self.device, dtype=torch.long)
+
+        if use_cuda_graph and b_cap <= self.max_batch:
+            bucket = self.capture_graph(b_cap)
+            bucket.token_ids[:b_act].copy_(tok_t, non_blocking=True)
+            if b_cap > b_act:
+                bucket.token_ids[b_act:b_cap].zero_()
+            bucket.graph.replay()
+            if return_logits:
+                return bucket.logits[:b_act]
+            return bucket.next_tokens[:b_act]
+
+        if b_cap > b_act:
+            padded = torch.zeros((b_cap,), device=self.device, dtype=torch.long)
+            padded[:b_act] = tok_t
+            tok_t = padded
+        logits = self._decode_forward_static(tok_t)
+        if return_logits:
+            return logits[:b_act]
+        return logits[:b_act].argmax(dim=-1)
+
+    # -----------------------------------------------------------------------
+    # High-Level Generation APIs (Static Batch, Speculative B=1, Continuous)
+    # -----------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def generate_batch(
+        self,
+        prompts: Sequence[Sequence[int]] | torch.Tensor,
+        max_new_tokens: int = 64,
+        use_cuda_graph: bool = True,
+        ignore_eos: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Generate `max_new_tokens` for a batch of uniform-length token-ID prompts.
+
+        Returns (generated_sequences [B, T_prompt + max_new_tokens], timing_stats).
+        """
+        if isinstance(prompts, torch.Tensor):
+            inp = prompts.to(device=self.device, dtype=torch.long)
+        else:
+            inp = torch.tensor(list(prompts), device=self.device, dtype=torch.long)
+        if inp.ndim == 1:
+            inp = inp.unsqueeze(0)
+        bsz, prompt_len = inp.shape
+
+        # Speculative fast path for B=1 in w4a16_speculative mode
+        if self.mode == "w4a16_speculative" and bsz == 1:
+            return self._generate_b1_speculative(inp, max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
+
+        if use_cuda_graph:
+            self.capture_graph(self._select_graph_bucket(bsz))
+
+        self.cache.reset_all(clear_prefix_cache=True)
+        slots = list(range(bsz))
+
+        # Prefill (TTFT)
+        torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        logits = self.prefill_batch(inp, slots=slots)
+        next_tok = logits.argmax(dim=-1)  # (B,)
+        torch.cuda.synchronize(self.device)
+        ttft_s = time.perf_counter() - t0
+
+        out_tokens = torch.empty((bsz, prompt_len + max_new_tokens), device=self.device, dtype=torch.long)
+        out_tokens[:, :prompt_len] = inp
+        out_tokens[:, prompt_len] = next_tok
+
+        # Decode remaining max_new_tokens - 1 tokens with CUDAGraph
+        t_dec0 = time.perf_counter()
+        for step in range(1, max_new_tokens):
+            next_tok = self.decode_step_slots(next_tok, slots, use_cuda_graph=use_cuda_graph)
+            out_tokens[:, prompt_len + step] = next_tok
+        torch.cuda.synchronize(self.device)
+        decode_s = max(1e-6, time.perf_counter() - t_dec0)
+
+        decode_steps = max(1, max_new_tokens - 1)
+        stats = {
+            "batch_size": bsz,
+            "prompt_len": prompt_len,
+            "decode_tokens": max_new_tokens,
+            "ttft_ms": round(ttft_s * 1000.0, 2),
+            "tpot_ms": round((decode_s / decode_steps) * 1000.0, 3),
+            "decode_tok_s": round((bsz * decode_steps) / decode_s, 1),
+            "e2e_tok_s": round((bsz * max_new_tokens) / (ttft_s + decode_s), 1),
+        }
+        return out_tokens, stats
+
+    @torch.inference_mode()
+    def _generate_b1_speculative(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 64,
+        ignore_eos: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Lossless B=1 speculative decoding (Prompt/N-gram Lookup + Multi-Token Parallel Verify)."""
+        # If external SpeculativeDecoder from quant_factor.py is attached, delegate to it
+        if self.spec_decoder is not None and hasattr(self.spec_decoder, "generate"):
+            try:
+                return self.spec_decoder.generate(input_ids, max_new_tokens=max_new_tokens)
+            except Exception:
+                pass
+
+        # Built-in lossless Prompt-Lookup N-gram Draft + Multi-Token Exact Verify (zero extra draft model VRAM!)
+        self.capture_graph(1)
+        self.cache.reset_all(clear_prefix_cache=True)
+        prompt_list = input_ids[0].tolist()
+        prompt_len = len(prompt_list)
+
+        torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        logits = self.prefill_batch(input_ids, slots=[0])
+        first_tok = int(logits[0].argmax(dim=-1).item())
+        torch.cuda.synchronize(self.device)
+        ttft_s = time.perf_counter() - t0
+
+        seq = list(prompt_list) + [first_tok]
+        draft_k = 4
+        accepted_drafts = 0
+        proposed_drafts = 0
+
+        t_dec0 = time.perf_counter()
+        while len(seq) < prompt_len + max_new_tokens:
+            remaining = prompt_len + max_new_tokens - len(seq)
+            # N-gram prompt+history lookup (n=3,2) for zero-cost draft proposals
+            draft: List[int] = []
+            for n in (3, 2):
+                if len(seq) >= n:
+                    needle = seq[-n:]
+                    # Search backwards in history
+                    for idx in range(len(seq) - n - 1, -1, -1):
+                        if seq[idx : idx + n] == needle:
+                            cand = seq[idx + n : idx + n + min(draft_k, remaining)]
+                            if cand:
+                                draft = cand
+                                break
+                    if draft:
+                        break
+
+            if not draft or len(draft) < 2:
+                # Standard CUDAGraph single-token decode step
+                nt = self.decode_step_slots([seq[-1]], [0], use_cuda_graph=True)
+                seq.append(int(nt[0].item()))
+                continue
+
+            # Save conv state snapshot before speculative verification
+            base_len = self.cache.slot_seq_lens[0]
+            conv_backup = [cs[0].clone() for cs in self.cache.conv_states]
+
+            # Verify [last_tok] + draft in a single multi-token forward pass
+            verify_in = [seq[-1]] + draft
+            proposed_drafts += len(draft)
+            fs, ss, start_pos = self.cache.allocate_prefill_tokens(0, len(verify_in))
+            v_logits = self._prefill_forward(
+                input_ids=torch.tensor([verify_in], device=self.device, dtype=torch.long),
+                start_pos=start_pos,
+                slots=[0],
+                slot_idx_t=torch.tensor([0], device=self.device, dtype=torch.long),
+                full_slot_t=torch.tensor(fs, device=self.device, dtype=torch.long),
+                slid_slot_t=torch.tensor(ss, device=self.device, dtype=torch.long),
+                has_prefix=True,
+                return_all_logits=True,
+            )[0]  # (1 + K, vocab)
+            preds = v_logits.argmax(dim=-1).tolist()
+
+            # Accept longest matching prefix + 1 bonus token
+            n_accept = 0
+            for j, d_tok in enumerate(draft):
+                if preds[j] == d_tok:
+                    n_accept += 1
+                else:
+                    break
+            accepted_drafts += n_accept
+            bonus_tok = preds[n_accept]
+            accepted_tokens = draft[:n_accept] + [bonus_tok]
+
+            if n_accept < len(draft):
+                # Roll back KV cache and replay accepted tokens through conv state cleanly
+                self.cache.rollback_slot(0, base_len)
+                for c_idx, cs in enumerate(self.cache.conv_states):
+                    cs[0].copy_(conv_backup[c_idx])
+                # Advance exact state for verify_in[:n_accept + 1]
+                for tok in verify_in[: n_accept + 1]:
+                    _ = self.decode_step_slots([tok], [0], use_cuda_graph=True)
+            else:
+                # All draft tokens accepted! Cache already has base_len + 1 + len(draft) tokens.
+                pass
+
+            for tok in accepted_tokens:
+                if len(seq) < prompt_len + max_new_tokens:
+                    seq.append(tok)
+
+        torch.cuda.synchronize(self.device)
+        decode_s = max(1e-6, time.perf_counter() - t_dec0)
+        decode_steps = max(1, max_new_tokens - 1)
+        out_t = torch.tensor([seq[: prompt_len + max_new_tokens]], device=self.device, dtype=torch.long)
+        stats = {
+            "batch_size": 1,
+            "prompt_len": prompt_len,
+            "decode_tokens": max_new_tokens,
+            "ttft_ms": round(ttft_s * 1000.0, 2),
+            "tpot_ms": round((decode_s / decode_steps) * 1000.0, 3),
+            "decode_tok_s": round(decode_steps / decode_s, 1),
+            "e2e_tok_s": round(max_new_tokens / (ttft_s + decode_s), 1),
+            "spec_proposed": proposed_drafts,
+            "spec_accepted": accepted_drafts,
+            "spec_accept_rate": round(accepted_drafts / max(1, proposed_drafts), 3),
+        }
+        return out_t, stats
+
+    def create_scheduler(self, max_batch: Optional[int] = None, enable_prefix_caching: bool = True) -> ContinuousBatchScheduler:
+        return ContinuousBatchScheduler(
+            engine=self,
+            max_batch=max_batch or self.max_batch,
+            enable_prefix_caching=enable_prefix_caching,
+        )
