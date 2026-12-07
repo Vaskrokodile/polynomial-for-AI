@@ -1,0 +1,9 @@
+{
+  "n_params": 14688256,
+  "train_samples": 1940,
+  "train_time_s": 21.3,
+  "heldout_cos": 0.4599,
+  "heldout_top1_accept": 0.1299,
+  "heldout_top5_recall": 0.2987,
+  "draft_head_bf16_us": 352.9
+}

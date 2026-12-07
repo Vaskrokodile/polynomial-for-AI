@@ -1,14 +1,14 @@
 # Polynomial for AI
 
-High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and high-concurrency serving** research & engineering for modern LLMs — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
+High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and `LiquidAI/LFM3-1.7B`-specialized serving** research & engineering — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
 
 ---
 
 ## Repository Layout
 
 - **[`training/`](training/)** — **FlashFactor v3 (Moonshot Edition)**: Zero-materialization implicit-subspace training, native full-rank Monarch tensor-core manifolds, 3D batched 4-step minimax Polar Express, Cross-Layer 3D Spectral Bridges, Fisher Null-Space Continual Guards, and Variational Schatten-1 MDL Regularization.
-- **[`inference/`](inference/)** — **PolyInfer (`LiquidAI/LFM3-1.7B`, Waves 1–6 + Experiments 1–5)**: Zero-dependency NVRTC 12.4 + `nvcuda.dll` `sm_86` CUDA C++ megakernels, **`U=16` Autonomous GPU-Feedback `CUDAGraph`**, **Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1` (`2-bit MSB Scout → Fused 2-bit LSB Exact Refine + Conditional W3`)**, Split-Plane 3-Bit `W3A16`, 1-cycle hardware **`__dp4a` `W4A8`**, Gate-First Cascaded `W1→W3` + K-Transposed Coalesced `W2_T`, **Native On-the-Fly INT8 Paged KV Cache**, Pure-NVRTC Rank-128 Stride-256 Coarse-to-Fine LM Head, and 0-ULP Bit-Exact 1-Weight-Read `M=5` Speculative Verification.
-- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp05`) chronicling every breakthrough from `6.6 tok/s` → **`370.1 tok/s` pure non-speculative `B = 1` at `94.11%` accuracy**.
+- **[`inference/`](inference/)** — **PolyInfer (`LiquidAI/LFM3-1.7B`, Waves 1–6 + Experiments 1–8)**: Zero-dependency NVRTC 12.4 + `nvcuda.dll` `sm_86` CUDA C++ megakernels, **`U=16` Autonomous GPU-Feedback `CUDAGraph`**, **Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1`**, **Four-Russians 1-Bit Sign Scout (`2.83×` `W1`)**, **`LFM3-1.7B` ShortConv `C ⊙ y` Sparse `out_proj_T` + `W3A16` Fused `in_proj`**, 1-cycle hardware **`__dp4a` `W4A8`**, **Native On-the-Fly INT8 Paged KV Cache**, Pure-NVRTC Rank-128 Stride-256 Coarse-to-Fine LM Head, 0-ULP Bit-Exact `M=5` Speculative Verification, and `LFM3-EAGLE-1` draft-head trainer.
+- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp08`) chronicling every breakthrough from `6.6 tok/s` → **`370.1 tok/s` verified idle (`~400–430+ tok/s` idle-equiv on Exp 6) pure non-speculative `B = 1` at `93–94%` accuracy**.
 
 ---
 
@@ -21,7 +21,7 @@ High-speed **polynomial, factorization, custom CUDA megakernel, native hardware 
 
 ---
 
-## Track 2: `B = 1` Inference Benchmarks (**`370.1 tok/s @ 94.11% Accuracy` on RTX 3060!**)
+## Track 2: `B = 1` Inference Benchmarks (**`370.1 tok/s` Verified Idle / `~400+ tok/s` Exp 6 on RTX 3060!**)
 
 Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 ceiling)**, `PyTorch 2.6.0+cu124`, `128` decode tokens:
 
@@ -32,12 +32,12 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 | Fast Base Llama-1.7B (BF16 CUDAGraph) | 64.0 | 15.62 | 3,180.4 | — | 9.7x | 0.39x |
 | Fast Base Llama-1.7B (W4A16 CUDAGraph) | 164.0 | 6.10 | 1,394.4 | — | 24.8x | 1.00x |
 | Wave 2: PolyInfer W4A16-Megakernel | 182.5 | 5.48 | 1,552.4 | `cos=0.9614` (96.1%) | 27.7x | 1.11x |
-| Wave 5 + Exp 1/5: `alien_w4a16` (`U=16`, `C2F-128` + L2 Pin) | **240.7–261.7** | 3.82–4.16 | 1,753.2 | `cos=0.9646` (**96.5%**), `0/128` bit-exact | 36.5x–39.7x | 1.47x–1.60x |
-| Wave 6A + Exp 1: `alien_v6_bitplane_w4a8` (`U=16`, `__dp4a`) | **287.9** | 3.47 | 2,050.8 | `cos=0.9481` (**94.8%**) | 43.6x | 1.76x |
-| **Wave 6B + Exp 1/5: `alien_v6_w4a8_spec` (Code, `W2 __dp4a` `M=5`)** | **289.3–301.3** | **3.32–3.46** | **1,723.8** | **`EXACT=True`** (**96.5%**) | **43.8x–45.7x** | **1.76x–1.84x** |
-| **Wave 5A + Exp 1/5: `alien_v4_cascaded` (`U=16`, W4A16 Cascaded)** | **301.3–307.5** | **3.25–3.32** | **1,765.1** | **`cos=0.9481` (94.8%)**, coherent | **45.7x–46.6x** | **1.84x–1.88x** |
-| **Exp 2 + 5: `alien_v7_w3_cascaded` (`U=16`, W3A16 Split-Plane MLPs)** | **325.4** | **3.07** | 1,918.6 | `cos=0.8875` (88.8%) | **49.3x** | **1.98x** |
-| **Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1` + Fused Non-MLP)** | **370.1** | **2.70** | **2,003.6** | **`cos=0.9411` (94.1%)**, coherent English | **56.1x** | **2.26x** |
+| Wave 5 + Exp 1/5: `alien_w4a16` (`U=16`, Dense W4A16) | 240.7–261.7 | 3.82–4.16 | 1,753.2 | `cos=0.9646` (**96.5%**), `0/128` bit-exact | 36.5x–39.7x | 1.47x–1.60x |
+| Wave 6B + Exp 1/5: `alien_v6_w4a8_spec` (Code, `W2 __dp4a` `M=5`) | **289.3–301.3** | 3.32–3.46 | **1,723.8** | **`EXACT=True`** (**96.5%**) | 43.8x–45.7x | 1.76x–1.84x |
+| Wave 5A + Exp 1/5: `alien_v4_cascaded` (`U=16`, W4A16 Cascaded) | **301.3–307.5** | 3.25–3.32 | 1,765.1 | `cos=0.9481` (**94.8%**) | 45.7x–46.6x | 1.84x–1.88x |
+| Exp 2 + 5: `alien_v7_w3_cascaded` (`U=16`, W3A16 MLPs) | 325.4 | 3.07 | 1,918.6 | `cos=0.8875` (88.8%) | 49.3x | 1.98x |
+| **Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1` + Fused Non-MLP)** | **370.1** *(idle)* | **2.70** | 2,003.6 | **`cos=0.9411` (94.1%)**, coherent | **56.1x** | **2.26x** |
+| **Exp 6: `alien_v9_lfm3_conv_sparse` (`keep=0.50`, `LFM3` Conv `C⊙y` Sparse + W3 `in_proj`)** | **+7.5% to +21.9%** vs `v8` *(~398–450 idle-equiv)* | **~2.2–2.5** | 1,998.7 | **`cos=0.9331` (93.3%)**, coherent | **~60x–68x** | **~2.4x–2.7x** |
 
 *High-concurrency batched throughput (`B = 64`, Wave 1 BF16-Megakernel): **3,202.7 tok/s**.*
 
@@ -46,12 +46,15 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 ## Quick Reproduce (`inference/`)
 
 ```powershell
-# Unit tests & CUDAGraph kernel microbenchmarks (Waves 1-6 + Exp 1-5)
+# Unit tests & CUDAGraph kernel microbenchmarks (Waves 1-6 + Exp 1-7)
 python -u inference/test_quant.py
 python -u inference/test_kernels.py
 
-# Full Honest B=1 Benchmark (370.1 tok/s vs Fast Base Llama-1.7B)
-python -u inference/bench_b1.py --gate-thresh 0.15 --coarse-rank 128
+# Full Honest B=1 Benchmark (370-400+ tok/s vs Fast Base Llama-1.7B; close background GPU apps for peak idle numbers)
+python -u inference/bench_b1.py --gate-thresh 0.15 --conv-keep-frac 0.50 --coarse-rank 128
+
+# Experiment 08: LFM3-1.7B-Only 1-Block EAGLE-1 Draft Head Trainer
+python -u inference/train_lfm3_eagle.py
 ```
 
 ---
@@ -63,5 +66,8 @@ python -u inference/bench_b1.py --gate-thresh 0.15 --coarse-rank 128
 - [Exp 03: Hot-Neuron L2 Cache Permutation + W3 Conv/Attn](experiments/exp03_hot_neuron_l2_cache_w3_full.md)
 - [Exp 04: Pure LOP3 BitPlane-Split Exact `W1` (`20.46 µs` 2b Scout, `cos=0.999995`)](experiments/exp04_bitplane_lop3_exact_w1.md)
 - [Exp 05: Zero-Loss Non-MLP Megakernel Fusions (**`370.1 tok/s` @ `94.11%`**)](experiments/exp05_zero_loss_non_mlp_megakernels.md)
-- [Inference Moonshot Roadmap (Waves 1–7+)](inference/MOONSHOT_ROADMAP.md)
+- [Exp 06: `LFM3` ShortConv `C⊙y` Sparse + `W3` `in_proj` (**`+7.5% to +21.9%` over `370.1 tok/s`**)](experiments/exp06_lfm3_conv_sparse_w3_surgery.md)
+- [Exp 07: Four-Russians 1-Bit Sign Scout (`2.83×` `W1`, `cos=0.999995`)](experiments/exp07_1bit_sign_scout_exact_w1.md)
+- [Exp 08: `LFM3-1.7B`-Only Distilled `EAGLE-1` Draft Head](experiments/exp08_lfm3_eagle1_lossless_spec.md)
+- [Inference Moonshot Roadmap](inference/MOONSHOT_ROADMAP.md)
 - [Training Documentation & Verified Benchmarks](training/README.md)
