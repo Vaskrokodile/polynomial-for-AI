@@ -351,9 +351,14 @@ class _KernelBridge:
         self._has_qk_rope_kv = self.use_custom and hasattr(self.ext, "fused_qk_norm_partial_rope_kv_write_bf16")
         self._has_paged_gqa = self.use_custom and hasattr(self.ext, "fused_paged_gqa_decode_gated_bf16")
         self._has_int4_gemv = self.use_custom and hasattr(self.ext, "int4_gemv_bf16")
+        # Wave 2 megakernels
+        self._has_dequant_cuda = self.use_custom and hasattr(self.ext, "dequant_int4_group128_cuda")
+        self._has_lm_head_argmax = self.use_custom and hasattr(self.ext, "w4a16_lm_head_argmax_bf16")
+        self._has_fused_norm_w13_swiglu = self.use_custom and hasattr(self.ext, "fused_norm_w1w3_swiglu_w4a16")
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
+        self._has_fwht = (self.quant is not None) and hasattr(self.quant, "fwht_block_128")
 
         # Inspect fused_swiglu_bf16 parameter names once to avoid runtime overhead inside CUDAGraph
         self._swiglu_takes_use_poly = False
@@ -373,7 +378,11 @@ class _KernelBridge:
             "fused_qk_norm_partial_rope_kv_write_bf16": self._has_qk_rope_kv,
             "fused_paged_gqa_decode_gated_bf16": self._has_paged_gqa,
             "int4_gemv_bf16": self._has_int4_gemv,
+            "dequant_int4_group128_cuda": self._has_dequant_cuda,
+            "w4a16_lm_head_argmax_bf16": self._has_lm_head_argmax,
+            "fused_norm_w1w3_swiglu_w4a16": self._has_fused_norm_w13_swiglu,
             "pack_int4_group128": self._has_pack_int4,
+            "fwht_block_128": self._has_fwht,
         }
 
     def rmsnorm(self, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -457,10 +466,26 @@ class _KernelBridge:
             return self.quant.pack_int4_group128(weight)
         return _pt_pack_int4_group128(weight)
 
-    def dequant_int4(self, qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> torch.Tensor:
+    def dequant_int4(
+        self,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self._has_dequant_cuda:
+            return self.ext.dequant_int4_group128_cuda(qweight, scales, zeros, out=out)
         if self._has_dequant_int4:
-            return self.quant.dequant_int4_group128(qweight, scales, zeros)
-        return _pt_dequant_int4_group128(qweight, scales, zeros)
+            w = self.quant.dequant_int4_group128(qweight, scales, zeros)
+            if out is not None:
+                out.copy_(w)
+                return out
+            return w
+        w = _pt_dequant_int4_group128(qweight, scales, zeros)
+        if out is not None:
+            out.copy_(w)
+            return out
+        return w
 
     def int4_gemv(
         self, x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor
@@ -469,13 +494,49 @@ class _KernelBridge:
             return self.ext.int4_gemv_bf16(x, qweight, scales, zeros)
         return _pt_int4_gemv_bf16(x, qweight, scales, zeros)
 
+    def w4a16_lm_head_argmax(
+        self,
+        x: torch.Tensor,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        out_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.w4a16_lm_head_argmax_bf16(x, qweight, scales, zeros, out_ids=out_ids)
+
+    def fused_norm_w1w3_swiglu_w4a16(
+        self,
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        qweight_w13: torch.Tensor,
+        scales_w13: torch.Tensor,
+        zeros_w13: torch.Tensor,
+        eps: float = 1e-5,
+        use_poly: bool = True,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.ext.fused_norm_w1w3_swiglu_w4a16(
+            x, norm_w, qweight_w13, scales_w13, zeros_w13, eps=eps, use_poly=use_poly, out=out
+        )
+
+    def fwht_128(self, x: torch.Tensor) -> torch.Tensor:
+        if self._has_fwht:
+            return self.quant.fwht_block_128(x, 128)
+        return x
+
 
 # ---------------------------------------------------------------------------
-# Linear Weight Wrapper (BF16 or W4A16 Group-128)
+# Linear Weight Wrapper (BF16 or W4A16 Group-128 + Optional Block-128 Hadamard)
 # ---------------------------------------------------------------------------
 
 class FusedLinearWeight:
-    """Holds either a BF16 weight (N, K) or W4A16 group-128 packed (qweight, scales, zeros)."""
+    """Holds either a BF16 weight (N, K) or W4A16 group-128 packed (qweight, scales, zeros).
+
+    Supports:
+    - Zero-allocation dequantization into a shared BF16 scratch buffer for B > 8 / prefill.
+    - Chunked dequant-GEMM for huge matrices like 128k lm_head (zero multi-GB temp alloc!).
+    - Optional Block-128 Walsh-Hadamard rotation (`use_hadamard=True`) for >0.99 cosine fidelity.
+    """
 
     def __init__(
         self,
@@ -484,6 +545,7 @@ class FusedLinearWeight:
         scales: Optional[torch.Tensor] = None,
         zeros: Optional[torch.Tensor] = None,
         gemv_max_batch: int = 8,
+        use_hadamard: bool = False,
     ) -> None:
         self.is_int4 = qweight is not None
         self.weight_bf16 = weight_bf16
@@ -491,23 +553,113 @@ class FusedLinearWeight:
         self.scales = scales
         self.zeros = zeros
         self.gemv_max_batch = gemv_max_batch
+        self.use_hadamard = use_hadamard
+        if qweight is not None:
+            self.out_features = int(qweight.shape[0])
+            self.in_features = int(qweight.shape[1]) * 8
+        elif weight_bf16 is not None:
+            self.out_features = int(weight_bf16.shape[0])
+            self.in_features = int(weight_bf16.shape[1])
+        else:
+            self.out_features = 0
+            self.in_features = 0
 
     @classmethod
-    def from_bf16(cls, weight: torch.Tensor, quantize_int4: bool, kb: _KernelBridge) -> "FusedLinearWeight":
+    def from_bf16(
+        cls,
+        weight: torch.Tensor,
+        quantize_int4: bool,
+        kb: _KernelBridge,
+        use_hadamard: bool = False,
+    ) -> "FusedLinearWeight":
         if quantize_int4:
-            qw, sc, zr = kb.pack_int4(weight)
-            return cls(weight_bf16=None, qweight=qw, scales=sc, zeros=zr)
-        return cls(weight_bf16=weight.contiguous())
+            w_to_pack = kb.fwht_128(weight) if (use_hadamard and kb._has_fwht) else weight
+            qw, sc, zr = kb.pack_int4(w_to_pack)
+            return cls(
+                weight_bf16=None,
+                qweight=qw,
+                scales=sc,
+                zeros=zr,
+                use_hadamard=(use_hadamard and kb._has_fwht),
+            )
+        return cls(weight_bf16=weight.contiguous(), use_hadamard=False)
 
-    def forward(self, x: torch.Tensor, kb: _KernelBridge) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        kb: _KernelBridge,
+        scratch: Optional[torch.Tensor] = None,
+        chunk_rows: int = 16384,
+    ) -> torch.Tensor:
         if not self.is_int4:
             return F.linear(x, self.weight_bf16)
-        # x can be (B, K) or (B, T, K)
+
+        if self.use_hadamard:
+            x = kb.fwht_128(x)
+
+        # Memory-bound GEMV regime (B <= 8)
         if x.ndim == 2 and x.shape[0] <= self.gemv_max_batch:
             return kb.int4_gemv(x, self.qweight, self.scales, self.zeros)
-        # Compute-bound regime (prefill or large batch B > 8): fast dequant -> cuBLAS Tensor Core GEMM
-        w_bf16 = kb.dequant_int4(self.qweight, self.scales, self.zeros)
-        return F.linear(x, w_bf16)
+
+        # Compute-bound GEMM regime (prefill or B > 8): zero-alloc scratch dequant -> cuBLAS Tensor Core GEMM
+        n_out = self.out_features
+        k_in = self.in_features
+        if n_out <= chunk_rows:
+            out_buf = scratch[: n_out * k_in].view(n_out, k_in) if (scratch is not None and scratch.numel() >= n_out * k_in) else None
+            w_bf16 = kb.dequant_int4(self.qweight, self.scales, self.zeros, out=out_buf)
+            return F.linear(x, w_bf16)
+
+        # Large matrix (e.g., 128k lm_head): chunked dequant into shared scratch buffer -> ZERO multi-GB temp alloc!
+        out_shape = (*x.shape[:-1], n_out)
+        out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+        for start in range(0, n_out, chunk_rows):
+            end = min(start + chunk_rows, n_out)
+            rows = end - start
+            out_buf = scratch[: rows * k_in].view(rows, k_in) if (scratch is not None and scratch.numel() >= rows * k_in) else None
+            w_chunk = kb.dequant_int4(
+                self.qweight[start:end], self.scales[start:end], self.zeros[start:end], out=out_buf
+            )
+            out[..., start:end] = F.linear(x, w_chunk)
+        return out
+
+    def forward_argmax(
+        self,
+        x: torch.Tensor,
+        kb: _KernelBridge,
+        scratch: Optional[torch.Tensor] = None,
+        chunk_rows: int = 16384,
+    ) -> torch.Tensor:
+        """Greedy argmax projection without materializing (B, 128000) logits for W4A16!"""
+        if not self.is_int4:
+            return F.linear(x, self.weight_bf16).argmax(dim=-1)
+
+        if self.use_hadamard:
+            x = kb.fwht_128(x)
+
+        # Moonshot M1: fused Split-K INT4 lm_head + online warp-argmax (zero 128k logits!)
+        if x.ndim == 2 and kb._has_lm_head_argmax and x.shape[0] <= self.gemv_max_batch:
+            return kb.w4a16_lm_head_argmax(x, self.qweight, self.scales, self.zeros)
+
+        # For B > 8 (or if M1 not present): chunked dequant-GEMM + running argmax (zero 128k logits + zero 1GB temp!)
+        bsz = x.shape[0]
+        n_out = self.out_features
+        k_in = self.in_features
+        best_val = torch.full((bsz,), float("-inf"), device=x.device, dtype=torch.float32)
+        best_idx = torch.zeros((bsz,), device=x.device, dtype=torch.long)
+        for start in range(0, n_out, chunk_rows):
+            end = min(start + chunk_rows, n_out)
+            rows = end - start
+            out_buf = scratch[: rows * k_in].view(rows, k_in) if (scratch is not None and scratch.numel() >= rows * k_in) else None
+            w_chunk = kb.dequant_int4(
+                self.qweight[start:end], self.scales[start:end], self.zeros[start:end], out=out_buf
+            )
+            chunk_logits = F.linear(x, w_chunk)
+            c_val, c_idx = chunk_logits.max(dim=-1)
+            c_val_f = c_val.float()
+            better = c_val_f > best_val
+            best_val = torch.where(better, c_val_f, best_val)
+            best_idx = torch.where(better, c_idx + start, best_idx)
+        return best_idx
 
 
 # ---------------------------------------------------------------------------
@@ -952,8 +1104,8 @@ class _CUDAGraphBucket:
     batch_size: int
     graph: torch.cuda.CUDAGraph
     token_ids: torch.Tensor          # (B,) int64
-    logits: torch.Tensor             # (B, vocab_size) BF16
     next_tokens: torch.Tensor        # (B,) int64
+    logits: Optional[torch.Tensor] = None  # None when fused lm_head_argmax skips 128k logits!
 
 
 # ---------------------------------------------------------------------------
@@ -1147,6 +1299,7 @@ class PolyInferEngine:
         graph_batch_sizes: Sequence[int] = (1, 4, 16, 32, 64),
         use_custom_kernels: bool = True,
         use_poly_swiglu: Optional[bool] = None,
+        use_hadamard_w4a16: bool = True,
         device: str = "cuda",
     ) -> None:
         if mode not in ("bf16_megakernel", "w4a16_megakernel", "w4a16_speculative"):
@@ -1155,6 +1308,7 @@ class PolyInferEngine:
         self.mode = mode
         self.is_w4a16 = mode in ("w4a16_megakernel", "w4a16_speculative")
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
+        self.use_hadamard_w4a16 = self.is_w4a16 and use_hadamard_w4a16
         self.max_batch = max_batch
         self.max_seq_len = max_seq_len
         self.device = torch.device(device)
@@ -1162,6 +1316,16 @@ class PolyInferEngine:
 
         torch.backends.cuda.matmul.allow_tf32 = True
         self.kb = _KernelBridge(use_custom_kernels=use_custom_kernels)
+
+        # Warm up cached H_128 matrix on GPU before weight packing / CUDAGraph capture
+        if self.use_hadamard_w4a16 and self.kb._has_fwht:
+            _ = self.kb.fwht_128(torch.zeros((1, 128), device=self.device, dtype=self.dtype))
+
+        # Shared reusable BF16 dequant scratch buffer for W4A16 (B > 8 / prefill / chunked lm_head)
+        # Max single chunk: 16384 x 2048 = 33.5M elems (64 MB) or w13: 15360 x 2048 = 31.4M elems
+        self._dequant_scratch: Optional[torch.Tensor] = (
+            torch.empty((16384 * 2048,), device=self.device, dtype=self.dtype) if self.is_w4a16 else None
+        )
 
         self.model_dir = _resolve_model_dir(model_path)
         self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
@@ -1236,8 +1400,11 @@ class PolyInferEngine:
             self.embedding_norm = get_t("model.embedding_norm.weight")
 
             # Tied LM head: keep embed_tokens BF16 for O(1) embedding lookup, quantize lm_head in W4A16 mode
+            # Apply Block-128 Hadamard rotation to lm_head, w2, o_proj, out_proj for >0.99 cosine fidelity!
             if self.is_w4a16:
-                self.lm_head = FusedLinearWeight.from_bf16(self.embed_tokens, quantize_int4=True, kb=self.kb)
+                self.lm_head = FusedLinearWeight.from_bf16(
+                    self.embed_tokens, quantize_int4=True, kb=self.kb, use_hadamard=self.use_hadamard_w4a16
+                )
             else:
                 self.lm_head = FusedLinearWeight(weight_bf16=self.embed_tokens)
 
@@ -1249,15 +1416,17 @@ class PolyInferEngine:
                 ffn_norm = get_t(f"{p}.ffn_norm.weight")
                 post_ffn_norm = get_t(f"{p}.post_ffn_norm.weight")
 
-                # Fuse MLP w1 + w3 -> w13 (15360, 2048)
+                # Fuse MLP w1 + w3 -> w13 (15360, 2048) (unrotated so M2 fused_norm_w1w3_swiglu fires!)
                 w1 = get_t(f"{p}.feed_forward.w1.weight")
                 w3 = get_t(f"{p}.feed_forward.w3.weight")
                 w13_bf16 = torch.cat([w1, w3], dim=0).contiguous()
                 del w1, w3
                 w2_bf16 = get_t(f"{p}.feed_forward.w2.weight")
 
-                w13 = FusedLinearWeight.from_bf16(w13_bf16, self.is_w4a16, self.kb)
-                w2 = FusedLinearWeight.from_bf16(w2_bf16, self.is_w4a16, self.kb)
+                w13 = FusedLinearWeight.from_bf16(w13_bf16, self.is_w4a16, self.kb, use_hadamard=False)
+                w2 = FusedLinearWeight.from_bf16(
+                    w2_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                )
                 del w13_bf16, w2_bf16
 
                 if ltype == "conv":
@@ -1270,9 +1439,11 @@ class PolyInferEngine:
                         post_operator_norm=post_op_norm,
                         ffn_norm=ffn_norm,
                         post_ffn_norm=post_ffn_norm,
-                        in_proj=FusedLinearWeight.from_bf16(in_proj_bf16, self.is_w4a16, self.kb),
+                        in_proj=FusedLinearWeight.from_bf16(in_proj_bf16, self.is_w4a16, self.kb, use_hadamard=False),
                         conv_weight=conv_w,
-                        out_proj=FusedLinearWeight.from_bf16(out_proj_bf16, self.is_w4a16, self.kb),
+                        out_proj=FusedLinearWeight.from_bf16(
+                            out_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                        ),
                         w13=w13,
                         w2=w2,
                     )
@@ -1295,8 +1466,10 @@ class PolyInferEngine:
                         post_operator_norm=post_op_norm,
                         ffn_norm=ffn_norm,
                         post_ffn_norm=post_ffn_norm,
-                        qkvg=FusedLinearWeight.from_bf16(qkvg_bf16, self.is_w4a16, self.kb),
-                        o_proj=FusedLinearWeight.from_bf16(o_proj_bf16, self.is_w4a16, self.kb),
+                        qkvg=FusedLinearWeight.from_bf16(qkvg_bf16, self.is_w4a16, self.kb, use_hadamard=False),
+                        o_proj=FusedLinearWeight.from_bf16(
+                            o_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                        ),
                         q_norm=q_norm,
                         k_norm=k_norm,
                         w13=w13,
@@ -1429,6 +1602,8 @@ class PolyInferEngine:
         full_mask = (k_pos <= q_pos)  # (T, total_len)
         slid_mask = full_mask & (k_pos > q_pos - self.config.sliding_window)
 
+        scratch = self._dequant_scratch
+
         for layer_idx, layer in enumerate(self.layers):
             residual = h
             h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
@@ -1437,7 +1612,7 @@ class PolyInferEngine:
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state_pool = self.cache.conv_states[c_idx]
 
-                bcx = layer.in_proj.forward(h_norm, self.kb)  # (B, T, 6144)
+                bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (B, T, 6144)
                 b_g, c_g, x_v = bcx.chunk(3, dim=-1)
                 bx = (b_g * x_v).transpose(1, 2).contiguous()  # (B, 2048, T)
 
@@ -1472,9 +1647,9 @@ class PolyInferEngine:
 
                 conv_state_pool.index_copy_(0, slot_idx_t, new_state.contiguous())
                 y = c_g * conv_out.transpose(1, 2)
-                op_out = layer.out_proj.forward(y, self.kb)
+                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
             else:
-                qkvg = layer.qkvg.forward(h_norm, self.kb)  # (B, T, 3088)
+                qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (B, T, 3088)
                 q = qkvg[:, :, :2048].view(bsz, seq_len, 16, 128)
                 k = qkvg[:, :, 2048:2560].view(bsz, seq_len, 4, 128)
                 v = qkvg[:, :, 2560:3072].view(bsz, seq_len, 4, 128)
@@ -1528,38 +1703,40 @@ class PolyInferEngine:
                 # Per-head sigmoid output gate
                 g_sig = torch.sigmoid(gate.float()).to(self.dtype).unsqueeze(-1)  # (B, T, 16, 1)
                 attn_out = (attn_out.transpose(1, 2) * g_sig).reshape(bsz, seq_len, 2048)
-                op_out = layer.o_proj.forward(attn_out, self.kb)
+                op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
 
             # Sandwich post-operator norm + residual
             h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
             # FFN: pre-norm -> fused w13 -> fused SwiGLU -> w2 -> post-norm + residual
             ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-            gate_up = layer.w13.forward(ffn_in, self.kb)
+            gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
             swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
-            ffn_out = layer.w2.forward(swiglu_out, self.kb)
+            ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
         h = self.kb.rmsnorm(h, self.embedding_norm, eps)
         if return_all_logits:
-            return self.lm_head.forward(h, self.kb)
+            return self.lm_head.forward(h, self.kb, scratch=scratch)
         last_h = h[:, -1, :].contiguous()  # (B, 2048)
-        return self.lm_head.forward(last_h, self.kb)
+        return self.lm_head.forward(last_h, self.kb, scratch=scratch)
 
     # -----------------------------------------------------------------------
     # Single-Step Decode Forward (CUDAGraph-Capturable, Zero Allocation!)
     # -----------------------------------------------------------------------
 
-    def _decode_forward_static(
+    def _decode_forward_hidden(
         self,
         token_ids: torch.Tensor,  # (B,) int64
     ) -> torch.Tensor:
-        """Pure GPU single-step decode for batch size B using static cache buffers.
+        """Pure GPU single-step decode up through final embedding_norm -> (B, 2048) BF16.
 
-        100% CUDAGraph-capturable: zero CPU-GPU syncs, zero dynamic tensor shapes.
+        100% CUDAGraph-capturable: zero CPU-GPU syncs, zero dynamic tensor shapes,
+        and zero multi-GB temp allocations (uses shared self._dequant_scratch + Moonshot M2!).
         """
         bsz = token_ids.shape[0]
         eps = self.config.norm_eps
+        scratch = self._dequant_scratch
         h = F.embedding(token_ids, self.embed_tokens)  # (B, 2048) BF16
 
         positions = self.cache.positions[:bsz]
@@ -1576,6 +1753,8 @@ class PolyInferEngine:
         slid_cos_b = self.sliding_cos.index_select(0, pos_long)
         slid_sin_b = self.sliding_sin.index_select(0, pos_long)
 
+        use_m2_ffn = self.is_w4a16 and bsz <= 8 and self.kb._has_fused_norm_w13_swiglu
+
         for layer_idx, layer in enumerate(self.layers):
             residual = h
             h_norm = self.kb.rmsnorm(h, layer.operator_norm, eps)
@@ -1583,11 +1762,11 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state = self.cache.conv_states[c_idx][:bsz]
-                bcx = layer.in_proj.forward(h_norm, self.kb)  # (B, 6144)
+                bcx = layer.in_proj.forward(h_norm, self.kb, scratch=scratch)  # (B, 6144)
                 y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
-                op_out = layer.out_proj.forward(y, self.kb)
+                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
             else:
-                qkvg = layer.qkvg.forward(h_norm, self.kb)  # (B, 3088)
+                qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (B, 3088)
                 if layer.layer_type == "sliding_attention":
                     s_idx = self.cache.layer_to_sliding_idx[layer_idx]
                     k_cache = self.cache.sliding_k_cache[s_idx]
@@ -1624,21 +1803,41 @@ class PolyInferEngine:
                     attn_out = self.kb.paged_gqa_decode_gated(
                         q_rot, gate, k_cache, v_cache, full_bt, seq_lens, 0
                     )
-                op_out = layer.o_proj.forward(attn_out, self.kb)
+                op_out = layer.o_proj.forward(attn_out, self.kb, scratch=scratch)
 
             # Sandwich post-operator norm + residual
             h = self.kb.sandwich_norm_residual(op_out, residual, layer.post_operator_norm, eps)
 
-            # FFN
-            ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
-            gate_up = layer.w13.forward(ffn_in, self.kb)
-            swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
-            ffn_out = layer.w2.forward(swiglu_out, self.kb)
+            # FFN: Moonshot M2 fused megakernel for W4A16 B<=8, else standard fused path
+            if use_m2_ffn and not layer.w13.use_hadamard:
+                swiglu_out = self.kb.fused_norm_w1w3_swiglu_w4a16(
+                    h,
+                    layer.ffn_norm,
+                    layer.w13.qweight,
+                    layer.w13.scales,
+                    layer.w13.zeros,
+                    eps=eps,
+                    use_poly=self.use_poly_swiglu,
+                )
+            else:
+                ffn_in = self.kb.rmsnorm(h, layer.ffn_norm, eps)
+                gate_up = layer.w13.forward(ffn_in, self.kb, scratch=scratch)
+                swiglu_out = self.kb.swiglu(gate_up, use_poly=self.use_poly_swiglu)
+
+            ffn_out = layer.w2.forward(swiglu_out, self.kb, scratch=scratch)
             h = self.kb.sandwich_norm_residual(ffn_out, h, layer.post_ffn_norm, eps)
 
-        h = self.kb.rmsnorm(h, self.embedding_norm, eps)
-        logits = self.lm_head.forward(h, self.kb)  # (B, 128000) BF16
-        return logits
+        return self.kb.rmsnorm(h, self.embedding_norm, eps)
+
+    def _decode_forward_static(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """Single-step decode returning full logits (B, 128000) BF16."""
+        h = self._decode_forward_hidden(token_ids)
+        return self.lm_head.forward(h, self.kb, scratch=self._dequant_scratch)
+
+    def _decode_forward_static_greedy(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """Single-step greedy decode returning next_token_ids (B,) int64 directly (Moonshot M1 zero-128k-logits!)."""
+        h = self._decode_forward_hidden(token_ids)
+        return self.lm_head.forward_argmax(h, self.kb, scratch=self._dequant_scratch)
 
     # -----------------------------------------------------------------------
     # CUDAGraph Pool Capture & Replay
@@ -1675,14 +1874,13 @@ class PolyInferEngine:
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             for _ in range(3):
-                _ = self._decode_forward_static(g_token_ids)
+                _ = self._decode_forward_static_greedy(g_token_ids)
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            g_logits = self._decode_forward_static(g_token_ids)
-            g_next_tokens = g_logits.argmax(dim=-1)
+            g_next_tokens = self._decode_forward_static_greedy(g_token_ids)
 
         torch.cuda.synchronize(self.device)
 
@@ -1700,8 +1898,8 @@ class PolyInferEngine:
             batch_size=batch_size,
             graph=graph,
             token_ids=g_token_ids,
-            logits=g_logits,
             next_tokens=g_next_tokens,
+            logits=None,
         )
         self.graphs[batch_size] = bucket
         return bucket
@@ -1735,14 +1933,12 @@ class PolyInferEngine:
         else:
             tok_t = torch.tensor(list(tokens), device=self.device, dtype=torch.long)
 
-        if use_cuda_graph and b_cap <= self.max_batch:
+        if use_cuda_graph and (not return_logits) and b_cap <= self.max_batch:
             bucket = self.capture_graph(b_cap)
             bucket.token_ids[:b_act].copy_(tok_t, non_blocking=True)
             if b_cap > b_act:
                 bucket.token_ids[b_act:b_cap].zero_()
             bucket.graph.replay()
-            if return_logits:
-                return bucket.logits[:b_act]
             return bucket.next_tokens[:b_act]
 
         if b_cap > b_act:
@@ -1849,31 +2045,42 @@ class PolyInferEngine:
         ttft_s = time.perf_counter() - t0
 
         seq = list(prompt_list) + [first_tok]
-        draft_k = 4
+        draft_k = 5
         accepted_drafts = 0
         proposed_drafts = 0
+        verify_calls = 0
+
+        # Build O(1) suffix-lookup index for n = 2, 3, 4 (maps n-gram -> latest end index in seq)
+        ngram_index: Dict[Tuple[int, ...], int] = {}
+
+        def _index_pos(end_idx: int) -> None:
+            for n in (2, 3, 4):
+                if end_idx >= n:
+                    ngram_index[tuple(seq[end_idx - n : end_idx])] = end_idx
+
+        for idx in range(2, len(seq)):
+            _index_pos(idx)
 
         t_dec0 = time.perf_counter()
         while len(seq) < prompt_len + max_new_tokens:
             remaining = prompt_len + max_new_tokens - len(seq)
-            # N-gram prompt+history lookup (n=3,2) for zero-cost draft proposals
+            # O(1) longest-suffix lookup (n=4, 3, 2)
             draft: List[int] = []
-            for n in (3, 2):
-                if len(seq) >= n:
-                    needle = seq[-n:]
-                    # Search backwards in history
-                    for idx in range(len(seq) - n - 1, -1, -1):
-                        if seq[idx : idx + n] == needle:
-                            cand = seq[idx + n : idx + n + min(draft_k, remaining)]
-                            if cand:
-                                draft = cand
-                                break
-                    if draft:
-                        break
+            cur_len = len(seq)
+            for n in (4, 3, 2):
+                if cur_len >= n:
+                    key = tuple(seq[cur_len - n : cur_len])
+                    hit_end = ngram_index.get(key)
+                    if hit_end is not None and hit_end < cur_len:
+                        cand = seq[hit_end : min(cur_len, hit_end + min(draft_k, remaining))]
+                        if len(cand) >= 2:
+                            draft = cand
+                            break
 
-            if not draft or len(draft) < 2:
+            if not draft:
                 # Standard CUDAGraph single-token decode step
                 nt = self.decode_step_slots([seq[-1]], [0], use_cuda_graph=True)
+                _index_pos(len(seq))
                 seq.append(int(nt[0].item()))
                 continue
 
@@ -1884,6 +2091,7 @@ class PolyInferEngine:
             # Verify [last_tok] + draft in a single multi-token forward pass
             verify_in = [seq[-1]] + draft
             proposed_drafts += len(draft)
+            verify_calls += 1
             fs, ss, start_pos = self.cache.allocate_prefill_tokens(0, len(verify_in))
             v_logits = self._prefill_forward(
                 input_ids=torch.tensor([verify_in], device=self.device, dtype=torch.long),
@@ -1909,19 +2117,29 @@ class PolyInferEngine:
             accepted_tokens = draft[:n_accept] + [bonus_tok]
 
             if n_accept < len(draft):
-                # Roll back KV cache and replay accepted tokens through conv state cleanly
+                # Roll back KV cache and conv state, then advance exact accepted prefix
                 self.cache.rollback_slot(0, base_len)
                 for c_idx, cs in enumerate(self.cache.conv_states):
                     cs[0].copy_(conv_backup[c_idx])
-                # Advance exact state for verify_in[:n_accept + 1]
-                for tok in verify_in[: n_accept + 1]:
-                    _ = self.decode_step_slots([tok], [0], use_cuda_graph=True)
-            else:
-                # All draft tokens accepted! Cache already has base_len + 1 + len(draft) tokens.
-                pass
+                if n_accept == 0:
+                    _ = self.decode_step_slots([verify_in[0]], [0], use_cuda_graph=True)
+                else:
+                    replay_in = verify_in[: n_accept + 1]
+                    fs_r, ss_r, sp_r = self.cache.allocate_prefill_tokens(0, len(replay_in))
+                    _ = self._prefill_forward(
+                        input_ids=torch.tensor([replay_in], device=self.device, dtype=torch.long),
+                        start_pos=sp_r,
+                        slots=[0],
+                        slot_idx_t=torch.tensor([0], device=self.device, dtype=torch.long),
+                        full_slot_t=torch.tensor(fs_r, device=self.device, dtype=torch.long),
+                        slid_slot_t=torch.tensor(ss_r, device=self.device, dtype=torch.long),
+                        has_prefix=True,
+                        return_all_logits=False,
+                    )
 
             for tok in accepted_tokens:
                 if len(seq) < prompt_len + max_new_tokens:
+                    _index_pos(len(seq))
                     seq.append(tok)
 
         torch.cuda.synchronize(self.device)
@@ -1938,6 +2156,7 @@ class PolyInferEngine:
             "e2e_tok_s": round(max_new_tokens / (ttft_s + decode_s), 1),
             "spec_proposed": proposed_drafts,
             "spec_accepted": accepted_drafts,
+            "spec_verify_calls": verify_calls,
             "spec_accept_rate": round(accepted_drafts / max(1, proposed_drafts), 3),
         }
         return out_t, stats

@@ -936,6 +936,572 @@ extern "C" __global__ void int4_gemv_bf16_batched_kernel(
         if (lane == 0) out[(long long)(b0 + 3) * N + n] = f32_to_bf16(acc3);
     }
 }
+
+// ============================================================================
+// 8. Wave 2: Zero-Temp-Alloc INT4 Group-128 Dequantize -> BF16 (uint4 writes)
+// ============================================================================
+extern "C" __global__ void dequant_int4_group128_cuda_kernel(
+    const unsigned int* __restrict__ qweight,
+    const unsigned short* __restrict__ scales,
+    const unsigned short* __restrict__ zeros,
+    unsigned short* __restrict__ out,
+    int N,
+    int K
+) {
+    int k_words = K >> 3;
+    int num_groups = K >> 7;
+    long long total_words = (long long)N * k_words;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_words) return;
+
+    int n = (int)(idx / k_words);
+    int wcol = (int)(idx - (long long)n * k_words);
+    int g = wcol >> 4;  // 16 uint32 words = 128 weights per group
+
+    long long g_off = (long long)n * num_groups + g;
+    float s = bf16_to_f32(scales[g_off]);
+    float z = bf16_to_f32(zeros[g_off]);
+    float neg_zs = -z * s;
+
+    unsigned int packed = qweight[idx];
+    float w[8];
+    dequant_word8(packed, s, neg_zs, w);
+
+    ((uint4*)out)[idx] = pack_uint4_bf16(w);
+}
+
+// ============================================================================
+// Helper: dot product of 8 INT4 weights in packed uint32 with two float4s
+// ============================================================================
+__device__ __forceinline__ void accum_word8_f4(
+    unsigned int packed,
+    float4 a,
+    float4 b,
+    float& dot_qx,
+    float& sum_x
+) {
+    sum_x += (a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w);
+    dot_qx = fmaf((float)(packed & 0xFu), a.x, dot_qx);
+    dot_qx = fmaf((float)((packed >> 4) & 0xFu), a.y, dot_qx);
+    dot_qx = fmaf((float)((packed >> 8) & 0xFu), a.z, dot_qx);
+    dot_qx = fmaf((float)((packed >> 12) & 0xFu), a.w, dot_qx);
+    dot_qx = fmaf((float)((packed >> 16) & 0xFu), b.x, dot_qx);
+    dot_qx = fmaf((float)((packed >> 20) & 0xFu), b.y, dot_qx);
+    dot_qx = fmaf((float)((packed >> 24) & 0xFu), b.z, dot_qx);
+    dot_qx = fmaf((float)((packed >> 28) & 0xFu), b.w, dot_qx);
+}
+
+__device__ __forceinline__ float dot_word8_f4_only(
+    unsigned int packed,
+    float4 a,
+    float4 b,
+    float dot_qx
+) {
+    dot_qx = fmaf((float)(packed & 0xFu), a.x, dot_qx);
+    dot_qx = fmaf((float)((packed >> 4) & 0xFu), a.y, dot_qx);
+    dot_qx = fmaf((float)((packed >> 8) & 0xFu), a.z, dot_qx);
+    dot_qx = fmaf((float)((packed >> 12) & 0xFu), a.w, dot_qx);
+    dot_qx = fmaf((float)((packed >> 16) & 0xFu), b.x, dot_qx);
+    dot_qx = fmaf((float)((packed >> 20) & 0xFu), b.y, dot_qx);
+    dot_qx = fmaf((float)((packed >> 24) & 0xFu), b.z, dot_qx);
+    dot_qx = fmaf((float)((packed >> 28) & 0xFu), b.w, dot_qx);
+    return dot_qx;
+}
+
+// ============================================================================
+// 9. Wave 2 (Moonshot M1): Fused W4A16 LM-Head + Argmax (Zero Logit HBM Write)
+// ============================================================================
+extern "C" __global__ void w4a16_lm_head_argmax_stage1_kernel(
+    const unsigned short* __restrict__ x,
+    const unsigned int* __restrict__ qweight,
+    const unsigned short* __restrict__ scales,
+    const unsigned short* __restrict__ zeros,
+    float* __restrict__ scratch_vals,
+    int* __restrict__ scratch_ids,
+    int V,
+    int K
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = blockIdx.y;
+
+    const uint4* x_vec = (const uint4*)(x + (long long)b * K);
+
+    int k_vec32 = K >> 5;
+    int k_words = K >> 3;
+    int num_groups = K >> 7;
+
+    // Contiguous vocab slice per block for optimal L2 cache locality
+    int rows_per_block = (V + gridDim.x - 1) / gridDim.x;
+    int v_start = blockIdx.x * rows_per_block;
+    int v_end = v_start + rows_per_block;
+    if (v_end > V) v_end = V;
+
+    float best_val = -3.402823466e+38f;
+    int best_idx = V;
+    bool has_val = false;
+
+    for (int v = v_start + warp_id; v < v_end; v += 8) {
+        const uint4* qw_row = (const uint4*)(qweight + (long long)v * k_words);
+        const unsigned short* sc_row = scales + (long long)v * num_groups;
+        const unsigned short* zr_row = zeros + (long long)v * num_groups;
+
+        float acc = 0.0f;
+        for (int i = lane; i < k_vec32; i += 32) {
+            uint4 qw = qw_row[i];
+            int g = i >> 2;
+            float s = bf16_to_f32(sc_row[g]);
+            float z = bf16_to_f32(zr_row[g]);
+
+            int x_base = i << 2;
+            float dot_qx = 0.0f;
+            float sum_x = 0.0f;
+            accum_word8(qw.x, x_vec[x_base + 0], dot_qx, sum_x);
+            accum_word8(qw.y, x_vec[x_base + 1], dot_qx, sum_x);
+            accum_word8(qw.z, x_vec[x_base + 2], dot_qx, sum_x);
+            accum_word8(qw.w, x_vec[x_base + 3], dot_qx, sum_x);
+            acc = fmaf(s, fmaf(-z, sum_x, dot_qx), acc);
+        }
+
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            if (!has_val || acc > best_val || (acc == best_val && v < best_idx)) {
+                best_val = acc;
+                best_idx = v;
+                has_val = true;
+            }
+        }
+    }
+
+    __shared__ float smem_mval[8];
+    __shared__ int smem_midx[8];
+    if (lane == 0) {
+        smem_mval[warp_id] = best_val;
+        smem_midx[warp_id] = best_idx;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv = smem_mval[0];
+        int bi = smem_midx[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            float cv = smem_mval[w];
+            int ci = smem_midx[w];
+            if (ci < V && (bi >= V || cv > bv || (cv == bv && ci < bi))) {
+                bv = cv;
+                bi = ci;
+            }
+        }
+        int out_off = b * gridDim.x + blockIdx.x;
+        scratch_vals[out_off] = bv;
+        scratch_ids[out_off] = bi;
+    }
+}
+
+extern "C" __global__ void w4a16_lm_head_argmax_stage2_kernel(
+    const float* __restrict__ scratch_vals,
+    const int* __restrict__ scratch_ids,
+    long long* __restrict__ out_ids,
+    int num_blocks
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    float val = -3.402823466e+38f;
+    int idx = 0x7FFFFFFF;
+    if (tid < num_blocks) {
+        val = scratch_vals[b * num_blocks + tid];
+        idx = scratch_ids[b * num_blocks + tid];
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float o_val = __shfl_down_sync(0xffffffffu, val, offset);
+        int o_idx = __shfl_down_sync(0xffffffffu, idx, offset);
+        if (o_val > val || (o_val == val && o_idx < idx)) {
+            val = o_val;
+            idx = o_idx;
+        }
+    }
+
+    __shared__ float smem_val[8];
+    __shared__ int smem_idx[8];
+    if (lane == 0) {
+        smem_val[warp_id] = val;
+        smem_idx[warp_id] = idx;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv = smem_val[0];
+        int bi = smem_idx[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            float cv = smem_val[w];
+            int ci = smem_idx[w];
+            if (cv > bv || (cv == bv && ci < bi)) {
+                bv = cv;
+                bi = ci;
+            }
+        }
+        out_ids[b] = (long long)bi;
+    }
+}
+
+// ============================================================================
+// 10. Wave 2 (Moonshot M2): Fused RMSNorm + W1/W3 INT4 GEMV + (Poly)SwiGLU
+// ============================================================================
+// B == 1 fast path: bank-conflict-free transposed float4 smem_xn (ZERO bank conflicts!)
+extern "C" __global__ void fused_norm_w1w3_swiglu_w4a16_b1_kernel(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ norm_w,
+    const unsigned int* __restrict__ qweight_w13,
+    const unsigned short* __restrict__ scales_w13,
+    const unsigned short* __restrict__ zeros_w13,
+    unsigned short* __restrict__ out,
+    int K,
+    int inter,
+    float eps,
+    int use_poly
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    const uint4* x_row = (const uint4*)x;
+    const uint4* nw_vec = (const uint4*)norm_w;
+    int vec_d = K >> 3;
+
+    __shared__ float smem_red[8];
+    // Transposed float4 layout: [(chunk * 8 + vec) * 32 + lane] -> ZERO bank conflicts!
+    __shared__ float4 smem_xn[512];
+
+    if (vec_d == 256) {
+        float xf[8];
+        unpack_uint4_bf16(x_row[tid], xf);
+        float ss = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) smem_red[warp_id] = ss;
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float val = (lane < 8) ? smem_red[lane] : 0.0f;
+            val = warp_reduce_sum(val);
+            if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+        }
+        __syncthreads();
+        float inv_rms = smem_red[0];
+
+        float wf[8];
+        unpack_uint4_bf16(nw_vec[tid], wf);
+        int i_idx = tid >> 2;      // 0..63
+        int p_idx = tid & 3;       // 0..3
+        int chunk = i_idx >> 5;    // 0..1
+        int l_idx = i_idx & 31;    // 0..31
+        smem_xn[(chunk * 8 + p_idx * 2 + 0) * 32 + l_idx] = make_float4(
+            xf[0] * inv_rms * wf[0], xf[1] * inv_rms * wf[1],
+            xf[2] * inv_rms * wf[2], xf[3] * inv_rms * wf[3]
+        );
+        smem_xn[(chunk * 8 + p_idx * 2 + 1) * 32 + l_idx] = make_float4(
+            xf[4] * inv_rms * wf[4], xf[5] * inv_rms * wf[5],
+            xf[6] * inv_rms * wf[6], xf[7] * inv_rms * wf[7]
+        );
+    } else {
+        float ss = 0.0f;
+        for (int idx = tid; idx < vec_d; idx += 256) {
+            float xf[8];
+            unpack_uint4_bf16(x_row[idx], xf);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) smem_red[warp_id] = ss;
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float val = (lane < 8) ? smem_red[lane] : 0.0f;
+            val = warp_reduce_sum(val);
+            if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+        }
+        __syncthreads();
+        float inv_rms = smem_red[0];
+
+        for (int idx = tid; idx < vec_d; idx += 256) {
+            float xf[8], wf[8];
+            unpack_uint4_bf16(x_row[idx], xf);
+            unpack_uint4_bf16(nw_vec[idx], wf);
+            int i_idx = idx >> 2;
+            int p_idx = idx & 3;
+            int chunk = i_idx >> 5;
+            int l_idx = i_idx & 31;
+            smem_xn[(chunk * 8 + p_idx * 2 + 0) * 32 + l_idx] = make_float4(
+                xf[0] * inv_rms * wf[0], xf[1] * inv_rms * wf[1],
+                xf[2] * inv_rms * wf[2], xf[3] * inv_rms * wf[3]
+            );
+            smem_xn[(chunk * 8 + p_idx * 2 + 1) * 32 + l_idx] = make_float4(
+                xf[4] * inv_rms * wf[4], xf[5] * inv_rms * wf[5],
+                xf[6] * inv_rms * wf[6], xf[7] * inv_rms * wf[7]
+            );
+        }
+    }
+    __syncthreads();
+
+    int r = blockIdx.x * 8 + warp_id;
+    if (r >= inter) return;
+
+    int k_vec32 = K >> 5;
+    int k_words = K >> 3;
+    int num_groups = K >> 7;
+
+    const uint4* qw1_row = (const uint4*)(qweight_w13 + (long long)r * k_words);
+    const unsigned short* sc1_row = scales_w13 + (long long)r * num_groups;
+    const unsigned short* zr1_row = zeros_w13 + (long long)r * num_groups;
+
+    const uint4* qw3_row = (const uint4*)(qweight_w13 + (long long)(inter + r) * k_words);
+    const unsigned short* sc3_row = scales_w13 + (long long)(inter + r) * num_groups;
+    const unsigned short* zr3_row = zeros_w13 + (long long)(inter + r) * num_groups;
+
+    float gate_acc = 0.0f;
+    float up_acc = 0.0f;
+
+    for (int i = lane; i < k_vec32; i += 32) {
+        int g = i >> 2;
+        int chunk = i >> 5;
+        int cbase = chunk * 256 + lane;
+        float4 a0 = smem_xn[cbase + 0];
+        float4 a1 = smem_xn[cbase + 32];
+        float4 a2 = smem_xn[cbase + 64];
+        float4 a3 = smem_xn[cbase + 96];
+        float4 a4 = smem_xn[cbase + 128];
+        float4 a5 = smem_xn[cbase + 160];
+        float4 a6 = smem_xn[cbase + 192];
+        float4 a7 = smem_xn[cbase + 224];
+
+        uint4 qw1 = qw1_row[i];
+        float s1 = bf16_to_f32(sc1_row[g]);
+        float z1 = bf16_to_f32(zr1_row[g]);
+        float dot1 = 0.0f;
+        float sum_x = 0.0f;
+        accum_word8_f4(qw1.x, a0, a1, dot1, sum_x);
+        accum_word8_f4(qw1.y, a2, a3, dot1, sum_x);
+        accum_word8_f4(qw1.z, a4, a5, dot1, sum_x);
+        accum_word8_f4(qw1.w, a6, a7, dot1, sum_x);
+        gate_acc = fmaf(s1, fmaf(-z1, sum_x, dot1), gate_acc);
+
+        uint4 qw3 = qw3_row[i];
+        float s3 = bf16_to_f32(sc3_row[g]);
+        float z3 = bf16_to_f32(zr3_row[g]);
+        float dot3 = 0.0f;
+        dot3 = dot_word8_f4_only(qw3.x, a0, a1, dot3);
+        dot3 = dot_word8_f4_only(qw3.y, a2, a3, dot3);
+        dot3 = dot_word8_f4_only(qw3.z, a4, a5, dot3);
+        dot3 = dot_word8_f4_only(qw3.w, a6, a7, dot3);
+        up_acc = fmaf(s3, fmaf(-z3, sum_x, dot3), up_acc);
+    }
+
+    gate_acc = warp_reduce_sum(gate_acc);
+    up_acc = warp_reduce_sum(up_acc);
+
+    if (lane == 0) {
+        float y = (use_poly ? poly_silu(gate_acc) : exact_silu(gate_acc)) * up_acc;
+        out[r] = f32_to_bf16(y);
+    }
+}
+
+// Batched B > 1 path: tiles up to 4 batch rows per block, loading W1/W3 ONCE for 4 rows!
+extern "C" __global__ void fused_norm_w1w3_swiglu_w4a16_batched_kernel(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ norm_w,
+    const unsigned int* __restrict__ qweight_w13,
+    const unsigned short* __restrict__ scales_w13,
+    const unsigned short* __restrict__ zeros_w13,
+    unsigned short* __restrict__ out,
+    int B,
+    int K,
+    int inter,
+    float eps,
+    int use_poly
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b0 = blockIdx.y * 4;
+    int bm = B - b0;
+    if (bm > 4) bm = 4;
+
+    const uint4* nw_vec = (const uint4*)norm_w;
+    int vec_d = K >> 3;
+
+    __shared__ float smem_red[8];
+    // 4 batch rows x 256 uint4 (BF16) = 16 KB, transposed [(chunk*4 + p)*32 + l] -> ZERO bank conflicts!
+    __shared__ uint4 smem_xn[4][256];
+
+    float wf[8];
+    if (vec_d == 256) {
+        unpack_uint4_bf16(nw_vec[tid], wf);
+    }
+
+    for (int m = 0; m < bm; ++m) {
+        const uint4* x_row = (const uint4*)(x + (long long)(b0 + m) * K);
+        if (vec_d == 256) {
+            float xf[8];
+            unpack_uint4_bf16(x_row[tid], xf);
+            float ss = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+            ss = warp_reduce_sum(ss);
+            if (lane == 0) smem_red[warp_id] = ss;
+            __syncthreads();
+            if (warp_id == 0) {
+                float val = (lane < 8) ? smem_red[lane] : 0.0f;
+                val = warp_reduce_sum(val);
+                if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+            }
+            __syncthreads();
+            float inv_rms = smem_red[0];
+            float of[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) of[j] = xf[j] * inv_rms * wf[j];
+            int i_idx = tid >> 2;
+            int p_idx = tid & 3;
+            int chunk = i_idx >> 5;
+            int l_idx = i_idx & 31;
+            smem_xn[m][(chunk * 4 + p_idx) * 32 + l_idx] = pack_uint4_bf16(of);
+        } else {
+            float ss = 0.0f;
+            for (int idx = tid; idx < vec_d; idx += 256) {
+                float xf[8];
+                unpack_uint4_bf16(x_row[idx], xf);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) ss = fmaf(xf[j], xf[j], ss);
+            }
+            ss = warp_reduce_sum(ss);
+            if (lane == 0) smem_red[warp_id] = ss;
+            __syncthreads();
+            if (warp_id == 0) {
+                float val = (lane < 8) ? smem_red[lane] : 0.0f;
+                val = warp_reduce_sum(val);
+                if (lane == 0) smem_red[0] = rsqrtf(val / (float)K + eps);
+            }
+            __syncthreads();
+            float inv_rms = smem_red[0];
+            for (int idx = tid; idx < vec_d; idx += 256) {
+                float xf[8], wl[8], of[8];
+                unpack_uint4_bf16(x_row[idx], xf);
+                unpack_uint4_bf16(nw_vec[idx], wl);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) of[j] = xf[j] * inv_rms * wl[j];
+                int i_idx = idx >> 2;
+                int p_idx = idx & 3;
+                int chunk = i_idx >> 5;
+                int l_idx = i_idx & 31;
+                smem_xn[m][(chunk * 4 + p_idx) * 32 + l_idx] = pack_uint4_bf16(of);
+            }
+        }
+        __syncthreads();
+    }
+
+    int r = blockIdx.x * 8 + warp_id;
+    if (r >= inter) return;
+
+    int k_vec32 = K >> 5;
+    int k_words = K >> 3;
+    int num_groups = K >> 7;
+
+    const uint4* qw1_row = (const uint4*)(qweight_w13 + (long long)r * k_words);
+    const unsigned short* sc1_row = scales_w13 + (long long)r * num_groups;
+    const unsigned short* zr1_row = zeros_w13 + (long long)r * num_groups;
+
+    const uint4* qw3_row = (const uint4*)(qweight_w13 + (long long)(inter + r) * k_words);
+    const unsigned short* sc3_row = scales_w13 + (long long)(inter + r) * num_groups;
+    const unsigned short* zr3_row = zeros_w13 + (long long)(inter + r) * num_groups;
+
+    float g_acc0 = 0.0f, g_acc1 = 0.0f, g_acc2 = 0.0f, g_acc3 = 0.0f;
+    float u_acc0 = 0.0f, u_acc1 = 0.0f, u_acc2 = 0.0f, u_acc3 = 0.0f;
+
+    for (int i = lane; i < k_vec32; i += 32) {
+        int g = i >> 2;
+        int chunk = i >> 5;
+        int cbase = chunk * 128 + lane;
+
+        uint4 qw1 = qw1_row[i];
+        float s1 = bf16_to_f32(sc1_row[g]);
+        float z1 = bf16_to_f32(zr1_row[g]);
+        float nzs1 = -z1 * s1;
+
+        uint4 qw3 = qw3_row[i];
+        float s3 = bf16_to_f32(sc3_row[g]);
+        float z3 = bf16_to_f32(zr3_row[g]);
+        float nzs3 = -z3 * s3;
+
+        unsigned int w1_words[4] = {qw1.x, qw1.y, qw1.z, qw1.w};
+        unsigned int w3_words[4] = {qw3.x, qw3.y, qw3.z, qw3.w};
+
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float w1f[8], w3f[8];
+            dequant_word8(w1_words[p], s1, nzs1, w1f);
+            dequant_word8(w3_words[p], s3, nzs3, w3f);
+            int sidx = cbase + p * 32;
+
+            uint4 x0 = smem_xn[0][sidx];
+            g_acc0 = dot_w8_x4(w1f, x0, g_acc0);
+            u_acc0 = dot_w8_x4(w3f, x0, u_acc0);
+            if (bm > 1) {
+                uint4 x1 = smem_xn[1][sidx];
+                g_acc1 = dot_w8_x4(w1f, x1, g_acc1);
+                u_acc1 = dot_w8_x4(w3f, x1, u_acc1);
+            }
+            if (bm > 2) {
+                uint4 x2 = smem_xn[2][sidx];
+                g_acc2 = dot_w8_x4(w1f, x2, g_acc2);
+                u_acc2 = dot_w8_x4(w3f, x2, u_acc2);
+            }
+            if (bm > 3) {
+                uint4 x3 = smem_xn[3][sidx];
+                g_acc3 = dot_w8_x4(w1f, x3, g_acc3);
+                u_acc3 = dot_w8_x4(w3f, x3, u_acc3);
+            }
+        }
+    }
+
+    g_acc0 = warp_reduce_sum(g_acc0);
+    u_acc0 = warp_reduce_sum(u_acc0);
+    if (lane == 0) {
+        float y = (use_poly ? poly_silu(g_acc0) : exact_silu(g_acc0)) * u_acc0;
+        out[(long long)(b0 + 0) * inter + r] = f32_to_bf16(y);
+    }
+    if (bm > 1) {
+        g_acc1 = warp_reduce_sum(g_acc1);
+        u_acc1 = warp_reduce_sum(u_acc1);
+        if (lane == 0) {
+            float y = (use_poly ? poly_silu(g_acc1) : exact_silu(g_acc1)) * u_acc1;
+            out[(long long)(b0 + 1) * inter + r] = f32_to_bf16(y);
+        }
+    }
+    if (bm > 2) {
+        g_acc2 = warp_reduce_sum(g_acc2);
+        u_acc2 = warp_reduce_sum(u_acc2);
+        if (lane == 0) {
+            float y = (use_poly ? poly_silu(g_acc2) : exact_silu(g_acc2)) * u_acc2;
+            out[(long long)(b0 + 2) * inter + r] = f32_to_bf16(y);
+        }
+    }
+    if (bm > 3) {
+        g_acc3 = warp_reduce_sum(g_acc3);
+        u_acc3 = warp_reduce_sum(u_acc3);
+        if (lane == 0) {
+            float y = (use_poly ? poly_silu(g_acc3) : exact_silu(g_acc3)) * u_acc3;
+            out[(long long)(b0 + 3) * inter + r] = f32_to_bf16(y);
+        }
+    }
+}
 """
 
 
@@ -1208,6 +1774,109 @@ def int4_gemv_bf16(
     return out
 
 
+_ARGMAX_SCRATCH: dict = {}
+
+
+def _get_argmax_scratch(device: torch.device, min_batch: int, num_blocks: int = 256) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (device, num_blocks)
+    pair = _ARGMAX_SCRATCH.get(key)
+    cap = max(128, min_batch)
+    if pair is None or pair[0].shape[0] < min_batch:
+        vals = torch.empty((cap, num_blocks), device=device, dtype=torch.float32)
+        ids = torch.empty((cap, num_blocks), device=device, dtype=torch.int32)
+        pair = (vals, ids)
+        _ARGMAX_SCRATCH[key] = pair
+    return pair
+
+
+def dequant_int4_group128_cuda(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-temp-allocation NVRTC CUDA kernel unpacking W4A16 group-128 directly to BF16."""
+    N, k_words = qweight.shape
+    K = k_words * 8
+    if out is None:
+        out = torch.empty((N, K), device=qweight.device, dtype=torch.bfloat16)
+
+    total_words = N * k_words
+    threads = 256
+    blocks = (total_words + threads - 1) // threads
+    k = _get_module().get_kernel("dequant_int4_group128_cuda_kernel")
+    k.launch((blocks,), (threads,), (qweight, scales, zeros, out, N, K))
+    return out
+
+
+def w4a16_lm_head_argmax_bf16(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    out_ids: Optional[torch.Tensor] = None,
+    scratch_vals: Optional[torch.Tensor] = None,
+    scratch_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused W4A16 LM-head + argmax without materializing (B, V) logits (CUDAGraph-safe)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    B, K = x.shape
+    V = qweight.shape[0]
+    num_blocks = 256
+
+    if out_ids is None:
+        out_ids = torch.empty((B,), device=x.device, dtype=torch.int64)
+    if scratch_vals is None or scratch_ids is None:
+        scratch_vals, scratch_ids = _get_argmax_scratch(x.device, B, num_blocks)
+
+    mod = _get_module()
+    k1 = mod.get_kernel("w4a16_lm_head_argmax_stage1_kernel")
+    k1.launch((num_blocks, B), (256,), (x, qweight, scales, zeros, scratch_vals, scratch_ids, V, K))
+
+    k2 = mod.get_kernel("w4a16_lm_head_argmax_stage2_kernel")
+    k2.launch((B,), (256,), (scratch_vals, scratch_ids, out_ids, num_blocks))
+    return out_ids
+
+
+def fused_norm_w1w3_swiglu_w4a16(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    qweight_w13: torch.Tensor,
+    scales_w13: torch.Tensor,
+    zeros_w13: torch.Tensor,
+    eps: float = 1e-5,
+    use_poly: bool = True,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused RMSNorm + W1/W3 W4A16 GEMV + (Poly)SwiGLU in ONE single megakernel."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    B, K = x.shape
+    inter = qweight_w13.shape[0] // 2
+    if out is None:
+        out = torch.empty((B, inter), device=x.device, dtype=torch.bfloat16)
+
+    grid_x = (inter + 7) // 8
+    mod = _get_module()
+    if B == 1:
+        k = mod.get_kernel("fused_norm_w1w3_swiglu_w4a16_b1_kernel")
+        k.launch(
+            (grid_x,),
+            (256,),
+            (x, norm_w, qweight_w13, scales_w13, zeros_w13, out, K, inter, float(eps), int(bool(use_poly))),
+        )
+    else:
+        grid_y = (B + 3) // 4
+        k = mod.get_kernel("fused_norm_w1w3_swiglu_w4a16_batched_kernel")
+        k.launch(
+            (grid_x, grid_y),
+            (256,),
+            (x, norm_w, qweight_w13, scales_w13, zeros_w13, out, B, K, inter, float(eps), int(bool(use_poly))),
+        )
+    return out
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -1216,4 +1885,7 @@ __all__ = [
     "fused_qk_norm_partial_rope_kv_write_bf16",
     "fused_paged_gqa_decode_gated_bf16",
     "int4_gemv_bf16",
+    "dequant_int4_group128_cuda",
+    "w4a16_lm_head_argmax_bf16",
+    "fused_norm_w1w3_swiglu_w4a16",
 ]

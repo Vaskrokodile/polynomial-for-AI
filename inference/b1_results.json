@@ -1,0 +1,61 @@
+[
+  {
+    "name": "HF Eager LFM3-1.7B (BF16)",
+    "tok_s": 6.6,
+    "tpot_ms": 151.108,
+    "peak_vram_mb": 3311.4,
+    "cos_sim": 1.0,
+    "greedy_32": "32/32"
+  },
+  {
+    "name": "HF Eager Base Llama-1.7B (BF16)",
+    "tok_s": 14.2,
+    "tpot_ms": 70.67,
+    "peak_vram_mb": 3155.7,
+    "cos_sim": null,
+    "greedy_32": "-"
+  },
+  {
+    "name": "Fast Base Llama-1.7B (BF16 CUDAGraph)",
+    "tok_s": 64.0,
+    "tpot_ms": 15.62,
+    "peak_vram_mb": 3180.4,
+    "cos_sim": null,
+    "greedy_32": "-"
+  },
+  {
+    "name": "Fast Base Llama-1.7B (W4A16 CUDAGraph)",
+    "tok_s": 164.0,
+    "tpot_ms": 6.1,
+    "peak_vram_mb": 1394.4,
+    "cos_sim": null,
+    "greedy_32": "-"
+  },
+  {
+    "name": "Ours: PolyInfer BF16-Megakernel (W2)",
+    "tok_s": 62.9,
+    "tpot_ms": 15.9,
+    "peak_vram_mb": 3385.6,
+    "cos_sim": 0.99985,
+    "top1_ok": true,
+    "greedy_32": "28/32"
+  },
+  {
+    "name": "Ours: PolyInfer W4A16-Megakernel (W2)",
+    "tok_s": 182.5,
+    "tpot_ms": 5.48,
+    "peak_vram_mb": 1552.4,
+    "cos_sim": 0.96143,
+    "top1_ok": true,
+    "greedy_32": "9/32"
+  },
+  {
+    "name": "Ours: PolyInfer W4A16-Speculative (W2)",
+    "tok_s": 77.0,
+    "tpot_ms": 12.99,
+    "peak_vram_mb": 1571.0,
+    "cos_sim": 1.0,
+    "top1_ok": true,
+    "greedy_32": "lossless"
+  }
+]

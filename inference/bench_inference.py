@@ -339,22 +339,50 @@ def main() -> None:
     all_results["PolyInfer-W4A16-ContinuousBatch"] = w4_cb
 
     # ------------------------------------------------------------------
-    # 3. PolyInferEngine — Mode C: w4a16_speculative (B=1)
+    # 3. PolyInferEngine — Mode C: w4a16_speculative (B=1, lossless!)
     # ------------------------------------------------------------------
     print("\n=== Mode 3: PolyInferEngine (w4a16_speculative, B=1) ===")
+    # 3a. Verify 100% lossless match against standard w4a16_megakernel greedy on a realistic code-edit prompt
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(str(eng_w4.model_dir), trust_remote_code=True)
+        code_prompt = (
+            "Rewrite the following Python function cleanly keeping the exact same structure and variable names, "
+            "changing only the docstrings:\n"
+            "def fused_rmsnorm_residual(hidden_states, residual, weight, eps=1e-5):\n"
+            "    variance = hidden_states.pow(2).mean(-1, keepdim=True)\n"
+            "    normed = hidden_states * torch.rsqrt(variance + eps) * weight\n"
+            "    return residual + normed\n\n"
+            "Rewritten function:\n"
+            "def fused_rmsnorm_residual(hidden_states, residual, weight, eps=1e-5):\n"
+        )
+        spec_ids = tok(code_prompt, return_tensors="pt")["input_ids"].to(dev, dtype=torch.long)
+    except Exception:
+        spec_ids = input_ids_1
+
+    eng_w4.mode = "w4a16_megakernel"
+    base_spec_out, base_spec_stats = eng_w4.generate_batch(
+        spec_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    )
+
     eng_w4.mode = "w4a16_speculative"
     # Warmup
-    _ = eng_w4.generate_batch(input_ids_1, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
+    _ = eng_w4.generate_batch(spec_ids, max_new_tokens=16, use_cuda_graph=True, ignore_eos=True)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
-    _, spec_stats = eng_w4.generate_batch(
-        input_ids_1, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
+    spec_out, spec_stats = eng_w4.generate_batch(
+        spec_ids, max_new_tokens=DECODE_TOKENS, use_cuda_graph=True, ignore_eos=True
     )
     spec_stats["peak_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024**2), 1)
+    exact_lossless = bool(torch.equal(base_spec_out, spec_out))
+    spec_stats["lossless_match"] = exact_lossless
+    spec_stats["baseline_w4a16_b1_tok_s"] = base_spec_stats["decode_tok_s"]
     print(
-        f"  [W4A16-Speculative] B= 1: decode={spec_stats['decode_tok_s']:>8.1f} tok/s | "
-        f"TPOT={spec_stats['tpot_ms']:>6.2f} ms | accept={spec_stats.get('spec_accept_rate', 0):.1%} | "
-        f"VRAM={spec_stats['peak_vram_mb']:>6.1f} MB"
+        f"  [W4A16-Speculative] B= 1: decode={spec_stats['decode_tok_s']:>8.1f} tok/s "
+        f"(vs {base_spec_stats['decode_tok_s']:.1f} base) | "
+        f"TPOT={spec_stats['tpot_ms']:>6.2f} ms | accept={spec_stats.get('spec_accept_rate', 0):.1%} "
+        f"({spec_stats.get('spec_accepted', 0)}/{spec_stats.get('spec_proposed', 0)}) | "
+        f"lossless={'EXACT' if exact_lossless else 'DIFF'} | VRAM={spec_stats['peak_vram_mb']:>6.1f} MB"
     )
     all_results["PolyInfer-W4A16-Speculative-B1"] = spec_stats
 

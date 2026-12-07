@@ -217,6 +217,21 @@ class _CudaDriverApi:
         ]
         dll.cuLaunchKernel.restype = ctypes.c_int
 
+        # Optional L2 cache persistence APIs (Ampere sm_80+)
+        self._has_stream_attr = hasattr(dll, "cuStreamSetAttribute")
+        if self._has_stream_attr:
+            dll.cuStreamSetAttribute.argtypes = [
+                ctypes.c_void_p,  # CUstream hStream
+                ctypes.c_int,     # CUstreamAttrID attr
+                ctypes.c_void_p,  # const CUstreamAttrValue *value
+            ]
+            dll.cuStreamSetAttribute.restype = ctypes.c_int
+
+        self._has_ctx_limit = hasattr(dll, "cuCtxSetLimit")
+        if self._has_ctx_limit:
+            dll.cuCtxSetLimit.argtypes = [ctypes.c_int, ctypes.c_size_t]
+            dll.cuCtxSetLimit.restype = ctypes.c_int
+
     def check(self, status: int, context: str = "") -> None:
         if status != 0:
             name_p = ctypes.c_char_p()
@@ -392,3 +407,68 @@ def compile_and_load(
     mod = CudaModule(ptx_bytes, name=name)
     _MODULE_CACHE[digest] = mod
     return mod
+
+
+class _CUaccessPolicyWindow(ctypes.Structure):
+    """64-byte padded CUstreamAttrValue carrying CUaccessPolicyWindow."""
+
+    _fields_ = [
+        ("base_ptr", ctypes.c_void_p),
+        ("num_bytes", ctypes.c_size_t),
+        ("hitRatio", ctypes.c_float),
+        ("hitProp", ctypes.c_int),
+        ("missProp", ctypes.c_int),
+        ("_pad", ctypes.c_ubyte * 32),
+    ]
+
+
+def pin_l2_window(
+    ptr: int,
+    num_bytes: int,
+    hit_ratio: float = 1.0,
+    stream: Optional[int] = None,
+) -> bool:
+    """Pin a device memory window (e.g. <= 3 MB conv-state) in Ampere L2 cache.
+
+    Uses `cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)` +
+    `cuStreamSetAttribute(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW)` with
+    graceful no-op fallback if unsupported on Windows WDDM.
+    Returns True if the access policy window was accepted by the CUDA driver.
+    """
+    try:
+        _ensure_cuda_context()
+        driver = get_cuda_driver()
+        if not driver._has_stream_attr or num_bytes <= 0 or ptr == 0:
+            return False
+
+        # Reserve persisting L2 budget (RTX 3060 has 3 MB total L2; cap at 3 MB)
+        if driver._has_ctx_limit:
+            CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
+            limit_bytes = min(int(num_bytes), 3 * 1024 * 1024)
+            driver.dll.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, limit_bytes)
+
+        CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1
+        CU_ACCESS_PROPERTY_STREAMING = 1
+        CU_ACCESS_PROPERTY_PERSISTING = 2
+
+        val = _CUaccessPolicyWindow()
+        val.base_ptr = ctypes.c_void_p(int(ptr))
+        val.num_bytes = ctypes.c_size_t(int(num_bytes))
+        val.hitRatio = ctypes.c_float(float(hit_ratio))
+        val.hitProp = CU_ACCESS_PROPERTY_PERSISTING
+        val.missProp = CU_ACCESS_PROPERTY_STREAMING
+
+        stream_ptr = (
+            ctypes.c_void_p(int(stream))
+            if stream is not None
+            else ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        )
+        status = driver.dll.cuStreamSetAttribute(
+            stream_ptr,
+            CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+            ctypes.byref(val),
+        )
+        return status == 0
+    except Exception:
+        return False
+

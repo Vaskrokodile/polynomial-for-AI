@@ -13,7 +13,10 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from cuda_runtime import pin_l2_window
 from kernels import (
+    dequant_int4_group128_cuda,
+    fused_norm_w1w3_swiglu_w4a16,
     fused_paged_gqa_decode_gated_bf16,
     fused_qk_norm_partial_rope_kv_write_bf16,
     fused_swiglu_bf16,
@@ -21,6 +24,7 @@ from kernels import (
     lfm3_shortconv_decode_bf16,
     rmsnorm_bf16,
     sandwich_norm_residual_bf16,
+    w4a16_lm_head_argmax_bf16,
 )
 
 
@@ -326,6 +330,68 @@ def main() -> None:
         ref_mm = ref_int4_gemv(x_in, qweight, scales, zeros)
         check_close(f"int4_gemv_bf16 B={bs} ({N}x{K})", got_mm, ref_mm, atol=3e-2, rtol=2e-2)
 
+    # 8. Wave 2: dequant_int4_group128_cuda
+    def ref_dequant(qw: torch.Tensor, sc: torch.Tensor, zr: torch.Tensor) -> torch.Tensor:
+        Nn, K8 = qw.shape
+        Kk = K8 * 8
+        shifts = torch.arange(8, device=qw.device, dtype=torch.int32) * 4
+        unpacked = ((qw.unsqueeze(-1) >> shifts) & 0xF).view(Nn, Kk // 128, 128).float()
+        return ((unpacked - zr.float().unsqueeze(-1)) * sc.float().unsqueeze(-1)).view(Nn, Kk).to(torch.bfloat16)
+
+    w_dq_orig = torch.randn((7680, 2048), device=dev, dtype=torch.bfloat16) * 0.05
+    qw_dq, sc_dq, zr_dq = pack_int4_w4a16(w_dq_orig)
+    ref_dq = ref_dequant(qw_dq, sc_dq, zr_dq)
+    got_dq = dequant_int4_group128_cuda(qw_dq, sc_dq, zr_dq)
+    check_close("dequant_int4_group128_cuda (7680x2048)", got_dq, ref_dq, atol=1e-4, rtol=1e-4)
+    dq_buf = torch.empty_like(got_dq)
+    dequant_int4_group128_cuda(qw_dq, sc_dq, zr_dq, out=dq_buf)
+    check_close("dequant_int4_group128_cuda prealloc", dq_buf, ref_dq, atol=1e-4, rtol=1e-4)
+
+    # 9. Wave 2 (Moonshot M1): w4a16_lm_head_argmax_bf16 (V=128000, K=2048)
+    V_lm, K_lm = 128000, 2048
+    w_lm = torch.randn((V_lm, K_lm), device=dev, dtype=torch.bfloat16) * 0.02
+    qw_lm, sc_lm, zr_lm = pack_int4_w4a16(w_lm)
+    del w_lm
+    for bs in [1, 4, 8]:
+        x_lm = torch.randn((bs, K_lm), device=dev, dtype=torch.bfloat16)
+        got_ids = w4a16_lm_head_argmax_bf16(x_lm, qw_lm, sc_lm, zr_lm)
+        ref_logits = int4_gemv_bf16(x_lm, qw_lm, sc_lm, zr_lm)
+        ref_ids = ref_logits.argmax(dim=-1)
+        assert got_ids.dtype == torch.int64 and got_ids.shape == (bs,)
+        match = bool(torch.equal(got_ids, ref_ids))
+        print(f"  [{'PASS' if match else 'FAIL'}] w4a16_lm_head_argmax_bf16 B={bs} (V=128000)   | exact_id_match={match} | ids={got_ids.tolist()}")
+        if not match:
+            raise AssertionError(f"LM head argmax mismatch for B={bs}: got {got_ids.tolist()} vs ref {ref_ids.tolist()}")
+
+    # 10. Wave 2 (Moonshot M2): fused_norm_w1w3_swiglu_w4a16 (K=2048, inter=7680)
+    inter_m2, K_m2 = 7680, 2048
+    w13_orig = torch.randn((2 * inter_m2, K_m2), device=dev, dtype=torch.bfloat16) * 0.05
+    qw_w13, sc_w13, zr_w13 = pack_int4_w4a16(w13_orig)
+    del w13_orig
+    shifts_m2 = torch.arange(8, device=dev, dtype=torch.int32) * 4
+    w13_deq_f32 = (
+        (((qw_w13.unsqueeze(-1) >> shifts_m2) & 0xF).view(2 * inter_m2, K_m2 // 128, 128).float() - zr_w13.float().unsqueeze(-1))
+        * sc_w13.float().unsqueeze(-1)
+    ).view(2 * inter_m2, K_m2)
+    nw_m2 = torch.randn(K_m2, device=dev, dtype=torch.bfloat16)
+    for bs in [1, 4, 8]:
+        x_m2 = torch.randn((bs, K_m2), device=dev, dtype=torch.bfloat16)
+        xf = x_m2.float()
+        ref_xn_f32 = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw_m2.float()
+        if bs > 1:
+            ref_xn_f32 = ref_xn_f32.to(torch.bfloat16).float()
+        ref_gu_f32 = ref_xn_f32 @ w13_deq_f32.t()
+        ref_m2 = (F.silu(ref_gu_f32[:, :inter_m2]) * ref_gu_f32[:, inter_m2:]).to(torch.bfloat16)
+        got_m2_exact = fused_norm_w1w3_swiglu_w4a16(x_m2, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=False)
+        check_close(f"fused_norm_w1w3_swiglu B={bs} (exact)", got_m2_exact, ref_m2, atol=3e-2, rtol=2e-2)
+        got_m2_poly = fused_norm_w1w3_swiglu_w4a16(x_m2, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True)
+        check_close(f"fused_norm_w1w3_swiglu B={bs} (poly)", got_m2_poly, ref_m2, atol=2.5e-1, rtol=3e-2)
+        assert float((got_m2_poly.float() - ref_m2.float()).abs().mean().item()) < 5e-3
+
+    # 11. Wave 2 (Moonshot M5): pin_l2_window smoke test
+    pinned = pin_l2_window(conv_state.data_ptr(), conv_state.numel() * conv_state.element_size())
+    print(f"  [PASS] pin_l2_window (conv_state {conv_state.numel()*2/1024:.1f} KB)        | accepted_by_driver={pinned}")
+
     # ========================================================================
     # 2. CUDAGraph Capture & Replay Test (all 7 kernels chained in one graph!)
     # ========================================================================
@@ -353,6 +419,9 @@ def main() -> None:
     s_sl = torch.tensor([1, 1, 1, 1], device=dev, dtype=torch.int32)
     s_attn_out = torch.empty((B_cg, n_qh * hd), device=dev, dtype=torch.bfloat16)
     s_gemv_out = torch.empty((B_cg, 2048), device=dev, dtype=torch.bfloat16)
+    s_dq_out = torch.empty((7680, 2048), device=dev, dtype=torch.bfloat16)
+    s_m2_out = torch.empty((B_cg, inter_m2), device=dev, dtype=torch.bfloat16)
+    s_lm_ids = torch.empty((B_cg,), device=dev, dtype=torch.int64)
 
     def run_all_kernels() -> None:
         rmsnorm_bf16(s_x, s_w, 1e-5, out=s_norm)
@@ -368,6 +437,9 @@ def main() -> None:
             out=s_attn_out, sliding_window=64, block_size=block_size,
         )
         int4_gemv_bf16(s_attn_out, qweight, scales, zeros, out=s_gemv_out)
+        dequant_int4_group128_cuda(qw_dq, sc_dq, zr_dq, out=s_dq_out)
+        fused_norm_w1w3_swiglu_w4a16(s_x, nw_m2, qw_w13, sc_w13, zr_w13, eps=1e-5, use_poly=True, out=s_m2_out)
+        w4a16_lm_head_argmax_bf16(s_x, qw_lm, sc_lm, zr_lm, out_ids=s_lm_ids)
 
     # Warmup on side stream before CUDAGraph capture
     side_stream = torch.cuda.Stream()
@@ -413,6 +485,16 @@ def main() -> None:
     check_close("CUDAGraph fused_qk_norm_rope_kv_write", s_q_out, ref_cg_q, atol=3e-2, rtol=2e-2)
     check_close("CUDAGraph fused_paged_gqa_decode_gated", s_attn_out, ref_cg_attn, atol=2e-2, rtol=2e-2)
     check_close("CUDAGraph int4_gemv_bf16", s_gemv_out, ref_cg_gemv, atol=3e-2, rtol=2e-2)
+    check_close("CUDAGraph dequant_int4_group128_cuda", s_dq_out, ref_dq, atol=1e-4, rtol=1e-4)
+    s_xf = s_x.float()
+    s_xn_f32 = (s_xf * torch.rsqrt(s_xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw_m2.float()).to(torch.bfloat16).float()
+    s_gu_f32 = s_xn_f32 @ w13_deq_f32.t()
+    ref_cg_m2 = (F.silu(s_gu_f32[:, :inter_m2]) * s_gu_f32[:, inter_m2:]).to(torch.bfloat16)
+    check_close("CUDAGraph fused_norm_w1w3_swiglu_w4a16", s_m2_out, ref_cg_m2, atol=2.5e-1, rtol=3e-2)
+    assert float((s_m2_out.float() - ref_cg_m2.float()).abs().mean().item()) < 5e-3
+    ref_cg_ids = int4_gemv_bf16(s_x, qw_lm, sc_lm, zr_lm).argmax(dim=-1)
+    assert torch.equal(s_lm_ids, ref_cg_ids), f"CUDAGraph LM argmax mismatch: {s_lm_ids} vs {ref_cg_ids}"
+    print(f"  [PASS] CUDAGraph w4a16_lm_head_argmax_bf16          | exact_id_match=True | ids={s_lm_ids.tolist()}")
 
     # ========================================================================
     # 3. Microbenchmarks vs Eager PyTorch (LFM3-1.7B shapes, B=1 and B=16)
@@ -541,6 +623,42 @@ def main() -> None:
             f"int4_gemv vs bf16 F.linear (B={bs}, 7680x2048)",
             lambda: int4_gemv_bf16(bx, qw_mlp, sc_mlp, zr_mlp, out=bo),
             lambda: F.linear(bx, w_mlp),
+        )
+
+    # Wave 2: dequant_int4_group128_cuda vs PyTorch FP32 unpack
+    dq_bench_out = torch.empty((7680, 2048), device=dev, dtype=torch.bfloat16)
+    report(
+        "dequant_int4_group128 (7680x2048)",
+        lambda: dequant_int4_group128_cuda(qw_dq, sc_dq, zr_dq, out=dq_bench_out),
+        lambda: ref_dequant(qw_dq, sc_dq, zr_dq),
+    )
+
+    # Wave 2 (M1): w4a16_lm_head_argmax vs int4_gemv+argmax (B=1, V=128000)
+    x_lm_b1 = torch.randn((1, 2048), device=dev, dtype=torch.bfloat16)
+    ids_b1 = torch.empty((1,), device=dev, dtype=torch.int64)
+    logits_b1 = torch.empty((1, 128000), device=dev, dtype=torch.bfloat16)
+    report(
+        "w4a16_lm_head_argmax vs gemv+argm (B=1)",
+        lambda: w4a16_lm_head_argmax_bf16(x_lm_b1, qw_lm, sc_lm, zr_lm, out_ids=ids_b1),
+        lambda: int4_gemv_bf16(x_lm_b1, qw_lm, sc_lm, zr_lm, out=logits_b1).argmax(dim=-1),
+    )
+
+    # Wave 2 (M2): fused_norm_w1w3_swiglu_w4a16 vs 3-kernel chain (B=1 and B=4)
+    for bs in [1, 4]:
+        xm = torch.randn((bs, 2048), device=dev, dtype=torch.bfloat16)
+        xn_tmp = torch.empty((bs, 2048), device=dev, dtype=torch.bfloat16)
+        gu_tmp = torch.empty((bs, 2 * 7680), device=dev, dtype=torch.bfloat16)
+        mo = torch.empty((bs, 7680), device=dev, dtype=torch.bfloat16)
+
+        def chain_3kernels() -> None:
+            rmsnorm_bf16(xm, nw_m2, 1e-5, out=xn_tmp)
+            int4_gemv_bf16(xn_tmp, qw_w13, sc_w13, zr_w13, out=gu_tmp)
+            fused_swiglu_bf16(gu_tmp, out=mo, use_poly=True)
+
+        report(
+            f"fused_norm_w1w3_swiglu vs 3-kern (B={bs})",
+            lambda: fused_norm_w1w3_swiglu_w4a16(xm, nw_m2, qw_w13, sc_w13, zr_w13, 1e-5, True, out=mo),
+            chain_3kernels,
         )
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
