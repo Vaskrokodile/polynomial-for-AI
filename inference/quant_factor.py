@@ -1943,6 +1943,147 @@ def dequant_bitplane_w1_lop3(
     return w.reshape(R, K).to(out_dtype)
 
 
+# =============================================================================
+# 11. Experiment 6 & 7: W3 Interleaved Conv BCX & 1-Bit/3-Bit BitPlane W1
+# =============================================================================
+
+
+def _pack_1bit_sequential(v: torch.Tensor) -> torch.Tensor:
+    """Pack 1-bit unsigned tensor `v (R, K)` in `{0, 1}` sequentially:
+    32 consecutive 1-bit elements per int32 (`elem k` at bit `k`).
+    """
+    R, K = v.shape
+    v4x8 = v.reshape(R, K // 32, 4, 8)
+    bytes_4 = (
+        v4x8[..., 0]
+        | (v4x8[..., 1] << 1)
+        | (v4x8[..., 2] << 2)
+        | (v4x8[..., 3] << 3)
+        | (v4x8[..., 4] << 4)
+        | (v4x8[..., 5] << 5)
+        | (v4x8[..., 6] << 6)
+        | (v4x8[..., 7] << 7)
+    )
+    return (
+        bytes_4[..., 0]
+        | (bytes_4[..., 1] << 8)
+        | (bytes_4[..., 2] << 16)
+        | (bytes_4[..., 3] << 24)
+    ).contiguous()
+
+
+@torch.no_grad()
+def interleave_conv_inproj_bcx_w3(
+    weight_in_proj: torch.Tensor,
+    group_size: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exp 6: Interleave stacked LFM3 conv `in_proj` `[B(D); C(D); x(D)]` -> `(D, 3, K)` -> `(3*D, K)`
+    (`[B0, C0, x0, B1, C1, x1, ...]`) and pack with `pack_w3_splitplane_g64`.
+
+    Returns `(q_lo, q_hi, scales, zeros)`.
+    """
+    if weight_in_proj.ndim != 2:
+        raise ValueError(
+            f"Expected 2D weight_in_proj tensor, got shape {tuple(weight_in_proj.shape)}"
+        )
+    out_features, in_features = weight_in_proj.shape
+    if out_features % 3 != 0:
+        raise ValueError(f"out_features ({out_features}) must be divisible by 3")
+    D = out_features // 3
+    interleaved = (
+        weight_in_proj.detach()
+        .reshape(3, D, in_features)
+        .transpose(0, 1)
+        .contiguous()
+        .reshape(out_features, in_features)
+    )
+    return pack_w3_splitplane_g64(interleaved, group_size=group_size)
+
+
+@torch.no_grad()
+def pack_bitplane_w1_1bit_3bit(
+    weight: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exp 7: Pack `W1 (R, K)` into 1-bit MSB sign plane + 3-bit split-plane remainder.
+
+    Uses the exact same per-group-128 asymmetric 4-bit quantization (`q4 in {0..15}`) as
+    `pack_int4_group128`, then splits `q4 = 8 * b1 + r3`:
+      - `w1_b1`:    int32    `(R, K // 32)` (1-bit MSB `(q4 >> 3) & 1`, elem `k` at bit `k`,
+                                             `1.96 MB` for `7680x2048`!)
+      - `w1_r3_lo`: int32    `(R, K // 16)` (2 LSBs `r3 & 3`, elem `k` at bits `2*k..2*k+1`)
+      - `w1_r3_hi`: int32    `(R, K // 32)` (1 MSB `(r3 >> 2) & 1`, elem `k` at bit `k`)
+      - `scales`:   bfloat16 `(R, K // group_size)`
+      - `zeros`:    bfloat16 `(R, K // group_size)`
+    Guarantees `8 * b1 + (r3_lo2 | (r3_hi1 << 2)) == q4` bit-exact (`max_abs = 0.0`).
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    R, K = weight.shape
+    if group_size % 32 != 0:
+        raise ValueError(f"group_size must be a multiple of 32, got {group_size}")
+    if K % group_size != 0 or K % 32 != 0:
+        raise ValueError(
+            f"in_features ({K}) must be divisible by group_size ({group_size}) and 32"
+        )
+
+    n_groups = K // group_size
+    w_f32 = weight.detach().to(torch.float32).reshape(R, n_groups, group_size)
+
+    w_min = w_f32.amin(dim=-1)
+    w_max = w_f32.amax(dim=-1)
+    span = w_max - w_min
+
+    is_const = span < 1e-8
+    scale_f32 = torch.where(is_const, w_min.abs().clamp_min(1e-6), span / 15.0)
+    zero_f32 = -w_min / scale_f32
+
+    scales = scale_f32.to(torch.bfloat16).contiguous()
+    zeros = zero_f32.to(torch.bfloat16).contiguous()
+
+    inv_scale = 1.0 / scales.float().unsqueeze(-1)
+    zero_b = zeros.float().unsqueeze(-1)
+    q4 = torch.round(w_f32 * inv_scale + zero_b).clamp_(0.0, 15.0).to(torch.int32).reshape(R, K)
+
+    b1 = (q4 >> 3) & 1
+    r3 = q4 & 7
+    w1_b1 = _pack_1bit_sequential(b1)
+    w1_r3_lo = _pack_2bit_sequential(r3 & 3)
+    w1_r3_hi = _pack_1bit_sequential((r3 >> 2) & 1)
+    return w1_b1, w1_r3_lo, w1_r3_hi, scales, zeros
+
+
+@torch.no_grad()
+def dequant_bitplane_w1_1bit_3bit(
+    w1_b1: torch.Tensor,
+    w1_r3_lo: torch.Tensor,
+    w1_r3_hi: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Reference dequantizer for `pack_bitplane_w1_1bit_3bit` (bit-exact with `dequant_int4_group128`)."""
+    R, n_b1 = w1_b1.shape
+    K = n_b1 * 32
+    n_groups = K // group_size
+    dev = w1_b1.device
+
+    shifts_1 = torch.arange(0, 32, 1, device=dev, dtype=torch.int32)
+    shifts_2 = torch.arange(0, 32, 2, device=dev, dtype=torch.int32)
+
+    b1 = ((w1_b1.unsqueeze(-1) >> shifts_1) & 0x1).reshape(R, K)
+    r3_lo = ((w1_r3_lo.unsqueeze(-1) >> shifts_2) & 0x3).reshape(R, K)
+    r3_hi = ((w1_r3_hi.unsqueeze(-1) >> shifts_1) & 0x1).reshape(R, K)
+    q4 = (b1 << 3) | (r3_hi << 2) | r3_lo
+
+    w = (
+        q4.reshape(R, n_groups, group_size).to(torch.float32)
+        - zeros.to(torch.float32).unsqueeze(-1)
+    ) * scales.to(torch.float32).unsqueeze(-1)
+    return w.reshape(R, K).to(out_dtype)
+
+
 __all__ = [
     "GROUP_SIZE",
     "DEFAULT_SVD_SENSITIVE_NAMES",
@@ -1980,4 +2121,7 @@ __all__ = [
     "permute_mlp_hot_neurons",
     "pack_bitplane_w1_lop3",
     "dequant_bitplane_w1_lop3",
+    "interleave_conv_inproj_bcx_w3",
+    "pack_bitplane_w1_1bit_3bit",
+    "dequant_bitplane_w1_1bit_3bit",
 ]

@@ -5229,6 +5229,206 @@ extern "C" __global__ void sandwich_norm_residual_b1_2048_kernel(
     for (int j = 0; j < 8; ++j) res_new[j] = fmaf(yf[j] * inv_rms, pw[j], rf[j]);
     ((uint4*)out)[tid] = pack_uint4_bf16(res_new);
 }
+
+// ============================================================================
+// 24. Experiment 6: Fused Conv in_proj (W4A16 & W3A16) + ShortConv L=7 + C*y Sparse Compact
+// ============================================================================
+extern "C" __global__ void fused_conv_inproj_shortconv_l7_sparse_w4a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const unsigned int* __restrict__ qweight_bcx,    // (6144, 256) int32 interleaved [B, C, x]
+    const unsigned short* __restrict__ scales_bcx,   // (6144, 16) BF16
+    const unsigned short* __restrict__ zeros_bcx,    // (6144, 16) BF16
+    unsigned short* __restrict__ conv_state,         // (1, 2048, 7) BF16 in-place
+    const unsigned short* __restrict__ conv_weight,  // (2048, 7) BF16
+    int* __restrict__ active_ids,                    // (2048,) int32
+    unsigned short* __restrict__ active_vals,        // (2048,) BF16
+    int* __restrict__ active_count,                  // (1,) int32
+    int D,
+    float conv_thresh
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ uint4 sm_x[2][4][32];
+    __shared__ float sm_sx[2][32];
+
+    float xf[8];
+    unpack_uint4_bf16(((const uint4*)x_norm)[tid], xf);
+    int i_idx = tid >> 2;
+    int p_idx = tid & 3;
+    int ch = i_idx >> 5;
+    int l = i_idx & 31;
+    sm_x[ch][p_idx][l] = make_uint4(
+        pack_f32_to_h2(xf[0], xf[4]), pack_f32_to_h2(xf[1], xf[5]),
+        pack_f32_to_h2(xf[2], xf[6]), pack_f32_to_h2(xf[3], xf[7])
+    );
+    float sx = ((xf[0] + xf[1]) + (xf[2] + xf[3])) + ((xf[4] + xf[5]) + (xf[6] + xf[7]));
+    sx += __shfl_xor_sync(0xffffffffu, sx, 1);
+    sx += __shfl_xor_sync(0xffffffffu, sx, 2);
+    if (p_idx == 0) sm_sx[ch][l] = sx;
+    __syncthreads();
+
+    int rows_per_blk = (D + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > D) r1 = D;
+
+    int g0 = lane >> 2;
+    int g1 = (lane + 32) >> 2;
+    float sx0 = sm_sx[0][lane];
+    float sx1 = sm_sx[1][lane];
+
+    for (int d = r0 + warp_id; d < r1; d += 8) {
+        int base_r = 3 * d;
+        float vals[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int row = base_r + k;
+            const uint4* qwr = (const uint4*)(qweight_bcx + (long long)row * 256);
+            uint4 q0 = __ldg(qwr + lane);
+            uint4 q1 = __ldg(qwr + lane + 32);
+            const unsigned short* scr = scales_bcx + (long long)row * 16;
+            const unsigned short* zrr = zeros_bcx  + (long long)row * 16;
+            float s0 = bf16_to_f32(__ldg(scr + g0)), z0 = bf16_to_f32(__ldg(zrr + g0));
+            float s1 = bf16_to_f32(__ldg(scr + g1)), z1 = bf16_to_f32(__ldg(zrr + g1));
+
+            unsigned int ah0 = 0u;
+            ah0 = dot_word8_lop3_h2(q0.x, sm_x[0][0][lane], ah0);
+            ah0 = dot_word8_lop3_h2(q0.y, sm_x[0][1][lane], ah0);
+            ah0 = dot_word8_lop3_h2(q0.z, sm_x[0][2][lane], ah0);
+            ah0 = dot_word8_lop3_h2(q0.w, sm_x[0][3][lane], ah0);
+            float acc = s0 * fmaf(8.0f - z0, sx0, h2_sum_to_f32(ah0));
+
+            unsigned int ah1 = 0u;
+            ah1 = dot_word8_lop3_h2(q1.x, sm_x[1][0][lane], ah1);
+            ah1 = dot_word8_lop3_h2(q1.y, sm_x[1][1][lane], ah1);
+            ah1 = dot_word8_lop3_h2(q1.z, sm_x[1][2][lane], ah1);
+            ah1 = dot_word8_lop3_h2(q1.w, sm_x[1][3][lane], ah1);
+            acc = fmaf(s1, fmaf(8.0f - z1, sx1, h2_sum_to_f32(ah1)), acc);
+
+            vals[k] = warp_reduce_sum(acc);
+        }
+
+        if (lane == 0) {
+            float b_gate = bf16_to_f32(f32_to_bf16(vals[0]));
+            float c_gate = bf16_to_f32(f32_to_bf16(vals[1]));
+            float x_in   = bf16_to_f32(f32_to_bf16(vals[2]));
+            unsigned short bx_h = f32_to_bf16(b_gate * x_in);
+
+            unsigned short* st = conv_state + (long long)d * 7;
+            const unsigned short* cw = conv_weight + (long long)d * 7;
+
+            unsigned short s0 = st[1], s1 = st[2], s2 = st[3];
+            unsigned short s3 = st[4], s4 = st[5], s5 = st[6], s6 = bx_h;
+            st[0] = s0; st[1] = s1; st[2] = s2;
+            st[3] = s3; st[4] = s4; st[5] = s5; st[6] = s6;
+
+            float y = 0.0f;
+            y = fmaf(bf16_to_f32(s0), bf16_to_f32(cw[0]), y);
+            y = fmaf(bf16_to_f32(s1), bf16_to_f32(cw[1]), y);
+            y = fmaf(bf16_to_f32(s2), bf16_to_f32(cw[2]), y);
+            y = fmaf(bf16_to_f32(s3), bf16_to_f32(cw[3]), y);
+            y = fmaf(bf16_to_f32(s4), bf16_to_f32(cw[4]), y);
+            y = fmaf(bf16_to_f32(s5), bf16_to_f32(cw[5]), y);
+            y = fmaf(bf16_to_f32(s6), bf16_to_f32(cw[6]), y);
+
+            float y_val = y * c_gate;
+            if (fabsf(y_val) >= conv_thresh) {
+                int idx = atomicAdd(active_count, 1);
+                active_ids[idx] = d;
+                active_vals[idx] = f32_to_bf16(y_val);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fused_conv_inproj_shortconv_l7_sparse_w3a16_kernel(
+    const unsigned short* __restrict__ x_norm,       // (1, 2048) BF16
+    const unsigned int* __restrict__ q_lo_bcx,       // (6144, 128) int32 interleaved [B, C, x]
+    const unsigned int* __restrict__ q_hi_bcx,       // (6144, 64) int32
+    const unsigned short* __restrict__ scales_bcx,   // (6144, 32) BF16 (group_size=64)
+    const unsigned short* __restrict__ zeros_bcx,    // (6144, 32) BF16
+    unsigned short* __restrict__ conv_state,         // (1, 2048, 7) BF16 in-place
+    const unsigned short* __restrict__ conv_weight,  // (2048, 7) BF16
+    int* __restrict__ active_ids,                    // (2048,) int32
+    unsigned short* __restrict__ active_vals,        // (2048,) BF16
+    int* __restrict__ active_count,                  // (1,) int32
+    int D,
+    float conv_thresh
+) {
+    int tid = threadIdx.x;     // 0..255 (8 warps)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ uint4 sm_x[8][32];
+    __shared__ float sm_sx[32];
+
+    float xf[8];
+    unpack_uint4_bf16(((const uint4*)x_norm)[tid], xf);
+    stage_x_w3_k2048_smem(xf, tid, sm_x, sm_sx);
+    __syncthreads();
+
+    int rows_per_blk = (D + gridDim.x - 1) / gridDim.x;
+    int r0 = blockIdx.x * rows_per_blk;
+    int r1 = r0 + rows_per_blk;
+    if (r1 > D) r1 = D;
+
+    float sx_l = sm_sx[lane];
+
+    for (int d = r0 + warp_id; d < r1; d += 8) {
+        int base_r = 3 * d;
+        float vals[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int row = base_r + k;
+            uint4 lo = __ldg((const uint4*)(q_lo_bcx + (long long)row * 128) + lane);
+            uint2 hi = __ldg((const uint2*)(q_hi_bcx + (long long)row * 64)  + lane);
+            float s = bf16_to_f32(__ldg(scales_bcx + (long long)row * 32 + lane));
+            float z = bf16_to_f32(__ldg(zeros_bcx  + (long long)row * 32 + lane));
+
+            unsigned int ah0 = 0u, ah1 = 0u;
+            ah0 = dot_word16_w3_h2(lo.x, hi.x & 0xFFFFu, sm_x[0][lane], sm_x[1][lane], ah0);
+            ah0 = dot_word16_w3_h2(lo.y, hi.x >> 16,     sm_x[2][lane], sm_x[3][lane], ah0);
+            ah1 = dot_word16_w3_h2(lo.z, hi.y & 0xFFFFu, sm_x[4][lane], sm_x[5][lane], ah1);
+            ah1 = dot_word16_w3_h2(lo.w, hi.y >> 16,     sm_x[6][lane], sm_x[7][lane], ah1);
+
+            float acc = s * fmaf(4.0f - z, sx_l, h2_sum_to_f32(ah0) + h2_sum_to_f32(ah1));
+            vals[k] = warp_reduce_sum(acc);
+        }
+
+        if (lane == 0) {
+            float b_gate = bf16_to_f32(f32_to_bf16(vals[0]));
+            float c_gate = bf16_to_f32(f32_to_bf16(vals[1]));
+            float x_in   = bf16_to_f32(f32_to_bf16(vals[2]));
+            unsigned short bx_h = f32_to_bf16(b_gate * x_in);
+
+            unsigned short* st = conv_state + (long long)d * 7;
+            const unsigned short* cw = conv_weight + (long long)d * 7;
+
+            unsigned short s0 = st[1], s1 = st[2], s2 = st[3];
+            unsigned short s3 = st[4], s4 = st[5], s5 = st[6], s6 = bx_h;
+            st[0] = s0; st[1] = s1; st[2] = s2;
+            st[3] = s3; st[4] = s4; st[5] = s5; st[6] = s6;
+
+            float y = 0.0f;
+            y = fmaf(bf16_to_f32(s0), bf16_to_f32(cw[0]), y);
+            y = fmaf(bf16_to_f32(s1), bf16_to_f32(cw[1]), y);
+            y = fmaf(bf16_to_f32(s2), bf16_to_f32(cw[2]), y);
+            y = fmaf(bf16_to_f32(s3), bf16_to_f32(cw[3]), y);
+            y = fmaf(bf16_to_f32(s4), bf16_to_f32(cw[4]), y);
+            y = fmaf(bf16_to_f32(s5), bf16_to_f32(cw[5]), y);
+            y = fmaf(bf16_to_f32(s6), bf16_to_f32(cw[6]), y);
+
+            float y_val = y * c_gate;
+            if (fabsf(y_val) >= conv_thresh) {
+                int idx = atomicAdd(active_count, 1);
+                active_ids[idx] = d;
+                active_vals[idx] = f32_to_bf16(y_val);
+            }
+        }
+    }
+}
 """
 
 
@@ -6700,6 +6900,88 @@ def fused_int4_gemv_2048_sandwich_residual_bf16(
     return out
 
 
+def fused_conv_inproj_shortconv_l7_sparse_w4a16(
+    x_norm: torch.Tensor,
+    qweight_bcx: torch.Tensor,
+    scales_bcx: torch.Tensor,
+    zeros_bcx: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_thresh: float,
+    active_ids: torch.Tensor,
+    active_vals: torch.Tensor,
+    active_count: torch.Tensor,
+    reset_count: bool = True,
+) -> None:
+    """Experiment 6: Fused W4A16 conv.in_proj + ShortConv L=7 + C*y sparse compaction."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    D = x_norm.shape[-1]
+    mod = _get_module()
+    if reset_count:
+        mod.get_kernel("zero_int32_kernel").launch((1,), (1,), (active_count,))
+    k = mod.get_kernel("fused_conv_inproj_shortconv_l7_sparse_w4a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x_norm,
+            qweight_bcx,
+            scales_bcx,
+            zeros_bcx,
+            conv_state,
+            conv_weight,
+            active_ids,
+            active_vals,
+            active_count,
+            D,
+            float(conv_thresh),
+        ),
+    )
+
+
+def fused_conv_inproj_shortconv_l7_sparse_w3a16(
+    x_norm: torch.Tensor,
+    q_lo_bcx: torch.Tensor,
+    q_hi_bcx: torch.Tensor,
+    scales_bcx: torch.Tensor,
+    zeros_bcx: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_thresh: float,
+    active_ids: torch.Tensor,
+    active_vals: torch.Tensor,
+    active_count: torch.Tensor,
+    reset_count: bool = True,
+) -> None:
+    """Experiment 6: Fused W3A16 Split-Plane G64 conv.in_proj + ShortConv L=7 + C*y sparse compaction."""
+    if not x_norm.is_contiguous():
+        x_norm = x_norm.contiguous()
+    D = x_norm.shape[-1]
+    mod = _get_module()
+    if reset_count:
+        mod.get_kernel("zero_int32_kernel").launch((1,), (1,), (active_count,))
+    k = mod.get_kernel("fused_conv_inproj_shortconv_l7_sparse_w3a16_kernel")
+    k.launch(
+        (84,),
+        (256,),
+        (
+            x_norm,
+            q_lo_bcx,
+            q_hi_bcx,
+            scales_bcx,
+            zeros_bcx,
+            conv_state,
+            conv_weight,
+            active_ids,
+            active_vals,
+            active_count,
+            D,
+            float(conv_thresh),
+        ),
+    )
+
+
 __all__ = [
     "rmsnorm_bf16",
     "sandwich_norm_residual_bf16",
@@ -6738,5 +7020,7 @@ __all__ = [
     "fused_w1_lo_refine_w3_w4a16",
     "fused_embed_rope_gather_b1",
     "fused_int4_gemv_2048_sandwich_residual_bf16",
+    "fused_conv_inproj_shortconv_l7_sparse_w4a16",
+    "fused_conv_inproj_shortconv_l7_sparse_w3a16",
     "pin_l2_window",
 ]

@@ -19,6 +19,7 @@ from quant_factor import (
     SpeculativeDecoder,
     build_coarse_to_fine_lm_head,
     calibrate_per_layer_gate_thresholds,
+    dequant_bitplane_w1_1bit_3bit,
     dequant_bitplane_w1_lop3,
     dequant_e8p_2bit,
     dequant_int4_group128,
@@ -28,6 +29,8 @@ from quant_factor import (
     get_e8p_codebook_256,
     get_hadamard_matrix,
     interleave_conv_inproj_bcx,
+    interleave_conv_inproj_bcx_w3,
+    pack_bitplane_w1_1bit_3bit,
     pack_bitplane_w1_int4,
     pack_bitplane_w1_lop3,
     pack_fused_qkv_int4,
@@ -869,6 +872,108 @@ def test_exp4_bitplane_w1_lop3(device: torch.device) -> None:
     print("  [PASS] Exp 4 sequential BitPlane W1 (LOP3 + FP16x2) verified.")
 
 
+def test_exp6_interleave_conv_inproj_bcx_w3(device: torch.device) -> None:
+    print("\n=== 13. Exp 6: W3 Interleaved Conv in_proj [B; C; x] -> (B_d, C_d, x_d) ===")
+    assert "interleave_conv_inproj_bcx_w3" in quant_factor.__all__
+
+    torch.manual_seed(606)
+    D, K = 2048, 2048
+    W_B = (torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    W_C = (torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    W_x = (torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    W_in_proj = torch.cat([W_B, W_C, W_x], dim=0).contiguous()
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    q_lo, q_hi, sc, zr = interleave_conv_inproj_bcx_w3(W_in_proj, group_size=64)
+    torch.cuda.synchronize()
+    pack_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert q_lo.shape == (3 * D, K // 16) and q_lo.dtype == torch.int32
+    assert q_hi.shape == (3 * D, K // 32) and q_hi.dtype == torch.int32
+    assert sc.shape == (3 * D, K // 64) and sc.dtype == torch.bfloat16
+    assert zr.shape == (3 * D, K // 64) and zr.dtype == torch.bfloat16
+
+    lo_b, hi_b, sc_b, zr_b = pack_w3_splitplane_g64(W_B, group_size=64)
+    lo_c, hi_c, sc_c, zr_c = pack_w3_splitplane_g64(W_C, group_size=64)
+    lo_x, hi_x, sc_x, zr_x = pack_w3_splitplane_g64(W_x, group_size=64)
+    assert torch.equal(q_lo[0::3], lo_b) and torch.equal(q_hi[0::3], hi_b)
+    assert torch.equal(q_lo[1::3], lo_c) and torch.equal(q_hi[1::3], hi_c)
+    assert torch.equal(q_lo[2::3], lo_x) and torch.equal(q_hi[2::3], hi_x)
+    assert torch.equal(sc[0::3], sc_b) and torch.equal(zr[0::3], zr_b)
+    assert torch.equal(sc[1::3], sc_c) and torch.equal(zr[1::3], zr_c)
+    assert torch.equal(sc[2::3], sc_x) and torch.equal(zr[2::3], zr_x)
+
+    W_rec = dequant_w3_splitplane_g64(q_lo, q_hi, sc, zr, group_size=64, out_dtype=torch.float32)
+    cos_b = F.cosine_similarity(W_rec[0::3].reshape(1, -1), W_B.float().reshape(1, -1)).item()
+    assert cos_b >= 0.980, f"W3 BCX cosine too low: {cos_b:.6f}"
+    print(
+        f"  6144x2048 W3 BCX pack={pack_ms:.2f} ms | 100% BIT-IDENTICAL row interleave | B-cos={cos_b:.6f}"
+    )
+    print("  [PASS] Exp 6 W3 interleaved conv in_proj BCX verified.")
+
+
+def test_exp7_bitplane_w1_1bit_3bit(device: torch.device) -> None:
+    print("\n=== 14. Exp 7: BitPlane-Sliced W1 (1-bit MSB Sign + 3-bit Remainder) ===")
+    assert "pack_bitplane_w1_1bit_3bit" in quant_factor.__all__
+    assert "dequant_bitplane_w1_1bit_3bit" in quant_factor.__all__
+
+    torch.manual_seed(707)
+    R, K = 7680, 2048
+    W1 = (torch.randn(R, K, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+
+    # Warmup
+    _ = pack_bitplane_w1_1bit_3bit(W1[:256])
+    torch.cuda.synchronize()
+
+    iters = 10
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        w1_b1, w1_r3_lo, w1_r3_hi, sc, zr = pack_bitplane_w1_1bit_3bit(W1)
+    torch.cuda.synchronize()
+    pack_ms = ((time.perf_counter() - t0) / iters) * 1000.0
+
+    assert w1_b1.shape == (R, K // 32) and w1_b1.dtype == torch.int32
+    assert w1_r3_lo.shape == (R, K // 16) and w1_r3_lo.dtype == torch.int32
+    assert w1_r3_hi.shape == (R, K // 32) and w1_r3_hi.dtype == torch.int32
+    assert sc.shape == (R, K // 128) and sc.dtype == torch.bfloat16
+    assert zr.shape == (R, K // 128) and zr.dtype == torch.bfloat16
+    b1_mb = w1_b1.numel() * 4 / (1000 * 1000)
+
+    # Exact bit identity: 8 * b1 + (r3_lo2 | (r3_hi1 << 2)) == q4
+    shifts_1 = torch.arange(0, 32, 1, device=device, dtype=torch.int32)
+    shifts_2 = torch.arange(0, 32, 2, device=device, dtype=torch.int32)
+    b1 = ((w1_b1.unsqueeze(-1) >> shifts_1) & 0x1).reshape(R, K)
+    r3_lo2 = ((w1_r3_lo.unsqueeze(-1) >> shifts_2) & 0x3).reshape(R, K)
+    r3_hi1 = ((w1_r3_hi.unsqueeze(-1) >> shifts_1) & 0x1).reshape(R, K)
+    q4_rebuilt = 8 * b1 + (r3_lo2 | (r3_hi1 << 2))
+
+    qw4_ref, sc_ref, zr_ref = pack_int4_group128(W1)
+    assert torch.equal(sc, sc_ref) and torch.equal(zr, zr_ref)
+    shifts_4 = torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+    q4_ref = ((qw4_ref.unsqueeze(-1) >> shifts_4) & 0xF).reshape(R, K)
+
+    q_max_abs = (q4_rebuilt - q4_ref).abs().max().item()
+    assert q_max_abs == 0, f"8*b1 + r3 != q4! max_abs={q_max_abs}"
+
+    w_13_f32 = dequant_bitplane_w1_1bit_3bit(w1_b1, w1_r3_lo, w1_r3_hi, sc, zr, out_dtype=torch.float32)
+    w_ref_f32 = dequant_int4_group128(qw4_ref, sc_ref, zr_ref, out_dtype=torch.float32)
+    f32_max_abs = (w_13_f32 - w_ref_f32).abs().max().item()
+    assert f32_max_abs == 0.0, f"FP32 dequant mismatch: {f32_max_abs}"
+
+    w_13_bf16 = dequant_bitplane_w1_1bit_3bit(w1_b1, w1_r3_lo, w1_r3_hi, sc, zr, out_dtype=torch.bfloat16)
+    w_ref_bf16 = dequant_int4_group128(qw4_ref, sc_ref, zr_ref, out_dtype=torch.bfloat16)
+    bf16_max_abs = (w_13_bf16.float() - w_ref_bf16.float()).abs().max().item()
+    assert bf16_max_abs == 0.0, f"BF16 dequant mismatch: {bf16_max_abs}"
+
+    print(
+        f"  7680x2048 1b+3b W1 pack={pack_ms:.2f} ms | w1_b1 size={b1_mb:.2f} MB\n"
+        f"  8*b1 + (r3_lo2 | (r3_hi1 << 2)) vs q4 max_abs={q_max_abs:.1f} | "
+        f"dequant vs dequant_int4_group128: FP32={f32_max_abs:.1e}, BF16={bf16_max_abs:.1e}"
+    )
+    print("  [PASS] Exp 7 1-bit/3-bit BitPlane W1 verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for RTX 3060 tests"
     device = torch.device("cuda")
@@ -885,6 +990,8 @@ def main() -> None:
     test_wave6_bitplane_w1_and_gate_calibration(device)
     test_exp2_w3_splitplane_and_hot_neuron_permute(device)
     test_exp4_bitplane_w1_lop3(device)
+    test_exp6_interleave_conv_inproj_bcx_w3(device)
+    test_exp7_bitplane_w1_1bit_3bit(device)
     print("\nALL TESTS PASSED SUCCESSFULLY.")
 
 

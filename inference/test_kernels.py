@@ -27,6 +27,8 @@ from kernels import (
     conditional_w3_mul_w4a16,
     dequant_int4_group128_cuda,
     dynamic_sparse_w2_w4a16,
+    fused_conv_inproj_shortconv_l7_sparse_w3a16,
+    fused_conv_inproj_shortconv_l7_sparse_w4a16,
     fused_conv_inproj_shortconv_l7_w4a16,
     fused_embed_rope_gather_b1,
     fused_int4_gemv_2048_sandwich_residual_bf16,
@@ -1767,6 +1769,134 @@ def main() -> None:
     print(f"  {'Embed + 4x RoPE gather (1-block vs 5 PyTorch)':<48s} | {t_e5_emb_pt:>10.2f} | {t_e5_emb_fused:>10.2f} | {t_e5_emb_pt/t_e5_emb_fused:>7.2f}x")
     print(f"  {'C2F-128 lm_head (pure-NVRTC proj + argmax)':<48s} | {'67.90*':>10s} | {t_e5_c2f_128:>10.2f} | {67.90/t_e5_c2f_128:>7.2f}x")
     print(f"  {'2048x2048 INT4 GEMV + Sandwich Residual (x24)':<48s} | {t_e5_g2048_2k:>10.2f} | {t_e5_g2048_fused:>10.2f} | {t_e5_g2048_2k/t_e5_g2048_fused:>7.2f}x")
+
+    # ========================================================================
+    # 13. Experiment 6: ShortConv C*y Sparse + W3A16 Fused conv.in_proj
+    # ========================================================================
+    print("\n=== 13. Experiment 6: ShortConv C*y Sparse + W3A16 Fused conv.in_proj ===")
+    D_c6 = 2048
+    e6_ids = torch.empty((D_c6,), device=dev, dtype=torch.int32)
+    e6_vals = torch.empty((D_c6,), device=dev, dtype=torch.bfloat16)
+    e6_cnt = torch.empty((1,), device=dev, dtype=torch.int32)
+    e6_out = torch.empty((1, D_c6), device=dev, dtype=torch.bfloat16)
+    e6_dense_mid = torch.empty((1, D_c6), device=dev, dtype=torch.bfloat16)
+    e6_dense_out = torch.empty((1, D_c6), device=dev, dtype=torch.bfloat16)
+
+    # Build conv.out_proj (2048, 2048) and its K-transposed W4A16 counterpart (R=2048!)
+    w_cout = torch.randn((D_c6, D_c6), device=dev, dtype=torch.bfloat16) * 0.03
+    qw_cout, sc_cout, zr_cout = pack_int4_w4a16(w_cout)
+    qw_cout_t, sc_cout_t, zr_cout_t = pack_int4_w4a16(w_cout.t().contiguous())
+
+    # 13A. Verify sparse W4A16 (thresh=0.0) + ktransposed_sparse_w2_sandwich_residual_w4a16 (R=2048!)
+    cs_e6_dense = torch.randn((1, D_c6, 7), device=dev, dtype=torch.bfloat16) * 0.5
+    cs_e6_sp = cs_e6_dense.clone()
+    fused_conv_inproj_shortconv_l7_w4a16(x_w4, qw_bcx_int, sc_bcx_int, zr_bcx_int, cs_e6_dense, conv_w, out=e6_dense_mid)
+    fused_int4_gemv_2048_sandwich_residual_bf16(e6_dense_mid, qw_cout, sc_cout, zr_cout, res1, pnw1, 1e-5, out=e6_dense_out)
+
+    fused_conv_inproj_shortconv_l7_sparse_w4a16(
+        x_w4, qw_bcx_int, sc_bcx_int, zr_bcx_int, cs_e6_sp, conv_w, 0.0,
+        e6_ids, e6_vals, e6_cnt, reset_count=True,
+    )
+    assert int(e6_cnt.item()) == D_c6, f"Expected all {D_c6} active at thresh=0, got {e6_cnt.item()}"
+    check_close("Exp6 W4A16 conv_state exact", cs_e6_sp, cs_e6_dense, atol=0.0, rtol=0.0)
+    ktransposed_sparse_w2_sandwich_residual_w4a16(
+        e6_ids, e6_vals, e6_cnt, qw_cout_t, sc_cout_t, zr_cout_t, res1, pnw1, 1e-5,
+        out=e6_out, self_reset_count=True,
+    )
+    assert int(e6_cnt.item()) == 0
+    # Reference using exact FP32 dequant of qw_cout_t (since w_cout vs w_cout.t() have distinct group-128 quantizations)
+    w_cout_t_f32 = (
+        (((qw_cout_t.unsqueeze(-1) >> shifts_m2) & 0xF).view(D_c6, D_c6 // 128, 128).float() - zr_cout_t.float().unsqueeze(-1))
+        * sc_cout_t.float().unsqueeze(-1)
+    ).view(D_c6, D_c6)
+    ref_e6_cout = (e6_dense_mid.float() @ w_cout_t_f32).to(torch.bfloat16)
+    ref_e6_res = ref_sandwich_norm_residual(ref_e6_cout, pnw1, res1, 1e-5)
+    cos_e6_w4 = float(F.cosine_similarity(e6_out.float().flatten(), ref_e6_res.float().flatten(), dim=0).item())
+    check_close("Exp6 W4A16 sparse Conv+out_proj_T (R=2048)", e6_out, ref_e6_res, atol=6.25e-2, rtol=1e-2)
+    assert cos_e6_w4 > 0.9999, f"Exp6 W4A16 Conv cos too low: {cos_e6_w4}"
+    print(f"  [PASS] Exp6 W4A16 sparse Conv+out_proj_T (R=2048)  | cos={cos_e6_w4:.6f}")
+
+    # 13B. Verify sparse W3A16 (thresh=0.0) against dequant_w3_splitplane_g64 FP32 reference
+    w_bcx_src = torch.randn((3 * D_c6, D_c6), device=dev, dtype=torch.bfloat16) * 0.03
+    qlo_bcx, qhi_bcx, sc_bcx_w3, zr_bcx_w3 = pack_w3_splitplane_g64(w_bcx_src)
+    w_bcx_w3_f32 = dequant_w3_splitplane_g64(qlo_bcx, qhi_bcx, sc_bcx_w3, zr_bcx_w3).float()
+    del w_bcx_src
+
+    cs_e6_w3 = cs_e6_dense.clone()
+    cs_e6_w3_ref = cs_e6_dense.clone()
+    fused_conv_inproj_shortconv_l7_sparse_w3a16(
+        x_w4, qlo_bcx, qhi_bcx, sc_bcx_w3, zr_bcx_w3, cs_e6_w3, conv_w, 0.0,
+        e6_ids, e6_vals, e6_cnt, reset_count=True,
+    )
+    assert int(e6_cnt.item()) == D_c6
+    e6_w3_mid = torch.zeros(D_c6, device=dev, dtype=torch.bfloat16)
+    e6_w3_mid[e6_ids.long()] = e6_vals
+    # Reference: interleaved [B, C, x] -> plain [B, C, x] for ref_shortconv_decode
+    bcx_int_f32 = (x_w4.float() @ w_bcx_w3_f32.t()).view(1, D_c6, 3).to(torch.bfloat16)
+    bcx_plain = torch.cat([bcx_int_f32[:, :, 0], bcx_int_f32[:, :, 1], bcx_int_f32[:, :, 2]], dim=-1)
+    ref_e6_w3_mid, _ = ref_shortconv_decode(bcx_plain, cs_e6_w3_ref, conv_w)
+    cos_e6_w3 = float(F.cosine_similarity(e6_w3_mid.float().flatten(), ref_e6_w3_mid.float().flatten(), dim=0).item())
+    assert cos_e6_w3 > 0.9999, f"Exp6 W3A16 Conv cos too low: {cos_e6_w3}"
+    print(f"  [PASS] Exp6 W3A16 sparse Conv (thresh=0)           | cos={cos_e6_w3:.6f}")
+
+    # 13C. Calibrate 65% sparsity threshold & CUDAGraph GPU-only full Conv block benchmarks
+    e6_thresh_w4 = float(e6_dense_mid.float().abs().flatten().sort().values[int(D_c6 * 0.65)].item())
+    e6_thresh_w3 = float(e6_w3_mid.float().abs().flatten().sort().values[int(D_c6 * 0.65)].item())
+    e6_cnt.zero_()
+
+    def run_conv_dense() -> None:
+        fused_conv_inproj_shortconv_l7_w4a16(x_w4, qw_bcx_int, sc_bcx_int, zr_bcx_int, cs_e6_dense, conv_w, out=e6_dense_mid)
+        fused_int4_gemv_2048_sandwich_residual_bf16(e6_dense_mid, qw_cout, sc_cout, zr_cout, res1, pnw1, 1e-5, out=e6_dense_out)
+
+    def run_conv_sp_w4() -> None:
+        fused_conv_inproj_shortconv_l7_sparse_w4a16(
+            x_w4, qw_bcx_int, sc_bcx_int, zr_bcx_int, cs_e6_sp, conv_w, e6_thresh_w4,
+            e6_ids, e6_vals, e6_cnt, reset_count=False,
+        )
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            e6_ids, e6_vals, e6_cnt, qw_cout_t, sc_cout_t, zr_cout_t, res1, pnw1, 1e-5,
+            out=e6_out, self_reset_count=True,
+        )
+
+    def run_conv_sp_w3() -> None:
+        fused_conv_inproj_shortconv_l7_sparse_w3a16(
+            x_w4, qlo_bcx, qhi_bcx, sc_bcx_w3, zr_bcx_w3, cs_e6_w3, conv_w, e6_thresh_w3,
+            e6_ids, e6_vals, e6_cnt, reset_count=False,
+        )
+        ktransposed_sparse_w2_sandwich_residual_w4a16(
+            e6_ids, e6_vals, e6_cnt, qw_cout_t, sc_cout_t, zr_cout_t, res1, pnw1, 1e-5,
+            out=e6_out, self_reset_count=True,
+        )
+
+    t_c6_dense = bench_graph_us(run_conv_dense)
+    t_c6_sp_w4 = bench_graph_us(run_conv_sp_w4)
+    t_c6_sp_w3 = bench_graph_us(run_conv_sp_w3)
+    t_c6_in_w4 = bench_graph_us(
+        lambda: fused_conv_inproj_shortconv_l7_sparse_w4a16(
+            x_w4, qw_bcx_int, sc_bcx_int, zr_bcx_int, cs_e6_sp, conv_w, e6_thresh_w4,
+            e6_ids, e6_vals, e6_cnt, reset_count=True,
+        )
+    )
+    t_c6_in_w3 = bench_graph_us(
+        lambda: fused_conv_inproj_shortconv_l7_sparse_w3a16(
+            x_w4, qlo_bcx, qhi_bcx, sc_bcx_w3, zr_bcx_w3, cs_e6_w3, conv_w, e6_thresh_w3,
+            e6_ids, e6_vals, e6_cnt, reset_count=True,
+        )
+    )
+    t_c6_out_sp = bench_graph_us(
+        lambda: ktransposed_sparse_w2_sandwich_residual_w4a16(
+            e6_ids, e6_vals, e6_cnt, qw_cout_t, sc_cout_t, zr_cout_t, res1, pnw1, 1e-5,
+            out=e6_out, self_reset_count=False,
+        )
+    )
+    e6_cnt.zero_()
+
+    print(f"  {'Experiment 6 Full Conv Block (CUDAGraph GPU-only)':<48s} | {'Time (us)':>10s} | {'Speedup':>8s}")
+    print("  " + "-" * 74)
+    print(f"  {'Dense W4A16 (in_proj+conv + out_proj+sand)':<48s} | {t_c6_dense:>10.2f} | {'1.00x':>8s}")
+    print(f"  {'Exp 6 Sparse W4A16 @ 65% sparse':<48s} | {t_c6_sp_w4:>10.2f} | {t_c6_dense/t_c6_sp_w4:>7.2f}x")
+    print(f"  {'Exp 6 Sparse W3A16 @ 65% sparse':<48s} | {t_c6_sp_w3:>10.2f} | {t_c6_dense/t_c6_sp_w3:>7.2f}x")
+    print(f"    -> Breakdown @ 65% sparse: in_w4={t_c6_in_w4:.2f} us | in_w3={t_c6_in_w3:.2f} us | out_proj_T+sand={t_c6_out_sp:.2f} us")
 
     print("\nALL KERNEL TESTS & CUDAGRAPH REPLAY PASSED!")
 

@@ -440,6 +440,16 @@ class _KernelBridge:
         self._has_fused_gemv2048_sand = self.use_custom and hasattr(
             self.ext, "fused_int4_gemv_2048_sandwich_residual_bf16"
         )
+        # Experiment 6: LFM3-specialized Conv-Sparse (W4A16 & W3A16 interleaved bcx + sparse out_proj_t)
+        self._has_conv_sparse_w4 = self.use_custom and hasattr(
+            self.ext, "fused_conv_inproj_shortconv_l7_sparse_w4a16"
+        )
+        self._has_conv_sparse_w3 = self.use_custom and hasattr(
+            self.ext, "fused_conv_inproj_shortconv_l7_sparse_w3a16"
+        )
+        self._has_interleave_bcx_w3 = (self.quant is not None) and hasattr(
+            self.quant, "interleave_conv_inproj_bcx_w3"
+        )
 
         self._has_pack_int4 = (self.quant is not None) and hasattr(self.quant, "pack_int4_group128")
         self._has_dequant_int4 = (self.quant is not None) and hasattr(self.quant, "dequant_int4_group128")
@@ -526,6 +536,9 @@ class _KernelBridge:
             "pack_bitplane_w1_lop3": self._has_pack_bp_lop3,
             "fused_embed_rope_gather_b1": self._has_fused_embed_rope,
             "fused_int4_gemv_2048_sandwich_residual_bf16": self._has_fused_gemv2048_sand,
+            "fused_conv_inproj_shortconv_l7_sparse_w4a16": self._has_conv_sparse_w4,
+            "fused_conv_inproj_shortconv_l7_sparse_w3a16": self._has_conv_sparse_w3,
+            "interleave_conv_inproj_bcx_w3": self._has_interleave_bcx_w3,
             "pack_bitplane_w1_int4": self._has_pack_bp_w1,
             "calibrate_per_layer_gate_thresholds": self._has_cal_gate_thresh,
             "pack_int4_group128": self._has_pack_int4,
@@ -1247,6 +1260,65 @@ class _KernelBridge:
     ) -> torch.Tensor:
         return self.ext.fused_int4_gemv_2048_sandwich_residual_bf16(
             x, qweight, scales, zeros, residual, post_norm_w, eps=eps, out=out
+        )
+
+    # Experiment 6: LFM3-specialized Conv-Sparse kernels
+    def fused_conv_inproj_shortconv_l7_sparse_w4a16(
+        self,
+        x_norm: torch.Tensor,
+        qweight_bcx: torch.Tensor,
+        scales_bcx: torch.Tensor,
+        zeros_bcx: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_thresh: float,
+        active_ids: torch.Tensor,
+        active_act: torch.Tensor,
+        active_count: torch.Tensor,
+        reset_count: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.fused_conv_inproj_shortconv_l7_sparse_w4a16(
+            x_norm,
+            qweight_bcx,
+            scales_bcx,
+            zeros_bcx,
+            conv_state,
+            conv_weight,
+            float(conv_thresh),
+            active_ids,
+            active_act,
+            active_count,
+            reset_count=reset_count,
+        )
+
+    def fused_conv_inproj_shortconv_l7_sparse_w3a16(
+        self,
+        x_norm: torch.Tensor,
+        qlo_bcx: torch.Tensor,
+        qhi_bcx: torch.Tensor,
+        scales_bcx: torch.Tensor,
+        zeros_bcx: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_thresh: float,
+        active_ids: torch.Tensor,
+        active_act: torch.Tensor,
+        active_count: torch.Tensor,
+        reset_count: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.ext.fused_conv_inproj_shortconv_l7_sparse_w3a16(
+            x_norm,
+            qlo_bcx,
+            qhi_bcx,
+            scales_bcx,
+            zeros_bcx,
+            conv_state,
+            conv_weight,
+            float(conv_thresh),
+            active_ids,
+            active_act,
+            active_count,
+            reset_count=reset_count,
         )
 
 
@@ -1983,9 +2055,9 @@ class _ConvLayerWeights:
     post_operator_norm: torch.Tensor
     ffn_norm: torch.Tensor
     post_ffn_norm: torch.Tensor
-    in_proj: FusedLinearWeight       # (6144, 2048) standard or interleaved bcx
+    in_proj: FusedLinearWeight       # (6144, 2048) standard or interleaved bcx (W4A16 or W3A16)
     conv_weight: torch.Tensor        # (2048, 7) BF16
-    out_proj: FusedLinearWeight      # (2048, 2048)
+    out_proj: Optional[FusedLinearWeight]  # (2048, 2048) — None on v9 sparse-conv layers
     w13: Optional[FusedLinearWeight] # (15360, 2048) — None on cascaded/bitplane/w3 layers
     w2: Optional[FusedLinearWeight]  # (2048, 7680)  — None on cascaded/bitplane/w3 layers
     in_proj_interleaved: bool = False
@@ -1995,6 +2067,9 @@ class _ConvLayerWeights:
     bitplane_mlp: Optional[_BitplaneMLPWeights] = None
     w3_cascaded_mlp: Optional[_W3CascadedMLPWeights] = None
     bitplane_lop3_mlp: Optional[_BitplaneLop3MLPWeights] = None
+    out_proj_t_qw: Optional[torch.Tensor] = None
+    out_proj_t_sc: Optional[torch.Tensor] = None
+    out_proj_t_zr: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -2271,6 +2346,7 @@ class PolyInferEngine:
         "alien_v7_w3_cascaded",
         "alien_v7_w3_full_cached",
         "alien_v8_bitplane_lop3",
+        "alien_v9_lfm3_conv_sparse",
     )
 
     def __init__(
@@ -2286,6 +2362,7 @@ class PolyInferEngine:
         sparse_w2_thresh: float = 0.03,
         cascaded_gate_thresh: float = 0.15,
         outer_gate_thresh: float = 0.06,
+        conv_keep_frac: float = 0.35,
         target_keep_frac: float = 0.42,
         coarse_lm_rank: int = 128,
         draft_target_layers: int = 6,
@@ -2296,7 +2373,8 @@ class PolyInferEngine:
             raise ValueError(f"Unsupported mode: {mode}. Valid: {self.VALID_MODES}")
 
         self.mode = mode
-        self.is_v8_bp_lop3 = mode == "alien_v8_bitplane_lop3"
+        self.is_v9_conv_sparse = mode == "alien_v9_lfm3_conv_sparse"
+        self.is_v8_bp_lop3 = mode in ("alien_v8_bitplane_lop3", "alien_v9_lfm3_conv_sparse")
         self.is_v7_w3 = mode in ("alien_v7_w3_cascaded", "alien_v7_w3_full_cached")
         self.is_v7_w3_full = mode == "alien_v7_w3_full_cached"
         self.is_v6 = mode in ("alien_v6_bitplane_w4a8", "alien_v6_hybrid_cascaded", "alien_v6_w4a8_spec")
@@ -2318,6 +2396,7 @@ class PolyInferEngine:
             "alien_v7_w3_cascaded",
             "alien_v7_w3_full_cached",
             "alien_v8_bitplane_lop3",
+            "alien_v9_lfm3_conv_sparse",
         )
         self.is_e8p_sparse = mode == "alien_e8p_sparse"
         self.is_cascaded = mode in (
@@ -2329,6 +2408,7 @@ class PolyInferEngine:
         self.is_w4a16 = mode != "bf16_megakernel"
         self.use_int8_kv = (self.is_v6 or self.is_v7_w3 or self.is_v8_bp_lop3) if use_int8_kv is None else bool(use_int8_kv)
         self.outer_gate_thresh = float(outer_gate_thresh)
+        self.conv_keep_frac = float(conv_keep_frac)
         self.target_keep_frac = float(target_keep_frac)
         self.draft_target_layers = int(draft_target_layers)
         self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
@@ -2392,6 +2472,8 @@ class PolyInferEngine:
 
         self.layer_gate_thresh: List[float] = [self.cascaded_gate_thresh] * 24
         self._bitplane_calibrated: bool = False
+        self.layer_conv_thresh: List[float] = [0.05] * 24
+        self._conv_calibrated: bool = False
 
         self.model_dir = _resolve_model_dir(model_path)
         self.config = Lfm3ModelConfig.from_json(self.model_dir / "config.json")
@@ -2676,7 +2758,27 @@ class PolyInferEngine:
                     conv_w = get_t(f"{p}.conv.conv.weight").squeeze(1).contiguous()  # (2048, 7)
                     out_proj_bf16 = get_t(f"{p}.conv.out_proj.weight")
 
-                    if use_fused_conv:
+                    use_v9_conv_layer = (
+                        self.is_v9_conv_sparse
+                        and self.kb._has_pack_w2_t
+                        and self.kb._has_conv_sparse_w4
+                        and self.kb._has_casc_w2t_fused_epilogue
+                    )
+                    use_v9_inproj_w3 = (
+                        use_v9_conv_layer
+                        and is_inner
+                        and self.kb._has_interleave_bcx_w3
+                        and self.kb._has_conv_sparse_w3
+                    )
+
+                    if use_v9_inproj_w3:
+                        qlo_bcx, qhi_bcx, sc_bcx, zr_bcx = self.kb.quant.interleave_conv_inproj_bcx_w3(
+                            in_proj_bf16, group_size=64
+                        )
+                        in_proj_w = FusedLinearWeight(
+                            weight_bf16=None, q_lo=qlo_bcx, q_hi=qhi_bcx, scales=sc_bcx, zeros=zr_bcx, use_hadamard=False
+                        )
+                    elif use_fused_conv:
                         qw_bcx, sc_bcx, zr_bcx = self.kb.quant.interleave_conv_inproj_bcx(in_proj_bf16)
                         in_proj_w = FusedLinearWeight(
                             weight_bf16=None, qweight=qw_bcx, scales=sc_bcx, zeros=zr_bcx, use_hadamard=False
@@ -2686,13 +2788,20 @@ class PolyInferEngine:
                             in_proj_bf16, self.is_w4a16, self.kb, use_hadamard=False
                         )
 
-                    out_proj_w = (
-                        FusedLinearWeight.from_bf16_w3(out_proj_bf16, self.kb)
-                        if use_w3_proj
-                        else FusedLinearWeight.from_bf16(
-                            out_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                    out_proj_t_qw = out_proj_t_sc = out_proj_t_zr = None
+                    if use_v9_conv_layer:
+                        out_proj_t_qw, out_proj_t_sc, out_proj_t_zr = self.kb.quant.pack_w2_transposed_int4(
+                            out_proj_bf16
                         )
-                    )
+                        out_proj_w = None
+                    else:
+                        out_proj_w = (
+                            FusedLinearWeight.from_bf16_w3(out_proj_bf16, self.kb)
+                            if use_w3_proj
+                            else FusedLinearWeight.from_bf16(
+                                out_proj_bf16, self.is_w4a16, self.kb, use_hadamard=self.use_hadamard_w4a16
+                            )
+                        )
                     layer = _ConvLayerWeights(
                         operator_norm=op_norm,
                         post_operator_norm=post_op_norm,
@@ -2703,13 +2812,16 @@ class PolyInferEngine:
                         out_proj=out_proj_w,
                         w13=w13,
                         w2=w2,
-                        in_proj_interleaved=use_fused_conv,
+                        in_proj_interleaved=(use_fused_conv or use_v9_inproj_w3),
                         w13_e8p=w13_e8p,
                         use_sparse_w2=use_sparse_w2_layer,
                         cascaded_mlp=cascaded_mlp,
                         bitplane_mlp=bitplane_mlp,
                         w3_cascaded_mlp=w3_cascaded_mlp,
                         bitplane_lop3_mlp=bitplane_lop3_mlp,
+                        out_proj_t_qw=out_proj_t_qw,
+                        out_proj_t_sc=out_proj_t_sc,
+                        out_proj_t_zr=out_proj_t_zr,
                     )
                     del in_proj_bf16, out_proj_bf16
                 else:
@@ -2864,6 +2976,7 @@ class PolyInferEngine:
         has_prefix: bool,
         return_all_logits: bool,
         collect_gate_samples: Optional[Dict[int, torch.Tensor]] = None,
+        collect_conv_samples: Optional[Dict[int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         bsz, seq_len = input_ids.shape
         h = F.embedding(input_ids, self.embed_tokens)  # (B, T, 2048) BF16
@@ -2932,7 +3045,15 @@ class PolyInferEngine:
 
                 conv_state_pool.index_copy_(0, slot_idx_t, new_state.contiguous())
                 y = c_g * conv_out.transpose(1, 2)
-                op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
+                if collect_conv_samples is not None:
+                    collect_conv_samples[layer_idx] = y.detach()
+                if layer.out_proj is None and layer.out_proj_t_qw is not None:
+                    hid = self.config.hidden_size
+                    s_buf = scratch[: hid * hid].view(hid, hid) if (scratch is not None and scratch.numel() >= hid * hid) else None
+                    out_t_bf16 = self.kb.dequant_int4(layer.out_proj_t_qw, layer.out_proj_t_sc, layer.out_proj_t_zr, out=s_buf)
+                    op_out = torch.matmul(y, out_t_bf16)
+                else:
+                    op_out = layer.out_proj.forward(y, self.kb, scratch=scratch)
             else:
                 qkvg = layer.qkvg.forward(h_norm, self.kb, scratch=scratch)  # (B, T, 3088)
                 q = qkvg[:, :, :2048].view(bsz, seq_len, 16, 128)
@@ -3165,6 +3286,55 @@ class PolyInferEngine:
         self.verify_graphs.clear()
         return list(self.layer_gate_thresh)
 
+    @torch.inference_mode()
+    def calibrate_conv_thresholds(
+        self,
+        sample_ids: torch.Tensor,
+        conv_keep_frac: Optional[float] = None,
+    ) -> List[float]:
+        """Calibrate per-layer Conv output thresholds (C * shortconv) on real prompt activations (< 0.2s)."""
+        keep_frac = self.conv_keep_frac if conv_keep_frac is None else float(conv_keep_frac)
+        if sample_ids.ndim == 1:
+            sample_ids = sample_ids.unsqueeze(0)
+        inp = sample_ids.to(self.device, dtype=torch.long)
+        bsz, seq_len = inp.shape
+
+        self.cache.reset_all(clear_prefix_cache=True)
+        full_slots_all: List[List[int]] = []
+        slid_slots_all: List[List[int]] = []
+        for s_idx in range(bsz):
+            fs, ss, _ = self.cache.allocate_prefill_tokens(s_idx, seq_len)
+            full_slots_all.append(fs)
+            slid_slots_all.append(ss)
+
+        conv_samples: Dict[int, torch.Tensor] = {}
+        _ = self._prefill_forward(
+            input_ids=inp,
+            start_pos=0,
+            slots=list(range(bsz)),
+            slot_idx_t=torch.arange(bsz, device=self.device, dtype=torch.long),
+            full_slot_t=torch.tensor(full_slots_all, device=self.device, dtype=torch.long).reshape(-1),
+            slid_slot_t=torch.tensor(slid_slots_all, device=self.device, dtype=torch.long).reshape(-1),
+            has_prefix=False,
+            return_all_logits=False,
+            collect_conv_samples=conv_samples,
+        )
+        self.cache.reset_all(clear_prefix_cache=True)
+
+        for l_idx, samp in conv_samples.items():
+            if keep_frac >= 1.0:
+                self.layer_conv_thresh[l_idx] = 0.0
+            else:
+                flat = samp.abs().float().flatten()
+                k = max(1, min(flat.numel(), int(round((1.0 - keep_frac) * flat.numel()))))
+                self.layer_conv_thresh[l_idx] = float(flat.kthvalue(k).values.item())
+
+        self._conv_calibrated = True
+        self.graphs.clear()
+        self.unrolled_graphs.clear()
+        self.verify_graphs.clear()
+        return list(self.layer_conv_thresh)
+
     def _w4a8_or_w4a16_linear(
         self,
         x: torch.Tensor,
@@ -3270,43 +3440,90 @@ class PolyInferEngine:
             if isinstance(layer, _ConvLayerWeights):
                 c_idx = self.cache.layer_to_conv_idx[layer_idx]
                 conv_state = self.cache.conv_states[c_idx][:bsz]
-                if layer.in_proj_interleaved and bsz == 1 and self.kb._has_fused_conv_l7 and not use_w4a8:
-                    y = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
-                        h_norm,
-                        layer.in_proj.qweight,
-                        layer.in_proj.scales,
-                        layer.in_proj.zeros,
-                        conv_state,
-                        layer.conv_weight,
-                    )
-                else:
-                    bcx = self._w4a8_or_w4a16_linear(
-                        h_norm, layer.in_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
-                    )
-                    if layer.in_proj_interleaved:
-                        bcx_3 = bcx.view(bsz, self.config.hidden_size, 3)
-                        bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
-                    y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
-                if (
-                    use_exp5_op_sand
-                    and layer.out_proj.is_int4
-                    and (not layer.out_proj.use_hadamard)
-                    and (not layer.out_proj.is_w3)
-                ):
-                    h = self.kb.fused_int4_gemv_2048_sandwich_residual_bf16(
-                        y,
-                        layer.out_proj.qweight,
-                        layer.out_proj.scales,
-                        layer.out_proj.zeros,
-                        residual,
-                        layer.post_operator_norm,
+                if bsz == 1 and layer.out_proj_t_qw is not None:
+                    # Experiment 6: LFM3-specialized Conv-Sparse (W3A16 inner / W4A16 outer) + K-Transposed out_proj_t!
+                    c_tau = self.layer_conv_thresh[layer_idx]
+                    if layer.in_proj.is_w3 and self.kb._has_conv_sparse_w3:
+                        self.kb.fused_conv_inproj_shortconv_l7_sparse_w3a16(
+                            h_norm,
+                            layer.in_proj.q_lo,
+                            layer.in_proj.q_hi,
+                            layer.in_proj.scales,
+                            layer.in_proj.zeros,
+                            conv_state,
+                            layer.conv_weight,
+                            c_tau,
+                            self._casc_active_ids,
+                            self._casc_active_act,
+                            self._casc_active_count,
+                            reset_count=False,
+                        )
+                    else:
+                        self.kb.fused_conv_inproj_shortconv_l7_sparse_w4a16(
+                            h_norm,
+                            layer.in_proj.qweight,
+                            layer.in_proj.scales,
+                            layer.in_proj.zeros,
+                            conv_state,
+                            layer.conv_weight,
+                            c_tau,
+                            self._casc_active_ids,
+                            self._casc_active_act,
+                            self._casc_active_count,
+                            reset_count=False,
+                        )
+                    h = self.kb.ktransposed_sparse_w2_sandwich_residual_w4a16(
+                        self._casc_active_ids,
+                        self._casc_active_act,
+                        self._casc_active_count,
+                        layer.out_proj_t_qw,
+                        layer.out_proj_t_sc,
+                        layer.out_proj_t_zr,
+                        residual=residual,
+                        post_norm_w=layer.post_operator_norm,
                         eps=eps,
+                        self_reset_count=True,
                     )
                     op_sand_done = True
                 else:
-                    op_out = self._w4a8_or_w4a16_linear(
-                        y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
-                    )
+                    if layer.in_proj_interleaved and bsz == 1 and self.kb._has_fused_conv_l7 and not use_w4a8:
+                        y = self.kb.fused_conv_inproj_shortconv_l7_w4a16(
+                            h_norm,
+                            layer.in_proj.qweight,
+                            layer.in_proj.scales,
+                            layer.in_proj.zeros,
+                            conv_state,
+                            layer.conv_weight,
+                        )
+                    else:
+                        bcx = self._w4a8_or_w4a16_linear(
+                            h_norm, layer.in_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                        )
+                        if layer.in_proj_interleaved:
+                            bcx_3 = bcx.view(bsz, self.config.hidden_size, 3)
+                            bcx = torch.cat([bcx_3[..., 0], bcx_3[..., 1], bcx_3[..., 2]], dim=-1).contiguous()
+                        y = self.kb.shortconv_decode(bcx, conv_state, layer.conv_weight)
+                    if (
+                        use_exp5_op_sand
+                        and layer.out_proj is not None
+                        and layer.out_proj.is_int4
+                        and (not layer.out_proj.use_hadamard)
+                        and (not layer.out_proj.is_w3)
+                    ):
+                        h = self.kb.fused_int4_gemv_2048_sandwich_residual_bf16(
+                            y,
+                            layer.out_proj.qweight,
+                            layer.out_proj.scales,
+                            layer.out_proj.zeros,
+                            residual,
+                            layer.post_operator_norm,
+                            eps=eps,
+                        )
+                        op_sand_done = True
+                    else:
+                        op_out = self._w4a8_or_w4a16_linear(
+                            y, layer.out_proj, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
+                        )
             else:
                 qkvg = self._w4a8_or_w4a16_linear(
                     h_norm, layer.qkvg, self._q8_2048, self._q8_sc_2048, self._q8_sum_2048
@@ -3934,9 +4151,11 @@ class PolyInferEngine:
             inp = inp.unsqueeze(0)
         bsz, prompt_len = inp.shape
 
-        # Auto-calibrate per-layer gate thresholds on first prompt if not yet calibrated
+        # Auto-calibrate per-layer gate / conv thresholds on first prompt if not yet calibrated
         if (self.is_bitplane or self.is_hybrid_cascaded) and not self._bitplane_calibrated:
             self.calibrate_bitplane_thresholds(inp[:1], target_keep_frac=self.target_keep_frac)
+        if self.is_v9_conv_sparse and not self._conv_calibrated:
+            self.calibrate_conv_thresholds(inp[:1], conv_keep_frac=self.conv_keep_frac)
 
         # Speculative fast path for B=1 in speculative modes
         if self.mode == "alien_v5_self_spec" and bsz == 1:

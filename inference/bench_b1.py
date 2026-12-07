@@ -200,18 +200,18 @@ def print_honest_b1_leaderboard(
             f"{alien.get('alien_v4_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
-            "Exp 2: alien_v7_w3_cascaded (W3A16)",
-            alien["alien_v7_w3_cascaded"]["decode_tok_s"],
-            alien["alien_v7_w3_cascaded"]["tpot_ms"],
-            alien["alien_v7_w3_cascaded"]["peak_vram_mb"],
-            f"{alien.get('alien_v7_w3_cascaded_fidelity', {}).get('cosine_similarity', 0):.4f}",
-        ),
-        (
             "Exp 4: alien_v8_bitplane_lop3 (24L)",
             alien["alien_v8_bitplane_lop3"]["decode_tok_s"],
             alien["alien_v8_bitplane_lop3"]["tpot_ms"],
             alien["alien_v8_bitplane_lop3"]["peak_vram_mb"],
             f"{alien.get('alien_v8_bitplane_lop3_fidelity', {}).get('cosine_similarity', 0):.4f}",
+        ),
+        (
+            "Exp 6: alien_v9_lfm3_conv_sparse",
+            alien["alien_v9_lfm3_conv_sparse"]["decode_tok_s"],
+            alien["alien_v9_lfm3_conv_sparse"]["tpot_ms"],
+            alien["alien_v9_lfm3_conv_sparse"]["peak_vram_mb"],
+            f"{alien.get('alien_v9_lfm3_conv_sparse_fidelity', {}).get('cosine_similarity', 0):.4f}",
         ),
         (
             "Wave 6B: alien_v6_w4a8_spec (Code)",
@@ -247,6 +247,7 @@ def print_honest_b1_leaderboard(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Wave 6 Alien B=1 Benchmark Harness")
     parser.add_argument("--gate-thresh", type=float, default=0.15, help="Cascaded SwiGLU gate threshold")
+    parser.add_argument("--conv-keep-frac", type=float, default=0.35, help="LFM3 Conv-Sparse top keep fraction")
     parser.add_argument("--target-keep-frac", type=float, default=0.42, help="Per-layer calibrated gate keep fraction")
     parser.add_argument("--coarse-rank", type=int, default=128, help="Coarse-to-fine LM head SVD rank")
     parser.add_argument("--draft-layers", type=int, default=6, help="Layer-skip self-drafter layer count")
@@ -343,38 +344,9 @@ def main() -> None:
     clear_cuda()
 
     # ------------------------------------------------------------------
-    # 4. Experiment 2 Mode D: alien_v7_w3_cascaded (W3A16 Split-Plane Cascaded MLPs + U=16 + INT8 KV)
+    # 4. Experiment 4 Mode D: alien_v8_bitplane_lop3 (All 24L BitPlane-LOP3 2-bit Scout + Refine + W3 + U=16)
     # ------------------------------------------------------------------
-    print("\n=== Experiment 2 Mode 4: alien_v7_w3_cascaded (W3A16 Cascaded MLPs + U=16 + INT8 KV) ===")
-    eng_w3 = PolyInferEngine(
-        model_path=MODEL_ID,
-        mode="alien_v7_w3_cascaded",
-        max_batch=8,
-        max_seq_len=1024,
-        graph_batch_sizes=(1,),
-        use_hadamard_w4a16=False,
-        cascaded_gate_thresh=args.gate_thresh,
-        coarse_lm_rank=args.coarse_rank,
-    )
-    if ref is not None:
-        results["alien_v7_w3_cascaded_fidelity"] = check_b1_fidelity(eng_w3, ref, "alien_v7_w3_cascaded")
-    results["alien_v7_w3_cascaded"] = bench_b1_mode(eng_w3, input_ids_1, DECODE_TOKENS, label="alien_v7_w3_cascaded")
-    try:
-        from transformers import AutoTokenizer
-        tok_w3 = AutoTokenizer.from_pretrained(str(eng_w3.model_dir), trust_remote_code=True)
-        w3_out, _ = eng_w3.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
-        w3_txt = tok_w3.decode(w3_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
-        print(f"  [alien_v7_w3_cascaded 20-tok sample]: {w3_txt!r}")
-        results["alien_v7_w3_cascaded_sample_20tok"] = w3_txt
-    except Exception:
-        pass
-    del eng_w3
-    clear_cuda()
-
-    # ------------------------------------------------------------------
-    # 5. Experiment 4 Mode E: alien_v8_bitplane_lop3 (All 24L BitPlane-LOP3 2-bit Scout + Refine + W3 + U=16)
-    # ------------------------------------------------------------------
-    print("\n=== Experiment 4 Mode 5: alien_v8_bitplane_lop3 (All 24L 2-bit MSB Scout + LSB Refine + U=16) ===")
+    print("\n=== Experiment 4 Mode 4: alien_v8_bitplane_lop3 (All 24L 2-bit MSB Scout + LSB Refine + U=16) ===")
     eng_v8 = PolyInferEngine(
         model_path=MODEL_ID,
         mode="alien_v8_bitplane_lop3",
@@ -401,6 +373,43 @@ def main() -> None:
     except Exception:
         pass
     del eng_v8
+    clear_cuda()
+
+    # ------------------------------------------------------------------
+    # 5. Experiment 6 Mode E: alien_v9_lfm3_conv_sparse (LFM3 Conv-Sparse + W3A16 in_proj + 24L BitPlane + U=16)
+    # ------------------------------------------------------------------
+    print(
+        f"\n=== Experiment 6 Mode 5: alien_v9_lfm3_conv_sparse (conv_keep_frac={args.conv_keep_frac}, All 24L BitPlane + U=16) ==="
+    )
+    eng_v9 = PolyInferEngine(
+        model_path=MODEL_ID,
+        mode="alien_v9_lfm3_conv_sparse",
+        max_batch=8,
+        max_seq_len=1024,
+        graph_batch_sizes=(1,),
+        use_hadamard_w4a16=False,
+        cascaded_gate_thresh=args.gate_thresh,
+        outer_gate_thresh=0.06,
+        conv_keep_frac=args.conv_keep_frac,
+        coarse_lm_rank=args.coarse_rank,
+    )
+    c_taus = eng_v9.calibrate_conv_thresholds(input_ids_1, conv_keep_frac=args.conv_keep_frac)
+    print(f"  Calibrated conv_thresh (L0, L1, L3, L5): {[round(c_taus[i], 4) for i in (0, 1, 3, 5)]}")
+    if ref is not None:
+        results["alien_v9_lfm3_conv_sparse_fidelity"] = check_b1_fidelity(eng_v9, ref, "alien_v9_lfm3_conv_sparse")
+    results["alien_v9_lfm3_conv_sparse"] = bench_b1_mode(
+        eng_v9, input_ids_1, DECODE_TOKENS, label="alien_v9_lfm3_conv_sparse"
+    )
+    try:
+        from transformers import AutoTokenizer
+        tok_v9 = AutoTokenizer.from_pretrained(str(eng_v9.model_dir), trust_remote_code=True)
+        v9_out, _ = eng_v9.generate_batch(input_ids_1, max_new_tokens=20, use_cuda_graph=True, ignore_eos=True)
+        v9_txt = tok_v9.decode(v9_out[0, input_ids_1.shape[1] :].cpu().tolist(), skip_special_tokens=True)
+        print(f"  [alien_v9_lfm3_conv_sparse 20-tok sample]: {v9_txt!r}")
+        results["alien_v9_lfm3_conv_sparse_sample_20tok"] = v9_txt
+    except Exception:
+        pass
+    del eng_v9
     clear_cuda()
 
     # ------------------------------------------------------------------
