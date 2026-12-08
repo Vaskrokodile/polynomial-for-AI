@@ -137,6 +137,7 @@ class Qwen4MoEEngine:
         vram_expert_budget_gb: float = 7.0,
         max_ctx: int = 32768,
         load_mtp: bool = False,
+        mtp_on_vram: bool = False,
         device: str = "cuda:0",
         c2f_lm_head: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         use_c2f_lm_head: bool = False,
@@ -175,6 +176,7 @@ class Qwen4MoEEngine:
                 shard2_path=shard2_path,
                 vram_expert_budget_gb=vram_expert_budget_gb,
                 load_mtp=load_mtp,
+                mtp_on_vram=mtp_on_vram,
                 device=device,
                 verbose=verbose,
             )

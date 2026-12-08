@@ -1,0 +1,109 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 6.6,
+  "max_ctx": 65536,
+  "load_time_s": 95.83,
+  "vram_allocated_gb": 9.66,
+  "vram_reserved_gb": 9.818,
+  "pinned_ram_gb": 4.085,
+  "ssd_engram_available": true,
+  "zipf_repack": {
+    "elapsed_s": 5.1373444000055315,
+    "total_swaps": 2164.0,
+    "projected_hit_rate": 0.996815664556962
+  },
+  "zero_split_capture": {
+    "capture_time_s": 1.32,
+    "n_graphs": 2,
+    "vram_delta_mb": 16.3
+  },
+  "mtp_cudagraph_capture": {
+    "capture_time_s": 1.52,
+    "n_graphs": 4,
+    "vram_delta_mb": 8.1
+  },
+  "exact_parity_and_generations": [
+    {
+      "label": "Prose",
+      "exact_match": false,
+      "matched_tokens": 23,
+      "total_tokens": 32,
+      "wave45_tok_s": 28.95,
+      "wave45_ms_tok": 34.55,
+      "wave7_tok_s": 23.35,
+      "wave7_ms_tok": 42.83,
+      "speedup": 0.807,
+      "alpha": 0.5385,
+      "tau": 2.615,
+      "cycles": 13,
+      "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Here are the main strategies to resolve them:"
+    },
+    {
+      "label": "Code",
+      "exact_match": false,
+      "matched_tokens": 22,
+      "total_tokens": 32,
+      "wave45_tok_s": 36.67,
+      "wave45_ms_tok": 27.27,
+      "wave7_tok_s": 30.3,
+      "wave7_ms_tok": 33.0,
+      "speedup": 0.826,
+      "alpha": 0.6364,
+      "tau": 2.909,
+      "cycles": 11,
+      "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Recursive (Basic)\n\n```python\ndef fibonacci"
+    }
+  ],
+  "context_sweep_512_to_128k": [
+    {
+      "ctx": 512,
+      "seed_len": 512,
+      "cycles": 12,
+      "ms_cycle": 175.73,
+      "mean_real_tau": 2.762,
+      "eff_ms_tok": 63.62,
+      "eff_tok_s": 15.72,
+      "vram_gb": 9.66
+    },
+    {
+      "ctx": 4096,
+      "seed_len": 4096,
+      "cycles": 12,
+      "ms_cycle": 179.68,
+      "mean_real_tau": 2.762,
+      "eff_ms_tok": 65.06,
+      "eff_tok_s": 15.37,
+      "vram_gb": 9.66
+    },
+    {
+      "ctx": 16384,
+      "seed_len": 16384,
+      "cycles": 12,
+      "ms_cycle": 171.77,
+      "mean_real_tau": 2.762,
+      "eff_ms_tok": 62.19,
+      "eff_tok_s": 16.08,
+      "vram_gb": 9.66
+    },
+    {
+      "ctx": 32768,
+      "seed_len": 32768,
+      "cycles": 12,
+      "ms_cycle": 195.01,
+      "mean_real_tau": 2.762,
+      "eff_ms_tok": 70.61,
+      "eff_tok_s": 14.16,
+      "vram_gb": 9.66
+    },
+    {
+      "ctx": 65536,
+      "seed_len": 65468,
+      "cycles": 12,
+      "ms_cycle": 188.51,
+      "mean_real_tau": 2.762,
+      "eff_ms_tok": 68.25,
+      "eff_tok_s": 14.65,
+      "vram_gb": 9.66
+    }
+  ]
+}

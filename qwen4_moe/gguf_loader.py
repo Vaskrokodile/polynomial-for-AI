@@ -475,6 +475,7 @@ class Qwen4HybridLoader:
         shard2_path: Optional[str | Path] = os.path.join(DEFAULT_MODEL_DIR, SHARD2_NAME),
         vram_expert_budget_gb: float = 7.5,
         load_mtp: bool = False,
+        mtp_on_vram: bool = False,
         device: str = "cuda",
         verbose: bool = True,
     ) -> None:
@@ -483,6 +484,7 @@ class Qwen4HybridLoader:
         self.shard2_path = Path(shard2_path) if shard2_path is not None else None
         self.vram_expert_budget_gb = float(vram_expert_budget_gb)
         self.load_mtp = bool(load_mtp)
+        self.mtp_on_vram = bool(mtp_on_vram)
         self.device = torch.device(device)
         self.verbose = verbose
 
@@ -602,11 +604,13 @@ class Qwen4HybridLoader:
                     for t in mtp_tensors:
                         suffix = ".".join(t.name.split(".")[2:])
                         if _is_routed_expert_tensor(t.name):
-                            het = self._load_hybrid_expert_tensor(mm, data_base, t, n_vram=0)
+                            mtp_n_vram = int(t.shape[2]) if self.mtp_on_vram else 0
+                            het = self._load_hybrid_expert_tensor(mm, data_base, t, n_vram=mtp_n_vram)
                             lw_mtp.routed_experts[suffix] = het
+                            self._mtp_vram_bytes += het.n_vram * het.expert_stride_bytes
                             self._mtp_pinned_bytes += het.n_pinned * het.expert_stride_bytes
                             self._pinned_bytes += het.n_pinned * het.expert_stride_bytes
-                            self._vram_bytes += het.ptr_table.numel() * 8
+                            self._vram_bytes += het.n_vram * het.expert_stride_bytes + het.ptr_table.numel() * 8
                         else:
                             gt = self._load_backbone_tensor(mm, data_base, t)
                             lw_mtp.backbone[suffix] = gt
