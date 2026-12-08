@@ -166,7 +166,7 @@ class Qwen4MTPDrafter:
         self._hc_gate = torch.empty((engine.hc_dim,), device=self.device, dtype=torch.bfloat16)
         self._cur = torch.empty((n_embd,), device=self.device, dtype=torch.bfloat16)
         self._block_out = torch.empty((n_embd,), device=self.device, dtype=torch.bfloat16)
-        self._saved_idx_ring = torch.zeros_like(self.qsa_state.idx_k_ring)
+        self._mtp_ring_after_k0 = torch.zeros_like(self.qsa_state.idx_k_ring)
 
     def reset_state(self) -> None:
         self.qsa_state.k_int8.zero_()
@@ -398,6 +398,26 @@ class Qwen4MTPDrafter:
         return draft_tok, h_next_hc
 
     @torch.inference_mode()
+    def prefill_step(
+        self,
+        token_id: int,
+        h_trunk_hc: torch.Tensor,
+        pos: int,
+    ) -> None:
+        """Populate `blk.40` QSA KV cache & MQA indexer at `pos` (skips MoE & LM head!)."""
+        eng = self.engine
+        bb = self.bb
+        emb_bf16 = eng._embed_token_bf16(token_id)
+        e_norm_bf16 = eng._rms_norm_f32(emb_bf16.float(), self.enorm_f32, eng.eps).to(torch.bfloat16)
+        hc_rms_norm(h_trunk_hc, self.hnorm_bf16, eps=eng.eps, out=self._h_norm)
+        self._eh_cat[:, : eng.n_embd].copy_(e_norm_bf16.unsqueeze(0).expand(eng.hc, eng.n_embd))
+        self._eh_cat[:, eng.n_embd :].copy_(self._h_norm)
+        w_eh = bb["nextn.eh_proj.weight"]
+        gemv_gguf(w_eh.data, self._eh_cat, self._res_hc, w_eh.ggml_type_id, eng.n_embd, 2 * eng.n_embd)
+        cur, _ = self._hc_pre(self.hc_attn_norm_bf16, bb["hc_attn_down_inject.weight"], bb["hc_attn_up.weight"])
+        self._run_mtp_qsa(cur, pos)
+
+    @torch.inference_mode()
     def draft_k_tokens(
         self,
         start_token_id: int,
@@ -405,17 +425,33 @@ class Qwen4MTPDrafter:
         start_pos: int,
         K: int = 3,
     ) -> List[int]:
-        """Autoregressively draft K tokens using blk.40 MTP (restoring blk.40 idx_k_ring after)."""
-        self._saved_idx_ring.copy_(self.qsa_state.idx_k_ring)
+        """Autoregressively draft K tokens using blk.40 MTP (saving idx_k_ring after step k=0)."""
         drafts: List[int] = []
         tok = int(start_token_id)
         h_cur = h_trunk_hc
         for k in range(K):
             pos_k = min(start_pos + k, self.engine.max_ctx - 1)
             tok, h_cur = self.step(tok, h_cur, pos=pos_k)
+            if k == 0:
+                # k=0 used exact trunk (start_token_id, h_trunk_hc) at start_pos -> always valid!
+                self._mtp_ring_after_k0.copy_(self.qsa_state.idx_k_ring)
             drafts.append(tok)
-        self.qsa_state.idx_k_ring.copy_(self._saved_idx_ring)
         return drafts
+
+    @torch.inference_mode()
+    def sync_after_commit(
+        self,
+        verify_tokens: Sequence[int],
+        h_trunk_hc_m: torch.Tensor,
+        start_pos: int,
+        n_acc_drafts: int,
+    ) -> None:
+        """Sync `blk.40` KV cache & idx_k_ring up to `start_pos + n_acc_drafts - 1` using exact trunk states."""
+        # Position `start_pos - 1` was already written with exact trunk state in k=0 of draft_k_tokens
+        self.qsa_state.idx_k_ring.copy_(self._mtp_ring_after_k0)
+        for m in range(n_acc_drafts):
+            pos_m = min(start_pos + m, self.engine.max_ctx - 1)
+            self.prefill_step(int(verify_tokens[m + 1]), h_trunk_hc_m[m], pos=pos_m)
 
 
 class Qwen4MTPSpeculativeEngine:
@@ -433,6 +469,31 @@ class Qwen4MTPSpeculativeEngine:
         self.max_m = self.max_draft_k + 1
         self.exact_per_token_indexer = bool(exact_per_token_indexer)
         self.drafter = Qwen4MTPDrafter(engine)
+
+        # Ensure DMA staging ring buffer has enough slots (>= max_m * top_k = 32) and
+        # max_proj_bytes (>= max expert projection stride incl. blk.40 Q4_K 589,824 B)
+        # so staging all unique cold experts in one M=4 layer NEVER wraps or truncates!
+        if engine._prefetcher is not None:
+            pf = engine._prefetcher
+            needed_slots = max(pf.n_slots, self.max_m * engine.top_k + 4)
+            needed_bytes = pf.max_proj_bytes
+            for lw in engine.loader.layers.values():
+                for ht in lw.routed_experts.values():
+                    needed_bytes = max(needed_bytes, int(ht.expert_stride_bytes))
+            if needed_slots > pf.n_slots or needed_bytes > pf.max_proj_bytes:
+                pf.n_slots = int(needed_slots)
+                pf.max_proj_bytes = int(needed_bytes)
+                pf.ring_buf = torch.empty(
+                    (pf.n_slots, 3, pf.max_proj_bytes),
+                    device=self.device,
+                    dtype=torch.uint8,
+                )
+                pf._ring_base_ptr = int(pf.ring_buf.data_ptr())
+                pf._slot_stride_bytes = 3 * pf.max_proj_bytes
+                pf._slot_events = [torch.cuda.Event() for _ in range(pf.n_slots)]
+                pf._slot_owner = [None] * pf.n_slots
+                pf._staged.clear()
+                pf._next_slot = 0
 
         # Allocate per-step checkpoints for exact <0.1 ms rollback across M = K + 1 tokens
         self._gdn_conv_ckpts: Dict[int, torch.Tensor] = {
@@ -944,12 +1005,13 @@ class Qwen4MTPSpeculativeEngine:
         if not prompt_ids:
             prompt_ids = [tok.eos_token_id]
 
-        # Prefill prompt on trunk (exact state) + emit first exact token t_0
+        # Prefill prompt on trunk (exact state) + prefill blk.40 KV cache on 0..L-2!
         t_pf0 = time.perf_counter()
         t_0 = prompt_ids[-1]
         for idx, tid in enumerate(prompt_ids):
             if idx < len(prompt_ids) - 1:
                 eng._decode_trunk_hidden(tid, pos=idx)
+                self.drafter.prefill_step(prompt_ids[idx + 1], eng._res_hc, pos=idx)
             else:
                 t_0 = eng.decode_step_greedy(tid, pos=idx)
         h_trunk_hc = eng._res_hc.clone()  # [4, 2048] right after layer 39 for last prompt token
@@ -1000,6 +1062,7 @@ class Qwen4MTPSpeculativeEngine:
             # Number of verified tokens committed into trunk state = n_acc_drafts + 1
             committed = n_acc_drafts + 1
             self.rollback_to(committed, start_pos=start_pos, verified_tokens=verify_tokens)
+            self.drafter.sync_after_commit(verify_tokens, h_trunk_hc_m, start_pos=start_pos, n_acc_drafts=n_acc_drafts)
             h_trunk_hc = h_trunk_hc_m[committed - 1].clone()
 
             # Append emitted tokens up to max_new_tokens / EOS

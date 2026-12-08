@@ -1,0 +1,79 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "K": 3,
+  "vram_budget_gb": 6.8,
+  "exact_checks": {
+    "prose": {
+      "EXACT": true,
+      "baseline_tok_s": 5.31,
+      "spec_tok_s": 4.33,
+      "spec_ms_tok": 231.06,
+      "speedup": 0.82,
+      "acceptance_rate": 0.6452,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 19.36,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299,
+      "generated_text_preview": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. There are two main strategies to resolve this:"
+    },
+    "code": {
+      "EXACT": true,
+      "baseline_tok_s": 4.21,
+      "spec_tok_s": 4.65,
+      "spec_ms_tok": 215.12,
+      "speedup": 1.1,
+      "acceptance_rate": 0.6774,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 19.37,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299,
+      "generated_text_preview": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Recursive (Basic)\n\n```python\ndef fibonacci"
+    }
+  },
+  "context_sweep": {
+    "ctx_512": {
+      "ctx": 512,
+      "decoded_tokens": 32,
+      "tok_s": 3.92,
+      "ms_tok": 255.23,
+      "acceptance_rate": 0.6061,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 18.81,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299
+    },
+    "ctx_4096": {
+      "ctx": 4096,
+      "decoded_tokens": 32,
+      "tok_s": 3.85,
+      "ms_tok": 260.05,
+      "acceptance_rate": 0.6061,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 19.29,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299
+    },
+    "ctx_16384": {
+      "ctx": 16384,
+      "decoded_tokens": 32,
+      "tok_s": 4.22,
+      "ms_tok": 237.18,
+      "acceptance_rate": 0.6061,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 19.13,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299
+    },
+    "ctx_32768": {
+      "ctx": 32729,
+      "decoded_tokens": 32,
+      "tok_s": 3.61,
+      "ms_tok": 276.68,
+      "acceptance_rate": 0.6061,
+      "mean_accepted_per_cycle": 2.818,
+      "unique_experts_per_layer": 19.15,
+      "vram_gb": 9.54,
+      "pinned_ram_gb": 4.299
+    }
+  }
+}

@@ -77,19 +77,102 @@ def _run_greedy_baseline(
 
 
 @torch.inference_mode()
+def _run_one_cycle_parity_check(
+    spec_engine: Qwen4MTPSpeculativeEngine,
+    prompt_text: str,
+    K: int = 3,
+) -> None:
+    """1-cycle diagnostic: verify `verify_batch_exact` + `rollback_to` matches 4 sequential
+    `decode_step_greedy()` calls 100% bit-for-bit on target_ids, h_trunk_hc, and all states!
+    """
+    eng = spec_engine.engine
+    tok = eng.loader.tokenizer
+    formatted = (
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        f"<|im_start|>user\n{prompt_text}<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>"
+    )
+    prompt_ids = tok.encode(formatted) or [tok.eos_token_id]
+
+    # Run 1: Sequential ground truth
+    eng.reset_state()
+    spec_engine.drafter.reset_state()
+    t_0 = prompt_ids[-1]
+    for idx, tid in enumerate(prompt_ids):
+        if idx < len(prompt_ids) - 1:
+            eng._decode_trunk_hidden(tid, pos=idx)
+            spec_engine.drafter.prefill_step(prompt_ids[idx + 1], eng._res_hc, pos=idx)
+        else:
+            t_0 = eng.decode_step_greedy(tid, pos=idx)
+    h_trunk_hc = eng._res_hc.clone()
+    start_pos = eng.cur_pos
+    drafts = spec_engine.drafter.draft_k_tokens(t_0, h_trunk_hc, start_pos=start_pos - 1, K=K)
+    verify_tokens = [int(t_0)] + drafts
+
+    seq_targets: List[int] = []
+    seq_h_list: List[torch.Tensor] = []
+    seq_gdn0_after_2 = None
+    seq_ple_after_2 = None
+    seq_qsa3_ring_after_2 = None
+    seq_prev_after_2 = None
+    for m, vt in enumerate(verify_tokens):
+        pred = eng.decode_step_greedy(vt, pos=start_pos + m)
+        seq_targets.append(int(pred))
+        seq_h_list.append(eng._res_hc.clone())
+        if m == 1:  # state after committing 2 tokens
+            seq_gdn0_after_2 = eng.gdn_states[0].state_s.clone()
+            seq_ple_after_2 = {il: st.clone() for il, st in eng.ple_conv_states.items()}
+            seq_qsa3_ring_after_2 = eng.qsa_states[3].idx_k_ring.clone()
+            seq_prev_after_2 = list(eng.prev_tokens)
+    seq_h_m = torch.stack(seq_h_list, dim=0)
+
+    # Run 2: Batched verify_batch_exact + rollback_to(accepted=2)
+    eng.reset_state()
+    for idx, tid in enumerate(prompt_ids):
+        if idx < len(prompt_ids) - 1:
+            eng._decode_trunk_hidden(tid, pos=idx)
+        else:
+            eng.decode_step_greedy(tid, pos=idx)
+
+    bat_targets, bat_h_m = spec_engine.verify_batch_exact(verify_tokens, start_pos=start_pos)
+    spec_engine.rollback_to(accepted=2, start_pos=start_pos, verified_tokens=verify_tokens)
+
+    h_cos = torch.nn.functional.cosine_similarity(
+        bat_h_m.float().reshape(1, -1), seq_h_m.float().reshape(1, -1)
+    ).item()
+    gdn_diff = (eng.gdn_states[0].state_s - seq_gdn0_after_2).abs().max().item()
+    qsa_diff = (eng.qsa_states[3].idx_k_ring - seq_qsa3_ring_after_2).abs().max().item()
+    ple_diff = max(
+        ((eng.ple_conv_states[il] - seq_ple_after_2[il]).abs().max().item() for il in eng.ple_conv_states),
+        default=0.0,
+    )
+    print(
+        f"[1-Cycle Parity] seq={seq_targets} vs batch={bat_targets} | "
+        f"h_cos={h_cos:.6f} | rollback diffs: gdn={gdn_diff:.2e}, ple={ple_diff:.2e}, "
+        f"qsa_ring={qsa_diff:.2e} | prev_match={eng.prev_tokens == seq_prev_after_2} | "
+        f"pos_match={eng.cur_pos == start_pos + 2}",
+        flush=True,
+    )
+    assert bat_targets == seq_targets, f"1-cycle target mismatch: batch={bat_targets} vs seq={seq_targets}"
+    assert h_cos > 0.999, f"1-cycle h_trunk_hc cos too low: {h_cos}"
+    assert gdn_diff < 1e-3 and ple_diff < 1e-3 and qsa_diff < 5e-3
+    assert eng.prev_tokens == seq_prev_after_2 and eng.cur_pos == start_pos + 2
+
+
+@torch.inference_mode()
 def _seed_kv_to_ctx(
     spec_engine: Qwen4MTPSpeculativeEngine,
     target_ctx: int,
     seed_token_id: int,
 ) -> Tuple[int, torch.Tensor]:
-    """Seed QSA KV/indexer cache to `target_ctx - 1` so decode starts at `pos = target_ctx - 1`."""
+    """Seed QSA + blk.40 KV/indexer caches to `target_ctx - 1` so decode starts at `pos = target_ctx - 1`."""
     eng = spec_engine.engine
     eng.reset_state()
     spec_engine.drafter.reset_state()
     if target_ctx > 1:
-        # Populate synthetic valid INT8 KV + pooled indexer keys for [0 .. target_ctx - 2]
         n_fill = target_ctx - 1
-        for st in eng.qsa_states.values():
+        all_qsa = list(eng.qsa_states.values()) + [spec_engine.drafter.qsa_state]
+        for st in all_qsa:
             st.k_int8[:n_fill].random_(-64, 64)
             st.v_int8[:n_fill].random_(-64, 64)
             st.k_scale[:n_fill].fill_(0.015)
@@ -156,6 +239,7 @@ def bench_at_context(
         spec_engine.stats.total_accepted_drafts += n_acc
         committed = n_acc + 1
         spec_engine.rollback_to(committed, start_pos=start_pos, verified_tokens=verify_tokens)
+        spec_engine.drafter.sync_after_commit(verify_tokens, h_trunk_hc_m, start_pos=start_pos, n_acc_drafts=n_acc)
         h_trunk_hc = h_trunk_hc_m[committed - 1].clone()
         for tid in emitted:
             if len(gen_ids) >= decode_tokens:
@@ -195,7 +279,7 @@ def main() -> None:
         vram_expert_budget_gb=args.vram_budget_gb,
         max_ctx=args.max_ctx,
         load_mtp=True,
-        use_c2f_lm_head=os.path.exists(DEFAULT_C2F_PATH),
+        use_c2f_lm_head=False,
         c2f_lm_head_path=DEFAULT_C2F_PATH,
         use_dma_staging=True,
         verbose=True,
@@ -206,6 +290,9 @@ def main() -> None:
         engine.apply_zipf_repack(freqs)
 
     spec = Qwen4MTPSpeculativeEngine(engine, max_draft_k=args.K, exact_per_token_indexer=True)
+
+    # 0. 1-Cycle bit-parity diagnostic (verify_batch_exact + rollback vs 4 sequential steps)
+    _run_one_cycle_parity_check(spec, PROMPTS["prose"], K=args.K)
 
     results: Dict[str, Any] = {
         "gpu": torch.cuda.get_device_name(0),

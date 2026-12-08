@@ -267,7 +267,7 @@ class Qwen4MoEEngine:
                 )
 
         if self.use_dma_staging and self._prefetcher is None:
-            self._prefetcher = AsyncExpertPrefetcher(device=self.device, n_slots=16, max_proj_bytes=512 * 1024)
+            self._prefetcher = AsyncExpertPrefetcher(device=self.device, n_slots=16, max_proj_bytes=640 * 1024)
             # Ensure location metadata exists on every layer's routed experts once
             for il in range(self.n_layers):
                 for ht in self.loader.layers[il].routed_experts.values():

@@ -1,6 +1,6 @@
 # Polynomial for AI
 
-High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and `LiquidAI/LFM3-1.7B`-specialized serving** research & engineering — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
+High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and model-specialized serving** (`LiquidAI/LFM3-1.7B` + `unsloth/Qwen4-35B-A3B-GGUF` 35B MoE) — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
 
 ---
 
@@ -8,7 +8,8 @@ High-speed **polynomial, factorization, custom CUDA megakernel, native hardware 
 
 - **[`training/`](training/)** — **FlashFactor v3 (Moonshot Edition)**: Zero-materialization implicit-subspace training, native full-rank Monarch tensor-core manifolds, 3D batched 4-step minimax Polar Express, Cross-Layer 3D Spectral Bridges, Fisher Null-Space Continual Guards, and Variational Schatten-1 MDL Regularization.
 - **[`inference/`](inference/)** — **PolyInfer (`LiquidAI/LFM3-1.7B`, Waves 1–6 + Experiments 1–8)**: Zero-dependency NVRTC 12.4 + `nvcuda.dll` `sm_86` CUDA C++ megakernels, **`U=16` Autonomous GPU-Feedback `CUDAGraph`**, **Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1`**, **Four-Russians 1-Bit Sign Scout (`2.83×` `W1`)**, **`LFM3-1.7B` ShortConv `C ⊙ y` Sparse `out_proj_T` + `W3A16` Fused `in_proj`**, 1-cycle hardware **`__dp4a` `W4A8`**, **Native On-the-Fly INT8 Paged KV Cache**, Pure-NVRTC Rank-128 Stride-256 Coarse-to-Fine LM Head, 0-ULP Bit-Exact `M=5` Speculative Verification, and `LFM3-EAGLE-1` draft-head trainer.
-- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp08`) chronicling every breakthrough from `6.6 tok/s` → **`370.1 tok/s` verified idle (`~400–430+ tok/s` idle-equiv on Exp 6) pure non-speculative `B = 1` at `93–94%` accuracy**.
+- **[`qwen4_moe/`](qwen4_moe/)** — **Qwen4-MoE (`unsloth/Qwen4-35B-A3B-GGUF`, `UD-IQ2_S`, Waves 1–3)**: Dedicated 3-tier **VRAM (`9.0 GB`) + CUDA-Pinned RAM (`4.1 GB`) + NVMe/SSD `mmap` (`10.73 GB` Layer-1 PLE Engram @ `0 MB` VRAM/RAM)** custom NVRTC 12.4 CUDA engine for the `35B-A3B` (`qwen4exp`) hybrid architecture (15 exact GGUF quant GEMV kernels, 4-branch Hyper-Connections, 30× Gated DeltaNet, 10× Qwen Sparse Attention w/ `kpool=4` MQA Indexer + Native INT8 Paged KV `325 MB` @ `32K` ctx, Zipfian Global-Knapsack Expert Pinning, Bulk `stream_dma` Ring Staging `58×` faster than Zero-Copy PCIe, `C2F-64` `248K`-vocab LM Head, **Zero-Sync 23-Graph `CUDAGraph`**, and Native `blk.40` MTP `EXACT=True` Expert-Coalesced Speculative Decoding).
+- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp08` for `LFM3-1.7B`, plus `qwen4_exp01`–`qwen4_exp03` for `Qwen4-35B-A3B`).
 
 ---
 
@@ -43,6 +44,21 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 
 ---
 
+## Track 3: `Qwen4-35B-A3B` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) on RTX 3060 12 GB (**`24.25 tok/s` `EXACT=True`, Flat `21.34–23.27 tok/s` @ `32,768` Context!**)
+
+Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` RAM** (`E:\llama.cpp\llama-cli.exe` cannot load `qwen4exp`: `unknown model architecture: 'qwen4exp'`).
+
+| Engine / Wave (`B = 1`) | Real Prose (`tok/s`) | `ctx = 512` | `ctx = 4K` | `ctx = 16K` | `ctx = 32K` | VRAM / Pinned RAM | Fidelity / `EXACT` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Wave 1** (Naive Zero-Copy PCIe) | `0.17` | `0.43` | `0.77` | `1.08` | `1.14` | `9.37 / 3.71 GB` | `EXACT=True` (Coherent) |
+| **Wave 2A** (Eager Zipf + Bulk `stream_dma`, Full `Q5_K`) | `4.39` (`4.46` Code) | `3.57` | `3.75` | `3.81` | `3.87` | `8.98 / 4.09 GB` | `EXACT=True` (`cos=1.0000000`, `99.6%` VRAM) |
+| **Wave 2B** (Eager Zipf + Bulk `stream_dma` + `C2F-64`) | `4.13` | `4.44` | `4.40` | `4.64` | `4.59` | `8.99 / 4.09 GB` | `lm_head`: `4.05 ms → 0.31 ms` |
+| **Wave 3** (Eager Native `blk.40` MTP `K=3`, Coalesced `M=4`) | `4.33` (**`4.65`** Code) | `3.92` | `3.85` | `4.22` | `3.61` | `9.54 / 4.30 GB` | **`EXACT=True`** (`α=0.65–0.68`, `τ=2.82`, `19.4/32` exp) |
+| **Wave 2D Exact (23-Graph Zero-Sync `CUDAGraph` + Full `Q5_K`)** | **`24.25`** (`41.2 ms`) | **`23.87`** | **`20.85`** | **`20.90`** | **`21.34`** | **`9.00 / 4.09 GB`** | **`EXACT=True` (`cos=1.00000000`, `0.00e+00`)** |
+| **Wave 2D Turbo (23-Graph Zero-Sync `CUDAGraph` + `C2F-64`)** | `17.77` | **`25.01`** | **`23.24`** | **`23.00`** | **`23.27`** | **`9.00 / 4.09 GB`** | `C2F-64` (`10.2 MB` LM Head) |
+
+---
+
 ## Quick Reproduce (`inference/`)
 
 ```powershell
@@ -69,5 +85,8 @@ python -u inference/train_lfm3_eagle.py
 - [Exp 06: `LFM3` ShortConv `C⊙y` Sparse + `W3` `in_proj` (**`+7.5% to +21.9%` over `370.1 tok/s`**)](experiments/exp06_lfm3_conv_sparse_w3_surgery.md)
 - [Exp 07: Four-Russians 1-Bit Sign Scout (`2.83×` `W1`, `cos=0.999995`)](experiments/exp07_1bit_sign_scout_exact_w1.md)
 - [Exp 08: `LFM3-1.7B`-Only Distilled `EAGLE-1` Draft Head](experiments/exp08_lfm3_eagle1_lossless_spec.md)
+- [Qwen4 Exp 01: Hybrid VRAM + Pinned-RAM + SSD-Engram Engine (`Qwen4-35B-A3B`)](experiments/qwen4_exp01_hybrid_vram_ram_ssd_engine.md)
+- [Qwen4 Exp 02: Zipfian Pinning + Bulk `stream_dma` + 23-Graph `CUDAGraph` (**`24.25 tok/s` `EXACT=True`, `21.34 tok/s` @ `32K`**)](experiments/qwen4_exp02_zipf_dma_cudagraph_moe.md)
+- [Qwen4 Exp 03: Native `blk.40` MTP Lossless `EXACT=True` Expert-Coalesced Speculative Engine (`τ=2.82`)](experiments/qwen4_exp03_native_mtp_speculative_moe.md)
 - [Inference Moonshot Roadmap](inference/MOONSHOT_ROADMAP.md)
 - [Training Documentation & Verified Benchmarks](training/README.md)

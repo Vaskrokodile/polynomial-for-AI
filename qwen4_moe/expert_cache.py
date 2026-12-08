@@ -207,7 +207,7 @@ class ZipfianExpertPlacer:
         t0 = time.perf_counter()
         freqs = ZipfianExpertPlacer.load_freqs(expert_freqs)
         layers = loader.layers  # type: ignore[attr-defined]
-        n_layers = len(layers)
+        n_layers = min(len(layers), int(freqs.shape[0]))
 
         bytes_per_exp = []
         max_stride = 0
