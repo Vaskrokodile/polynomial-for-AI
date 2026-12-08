@@ -88,6 +88,8 @@ class GGUFTensor:
     ggml_type: str              # e.g. "F32", "BF16", "Q8_0", "Q6_K", "Q5_K", "Q4_K", "IQ4_NL"
     ggml_type_id: int
     n_bytes: int
+    dev_ptr: int = 0
+    is_pinned: bool = False
 
     @property
     def K(self) -> int:
@@ -477,6 +479,9 @@ class Qwen4HybridLoader:
         load_mtp: bool = False,
         mtp_on_vram: bool = False,
         token_embd_on_cpu: bool = False,
+        output_weight_on_pinned: bool = False,
+        mtp_vram_experts: Optional[int] = None,
+        drop_cold_mtp_experts: bool = False,
         device: str = "cuda",
         verbose: bool = True,
     ) -> None:
@@ -487,6 +492,9 @@ class Qwen4HybridLoader:
         self.load_mtp = bool(load_mtp)
         self.mtp_on_vram = bool(mtp_on_vram)
         self.token_embd_on_cpu = bool(token_embd_on_cpu)
+        self.output_weight_on_pinned = bool(output_weight_on_pinned)
+        self.mtp_vram_experts = mtp_vram_experts
+        self.drop_cold_mtp_experts = bool(drop_cold_mtp_experts)
         self.device = torch.device(device)
         self.verbose = verbose
 
@@ -565,10 +573,15 @@ class Qwen4HybridLoader:
         with open(self.shard1_path, "rb") as f:
             mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             try:
-                # 4a. Load 100% of backbone tensors into GPU VRAM (except optional CPU token_embd)
+                # 4a. Load 100% of backbone tensors into GPU VRAM (except optional CPU token_embd / Pinned output.weight)
                 for t in backbone_tensors:
                     if self.token_embd_on_cpu and t.name == "token_embd.weight":
                         gt = self._load_cpu_tensor(mm, t)
+                        self.globals[t.name] = gt
+                        continue
+                    if self.output_weight_on_pinned and t.name == "output.weight":
+                        gt = self._load_pinned_tensor(mm, t)
+                        self._pinned_bytes += gt.n_bytes
                         self.globals[t.name] = gt
                         continue
                     gt = self._load_backbone_tensor(mm, data_base, t)
@@ -610,8 +623,16 @@ class Qwen4HybridLoader:
                     for t in mtp_tensors:
                         suffix = ".".join(t.name.split(".")[2:])
                         if _is_routed_expert_tensor(t.name):
-                            mtp_n_vram = int(t.shape[2]) if self.mtp_on_vram else 0
-                            het = self._load_hybrid_expert_tensor(mm, data_base, t, n_vram=mtp_n_vram)
+                            if self.mtp_on_vram:
+                                mtp_n_vram = (
+                                    int(t.shape[2])
+                                    if self.mtp_vram_experts is None
+                                    else max(0, min(int(t.shape[2]), int(self.mtp_vram_experts)))
+                                )
+                            else:
+                                mtp_n_vram = 0
+                            drop_p = bool(self.mtp_on_vram and self.drop_cold_mtp_experts and mtp_n_vram < int(t.shape[2]))
+                            het = self._load_hybrid_expert_tensor(mm, data_base, t, n_vram=mtp_n_vram, drop_pinned=drop_p)
                             lw_mtp.routed_experts[suffix] = het
                             self._mtp_vram_bytes += het.n_vram * het.expert_stride_bytes
                             self._mtp_pinned_bytes += het.n_pinned * het.expert_stride_bytes
@@ -646,6 +667,7 @@ class Qwen4HybridLoader:
             "n_pinned_experts_per_layer": self.n_pinned_experts_per_layer,
             "num_trunk_layers": self.num_trunk_layers,
             "load_mtp": self.load_mtp,
+            "output_weight_on_pinned": self.output_weight_on_pinned,
             "ssd_engram_available": self.engram.available,
             "vocab_size": self.tokenizer.vocab_size,
         }
@@ -725,6 +747,33 @@ class Qwen4HybridLoader:
             n_bytes=n_bytes,
         )
 
+    def _load_pinned_tensor(self, mm: mmap.mmap, t: Any) -> GGUFTensor:
+        """Load tensor into CUDA-mapped Pinned Host RAM (0 MB VRAM, GPU-accessible via dev_ptr)."""
+        shape = tuple(int(x) for x in t.shape)
+        ttype = t.tensor_type.name
+        ttype_id = int(t.tensor_type)
+        n_bytes = int(t.n_bytes)
+        file_off = int(t.data_offset)
+        pinned_buf = torch.empty((n_bytes,), dtype=torch.uint8, pin_memory=True)
+        dst_np = pinned_buf.numpy()
+        chunk_sz = 16 * 1024 * 1024
+        pos = 0
+        while pos < n_bytes:
+            sz = min(chunk_sz, n_bytes - pos)
+            dst_np[pos : pos + sz] = np.frombuffer(mm, dtype=np.uint8, count=sz, offset=file_off + pos)
+            pos += sz
+        dev_ptr = get_pinned_host_device_pointer(pinned_buf)
+        return GGUFTensor(
+            name=t.name,
+            data=pinned_buf,
+            shape=shape,
+            ggml_type=ttype,
+            ggml_type_id=ttype_id,
+            n_bytes=n_bytes,
+            dev_ptr=dev_ptr,
+            is_pinned=True,
+        )
+
     def _load_backbone_tensor(self, mm: mmap.mmap, data_base: int, t: Any) -> GGUFTensor:
         shape = tuple(int(x) for x in t.shape)
         ttype = t.tensor_type.name
@@ -755,6 +804,7 @@ class Qwen4HybridLoader:
         data_base: int,
         t: Any,
         n_vram: int,
+        drop_pinned: bool = False,
     ) -> HybridExpertTensor:
         shape = tuple(int(x) for x in t.shape)
         K, N_out, n_experts = shape[0], shape[1], shape[2]
@@ -765,7 +815,7 @@ class Qwen4HybridLoader:
         file_off = int(t.data_offset)
 
         n_vram = max(0, min(n_experts, n_vram))
-        n_pinned = n_experts - n_vram
+        n_pinned = 0 if drop_pinned else (n_experts - n_vram)
 
         vram_bytes = n_vram * expert_stride
         pinned_bytes = n_pinned * expert_stride
@@ -792,13 +842,16 @@ class Qwen4HybridLoader:
 
         # Build GPU int64[n_experts] device pointer table
         ptrs = np.empty((n_experts,), dtype=np.int64)
+        vram_base = int(vram_buf.data_ptr()) if (n_vram > 0 and vram_buf is not None) else 0
         if n_vram > 0 and vram_buf is not None:
-            vram_base = int(vram_buf.data_ptr())
             for e in range(n_vram):
                 ptrs[e] = vram_base + e * expert_stride
         if n_pinned > 0:
             for e in range(n_pinned):
                 ptrs[n_vram + e] = pinned_dev_base + e * expert_stride
+        elif n_vram < n_experts:
+            for e in range(n_vram, n_experts):
+                ptrs[e] = vram_base
 
         ptr_table = torch.from_numpy(ptrs).to(device=self.device, dtype=torch.int64)
 

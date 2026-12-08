@@ -44,6 +44,8 @@ from engine_qwen4 import (  # noqa: E402
     _DP4A_DISPATCH_TYPES,
 )
 from ggml_gemv_kernels import (  # noqa: E402
+    GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K,
     gemv_gguf,
     gemv_gguf_q8_1,
     gemv_w4_g32_dp4a,
@@ -53,9 +55,29 @@ from ggml_gemv_kernels import (  # noqa: E402
     quantize_x_q8_1,
 )
 from moe_coalesced_m4_kernels import (  # noqa: E402
+    COALESCED_M4_FUSED_TYPES,
     COALESCED_M4_SUPPORTED_TYPES,
     moe_coalesce_m4,
     moe_coalesced_m4_dp4a_gemv,
+    moe_coalesced_m4_fused_gate_up_swiglu_q8_1,
+)
+from qsa_fast_int4_kernels import (  # noqa: E402
+    QSAFastInt4Scratch,
+    qsa_decode_step_int4_fast_dpos,
+)
+from fused_moe_w4_kernels import (  # noqa: E402
+    moe_fused_gate_up_swiglu_q8_1,
+)
+from fused_arch_kernels import (  # noqa: E402
+    gdn_decode_step_bf16_fused,
+    hc_combine_and_rmsnorm_q8_1,
+    hc_w4_up_and_mix_pre,
+    moe_router_topk_vram_aware,
+)
+from fused_native_wave10_kernels import (  # noqa: E402
+    hc_q6k_up_and_mix_pre,
+    hc_w4_down_silu_q8_1,
+    shexp_q5k_dual_gate_up_swiglu_q8_1,
 )
 from qwen4_ops_kernels import (  # noqa: E402
     advance_d_pos,
@@ -83,9 +105,11 @@ from mtp_spec_qwen4 import (  # noqa: E402
 class CUDAGraphMTPDrafter:
     """1-Graph `CUDAGraph`-Captured Native `blk.40` MTP Drafter (`d_pos_mtp` + INT4 KV + `__dp4a`)."""
 
-    def __init__(self, engine: Qwen4MoEEngine) -> None:
+    def __init__(self, engine: Qwen4MoEEngine, use_c2f: bool = True, mtp_max_ctx: int = 4096) -> None:
         self.engine = engine
         self.device = engine.device
+        self.use_c2f = bool(use_c2f and engine._c2f_head is not None)
+        self.mtp_max_ctx = min(int(engine.max_ctx), int(mtp_max_ctx))
         self.mtp_idx = int(engine.loader.mtp_layer_idx)  # 40
 
         if self.mtp_idx not in engine.loader.layers:
@@ -123,8 +147,8 @@ class CUDAGraphMTPDrafter:
                     del self.bb[key]
             torch.cuda.empty_cache()
 
-        # 1-layer INT4 (or INT8) KV cache + 2-level __dp4a hierarchical indexer for blk.40
-        max_ctx = engine.max_ctx
+        # 1-layer local 4K INT4 (or INT8) KV cache + 2-level __dp4a hierarchical indexer for blk.40 (-70 MiB VRAM!)
+        max_ctx = self.mtp_max_ctx
         max_pool_blocks = (max_ctx + engine.kpool - 1) // engine.kpool
         max_super_blocks = (max_pool_blocks + 3) // 4
         if engine.kv_mode == "int4":
@@ -176,9 +200,32 @@ class CUDAGraphMTPDrafter:
         self._block_out = torch.empty((n_embd,), device=dev, dtype=torch.bfloat16)
         self._argmax_out = torch.empty((1,), device=dev, dtype=torch.int64)
         self._ring_after_k0 = torch.zeros_like(self.qsa_state.idx_k_ring)
+        self._qsa_fast_scratch = (
+            QSAFastInt4Scratch(dev, n_head_q=engine.n_head_q, head_dim=engine.head_dim, n_splits=16)
+            if engine.kv_mode == "int4"
+            else None
+        )
+
+        # Optional VRAM-only mask for blk.40 drafter when drop_cold_mtp_experts=True (0% trunk loss!)
+        ht_mtp_g = self.exps["ffn_gate_exps.weight"]
+        if ht_mtp_g.n_vram < engine.n_experts and ht_mtp_g.n_pinned == 0:
+            mask_u8 = torch.zeros((engine.n_experts,), device=dev, dtype=torch.uint8)
+            mask_u8[: ht_mtp_g.n_vram] = 1
+            self._mtp_is_vram_u8: Optional[torch.Tensor] = mask_u8
+        else:
+            self._mtp_is_vram_u8 = None
 
         self._g_mtp_step: Optional[torch.cuda.CUDAGraph] = None
         self._g_mtp_prefill: Optional[torch.cuda.CUDAGraph] = None
+
+    def _map_mtp_pos(self, pos: int) -> int:
+        p = max(0, int(pos))
+        lim = self.mtp_max_ctx - 16
+        if p < lim:
+            return p
+        win = min(512, lim // 2)
+        base = lim - win
+        return base + ((p - base) % max(1, win - 8))
 
     def reset_state(self) -> None:
         self.qsa_state.idx_k_ring.zero_()
@@ -187,6 +234,7 @@ class CUDAGraphMTPDrafter:
 
     def seed_kv_context(self, target_ctx: int) -> None:
         self.reset_state()
+        target_ctx = min(int(target_ctx), self.mtp_max_ctx - 128)
         if target_ctx <= 0:
             return
         st = self.qsa_state
@@ -217,25 +265,39 @@ class CUDAGraphMTPDrafter:
         hc_rms_norm(self._res_hc, w_norm_bf16, eps=eng.eps, out=self._hc_xn)
         xn_flat = self._hc_xn.view(-1)
         w4 = self.hc_w4.get(down_key)
+        inject_f32 = self._hc_lo_inj[eng.hc_lr :]
         if w4 is not None:
             quantize_x_q8_1(xn_flat, eng._x_q8_8192)
-            gemv_w4_g32_dp4a(w4[0], w4[1], eng._x_q8_8192, self._hc_lo_inj, eng.hc_lr + eng.hc, eng.hc_dim)
+            hc_w4_down_silu_q8_1(
+                w4[0], w4[1], eng._x_q8_8192, eng._x_q8_256,
+                out_inject_f32=inject_f32, hc=eng.hc, hc_lr=eng.hc_lr, K=eng.hc_dim,
+            )
+            lo_bf16 = None
         else:
             w_dn = self.bb[down_key]
             gemv_gguf(w_dn.data, xn_flat, self._hc_lo_inj, w_dn.ggml_type_id, eng.hc_lr + eng.hc, eng.hc_dim)
-
-        self._hc_lo_inj.mul_(1.0 / float(eng.hc))
-        lo_bf16 = F.silu(self._hc_lo_inj[: eng.hc_lr]).to(torch.bfloat16)
-        inject_f32 = self._hc_lo_inj[eng.hc_lr :]
+            self._hc_lo_inj.mul_(1.0 / float(eng.hc))
+            lo_bf16 = F.silu(self._hc_lo_inj[: eng.hc_lr]).to(torch.bfloat16)
+            quantize_x_q8_1(lo_bf16, eng._x_q8_256)
 
         w_up = self.bb[up_key]
-        if eng.use_dp4a and w_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
-            quantize_x_q8_1(lo_bf16, eng._x_q8_256)
+        if w_up.ggml_type_id == GGML_TYPE_Q6_K:
+            hc_q6k_up_and_mix_pre(
+                w_up.data, eng._x_q8_256, self._hc_xn,
+                out_cur_bf16=self._cur, out_cur_q8_1=eng._x_q8_2048,
+                hc=eng.hc, n_embd=eng.n_embd, K=eng.hc_lr,
+            )
+        elif eng.use_dp4a and w_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
             gemv_gguf_q8_1(w_up.data, eng._x_q8_256, self._hc_gate, w_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
+            hc_mix_pre(self._hc_xn, self._hc_gate.view(eng.hc, eng.n_embd), out=self._cur)
+            quantize_x_q8_1(self._cur, eng._x_q8_2048)
         else:
+            if lo_bf16 is None:
+                lo_bf16 = F.silu(self._hc_lo_inj[: eng.hc_lr]).to(torch.bfloat16)
             gemv_gguf(w_up.data, lo_bf16, self._hc_gate, w_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
-
-        hc_mix_pre(self._hc_xn, self._hc_gate.view(eng.hc, eng.n_embd), out=self._cur)
+            hc_mix_pre(self._hc_xn, self._hc_gate.view(eng.hc, eng.n_embd), out=self._cur)
+            if eng.use_dp4a:
+                quantize_x_q8_1(self._cur, eng._x_q8_2048)
         return self._cur, inject_f32
 
     def _run_mtp_qsa_dpos(self, cur: torch.Tensor) -> torch.Tensor:
@@ -292,8 +354,8 @@ class CUDAGraphMTPDrafter:
         )
 
         if eng.kv_mode == "int4":
-            assert st.k_int4 is not None and st.v_int4 is not None
-            qsa_decode_step_int4_dpos(
+            assert st.k_int4 is not None and st.v_int4 is not None and self._qsa_fast_scratch is not None
+            qsa_decode_step_int4_fast_dpos(
                 q_in=eng._qsa_q_in,
                 k_in=eng._qsa_k.view(eng.n_head_kv, eng.head_dim),
                 v_in=eng._qsa_v.view(eng.n_head_kv, eng.head_dim),
@@ -311,11 +373,8 @@ class CUDAGraphMTPDrafter:
                 d_n_sel=eng._d_n_sel,
                 rope_dim=eng.rope_dim,
                 eps=eng.eps,
-                n_splits=4,
-                q_rot_buf=eng._qsa_qrot,
-                partial_out=eng._qsa_pout,
-                partial_m=eng._qsa_pm,
-                partial_l=eng._qsa_pl,
+                n_splits=16,
+                scratch=self._qsa_fast_scratch,
                 out=eng._qsa_out,
             )
         else:
@@ -357,14 +416,30 @@ class CUDAGraphMTPDrafter:
         exps = self.exps
 
         torch.mv(bb["ffn_gate_inp.weight"].data, cur.float(), out=eng._router_logits)
-        moe_router_topk(
-            eng._router_logits,
-            top_k=eng.top_k,
-            renorm=True,
-            weights_scale=1.0,
-            topk_ids=eng._topk_ids,
-            topk_weights=eng._topk_weights,
-        )
+        if self._mtp_is_vram_u8 is not None:
+            moe_router_topk_vram_aware(
+                eng._router_logits,
+                is_vram_mask=self._mtp_is_vram_u8,
+                top_k=eng.top_k,
+                min_k=eng.top_k,
+                tau_cum=1.0,
+                vram_only_tail=True,
+                keep_top1_exact=False,
+                vram_bonus=0.0,
+                topk_ids=eng._topk_ids,
+                topk_weights=eng._topk_weights,
+                d_k_active=eng._d_k_active,
+                d_k_accum=eng._d_k_accum,
+            )
+        else:
+            moe_router_topk(
+                eng._router_logits,
+                top_k=eng.top_k,
+                renorm=True,
+                weights_scale=1.0,
+                topk_ids=eng._topk_ids,
+                topk_weights=eng._topk_weights,
+            )
 
         eng._topk_ids_i64.copy_(eng._topk_ids)
         ht_g = exps["ffn_gate_exps.weight"]
@@ -377,28 +452,41 @@ class CUDAGraphMTPDrafter:
         torch.index_select(ht_u.ptr_table, 0, eng._topk_ids_i64, out=ptrs_u)
         torch.index_select(ht_d.ptr_table, 0, eng._topk_ids_i64, out=ptrs_d)
 
-        x_q8 = quantize_x_q8_1(cur, eng._x_q8_2048) if eng.use_dp4a else None
-        if eng.use_dp4a and x_q8 is not None and ht_g.ggml_type_id in _DP4A_DISPATCH_TYPES:
-            moe_batched_gemv_gguf_q8_1(None, x_q8, None, eng._moe_gate, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, eng.top_k, 0, ptr_table=ptrs_g)
-        else:
-            moe_batched_gemv_gguf(None, cur, None, eng._moe_gate, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, eng.top_k, 0, ptr_table=ptrs_g)
-
-        if eng.use_dp4a and x_q8 is not None and ht_u.ggml_type_id in _DP4A_DISPATCH_TYPES:
-            moe_batched_gemv_gguf_q8_1(None, x_q8, None, eng._moe_up, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, eng.top_k, 0, ptr_table=ptrs_u)
-        else:
-            moe_batched_gemv_gguf(None, cur, None, eng._moe_up, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, eng.top_k, 0, ptr_table=ptrs_u)
-
-        moe_swiglu_fuse(eng._moe_gate, eng._moe_up, out=eng._moe_act)
-        if eng.use_dp4a and ht_d.ggml_type_id in _DP4A_DISPATCH_TYPES:
-            quantize_x_q8_1(eng._moe_act, eng._moe_act_q8)
+        x_q8 = eng._x_q8_2048 if eng.use_dp4a else None
+        if eng.use_dp4a and x_q8 is not None and ht_g.ggml_type_id in (22, 18, 21) and ht_g.ggml_type_id == ht_u.ggml_type_id:
+            moe_fused_gate_up_swiglu_q8_1(
+                ptrs_g, ptrs_u, x_q8, eng._moe_act_q8,
+                ht_g.ggml_type_id, N_out=ht_g.N_out, K=ht_g.K, top_k=eng.top_k,
+            )
             moe_batched_gemv_gguf_q8_1(None, eng._moe_act_q8, None, eng._moe_down, ht_d.ggml_type_id, ht_d.N_out, ht_d.K, eng.top_k, 0, ptr_table=ptrs_d)
         else:
-            moe_batched_gemv_gguf(None, eng._moe_act, None, eng._moe_down, ht_d.ggml_type_id, ht_d.N_out, ht_d.K, eng.top_k, 0, ptr_table=ptrs_d)
+            if eng.use_dp4a and x_q8 is not None and ht_g.ggml_type_id in _DP4A_DISPATCH_TYPES:
+                moe_batched_gemv_gguf_q8_1(None, x_q8, None, eng._moe_gate, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, eng.top_k, 0, ptr_table=ptrs_g)
+            else:
+                moe_batched_gemv_gguf(None, cur, None, eng._moe_gate, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, eng.top_k, 0, ptr_table=ptrs_g)
 
-        eng._gemv_maybe_dp4a(bb["ffn_gate_shexp.weight"], cur, x_q8, eng._sh_gate, eng.n_ff_shexp, eng.n_embd)
-        eng._gemv_maybe_dp4a(bb["ffn_up_shexp.weight"], cur, x_q8, eng._sh_up, eng.n_ff_shexp, eng.n_embd)
-        moe_swiglu_fuse(eng._sh_gate, eng._sh_up, out=eng._sh_act)
-        sh_q8 = quantize_x_q8_1(eng._sh_act, eng._x_q8_512) if eng.use_dp4a else None
+            if eng.use_dp4a and x_q8 is not None and ht_u.ggml_type_id in _DP4A_DISPATCH_TYPES:
+                moe_batched_gemv_gguf_q8_1(None, x_q8, None, eng._moe_up, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, eng.top_k, 0, ptr_table=ptrs_u)
+            else:
+                moe_batched_gemv_gguf(None, cur, None, eng._moe_up, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, eng.top_k, 0, ptr_table=ptrs_u)
+
+            moe_swiglu_fuse(eng._moe_gate, eng._moe_up, out=eng._moe_act)
+            if eng.use_dp4a and ht_d.ggml_type_id in _DP4A_DISPATCH_TYPES:
+                quantize_x_q8_1(eng._moe_act, eng._moe_act_q8)
+                moe_batched_gemv_gguf_q8_1(None, eng._moe_act_q8, None, eng._moe_down, ht_d.ggml_type_id, ht_d.N_out, ht_d.K, eng.top_k, 0, ptr_table=ptrs_d)
+            else:
+                moe_batched_gemv_gguf(None, eng._moe_act, None, eng._moe_down, ht_d.ggml_type_id, ht_d.N_out, ht_d.K, eng.top_k, 0, ptr_table=ptrs_d)
+
+        t_gsh = bb["ffn_gate_shexp.weight"]
+        t_ush = bb["ffn_up_shexp.weight"]
+        if eng.use_dp4a and x_q8 is not None and t_gsh.ggml_type_id == GGML_TYPE_Q5_K and t_ush.ggml_type_id == GGML_TYPE_Q5_K:
+            shexp_q5k_dual_gate_up_swiglu_q8_1(t_gsh.data, t_ush.data, x_q8, eng._x_q8_512, out_act_bf16=None, N_out=eng.n_ff_shexp, K=eng.n_embd)
+            sh_q8 = eng._x_q8_512
+        else:
+            eng._gemv_maybe_dp4a(t_gsh, cur, x_q8, eng._sh_gate, eng.n_ff_shexp, eng.n_embd)
+            eng._gemv_maybe_dp4a(t_ush, cur, x_q8, eng._sh_up, eng.n_ff_shexp, eng.n_embd)
+            moe_swiglu_fuse(eng._sh_gate, eng._sh_up, out=eng._sh_act)
+            sh_q8 = quantize_x_q8_1(eng._sh_act, eng._x_q8_512) if eng.use_dp4a else None
         eng._gemv_maybe_dp4a(bb["ffn_down_shexp.weight"], eng._sh_act, sh_q8, eng._sh_down, eng.n_embd, eng.n_ff_shexp)
 
         torch.mv(bb["ffn_gate_inp_shexp.weight"].data.unsqueeze(0), cur.float(), out=eng._sh_gate_scalar)
@@ -439,28 +527,40 @@ class CUDAGraphMTPDrafter:
         hc_rms_norm(self._res_hc, self.hc_head_norm_bf16, eps=eng.eps, out=self._hc_xn)
         xn_flat = self._hc_xn.view(-1)
         w4_dn = self.hc_w4.get("nextn.hc_head_down.weight")
-        if w4_dn is not None:
-            quantize_x_q8_1(xn_flat, eng._x_q8_8192)
-            gemv_w4_g32_dp4a(w4_dn[0], w4_dn[1], eng._x_q8_8192, self._hc_lo_only, eng.hc_lr, eng.hc_dim)
-        else:
-            w_hd = self.bb["nextn.hc_head_down.weight"]
-            gemv_gguf(w_hd.data, xn_flat, self._hc_lo_only, w_hd.ggml_type_id, eng.hc_lr, eng.hc_dim)
-
-        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(eng.hc))).to(torch.bfloat16)
         w4_up = self.hc_w4.get("nextn.hc_head_up.weight")
-        if w4_up is not None:
-            quantize_x_q8_1(lo_bf16, eng._x_q8_256)
-            gemv_w4_g32_dp4a(w4_up[0], w4_up[1], eng._x_q8_256, self._hc_gate, eng.hc_dim, eng.hc_lr)
+        if w4_dn is not None and w4_up is not None:
+            quantize_x_q8_1(xn_flat, eng._x_q8_8192)
+            hc_w4_down_silu_q8_1(w4_dn[0], w4_dn[1], eng._x_q8_8192, eng._x_q8_256, out_inject_f32=None, hc=eng.hc, hc_lr=eng.hc_lr, K=eng.hc_dim)
+            hc_w4_up_and_mix_pre(w4_up[0], w4_up[1], eng._x_q8_256, self._hc_xn, out_cur=self._cur, out_cur_q8_1=eng._x_q8_2048)
         else:
-            w_hu = self.bb["nextn.hc_head_up.weight"]
-            gemv_gguf(w_hu.data, lo_bf16, self._hc_gate, w_hu.ggml_type_id, eng.hc_dim, eng.hc_lr)
+            if w4_dn is not None:
+                quantize_x_q8_1(xn_flat, eng._x_q8_8192)
+                gemv_w4_g32_dp4a(w4_dn[0], w4_dn[1], eng._x_q8_8192, self._hc_lo_only, eng.hc_lr, eng.hc_dim)
+            else:
+                w_hd = self.bb["nextn.hc_head_down.weight"]
+                gemv_gguf(w_hd.data, xn_flat, self._hc_lo_only, w_hd.ggml_type_id, eng.hc_lr, eng.hc_dim)
 
-        hc_mix_pre(self._hc_xn, self._hc_gate.view(eng.hc, eng.n_embd), out=self._cur)
+            lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(eng.hc))).to(torch.bfloat16)
+            if w4_up is not None:
+                quantize_x_q8_1(lo_bf16, eng._x_q8_256)
+                gemv_w4_g32_dp4a(w4_up[0], w4_up[1], eng._x_q8_256, self._hc_gate, eng.hc_dim, eng.hc_lr)
+            else:
+                w_hu = self.bb["nextn.hc_head_up.weight"]
+                gemv_gguf(w_hu.data, lo_bf16, self._hc_gate, w_hu.ggml_type_id, eng.hc_dim, eng.hc_lr)
 
-        # Full Q5_K __dp4a LM head + argmax
-        x_q8 = quantize_x_q8_1(self._cur, eng._x_q8_2048) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(eng._lm_head, self._cur, x_q8, eng._logits, eng.vocab_size, eng.n_embd)
-        torch.argmax(eng._logits, dim=0, keepdim=True, out=self._argmax_out)
+            hc_mix_pre(self._hc_xn, self._hc_gate.view(eng.hc, eng.n_embd), out=self._cur)
+            if eng.use_dp4a and not self.use_c2f:
+                quantize_x_q8_1(self._cur, eng._x_q8_2048)
+
+        # C2F-128 (0.16 ms!) or Full Q5_K __dp4a LM head + argmax
+        if self.use_c2f and eng._c2f_head is not None:
+            lm_ptr = eng._lm_head.dev_ptr if eng._lm_head.is_pinned else 0
+            top1_id, _, _ = eng._c2f_head.forward(self._cur, eng._lm_head.data, eng._lm_head.ggml_type_id, lm_head_dev_ptr=lm_ptr)
+            self._argmax_out.copy_(top1_id)
+        else:
+            x_q8 = eng._x_q8_2048 if eng.use_dp4a else None
+            eng._gemv_maybe_dp4a(eng._lm_head, self._cur, x_q8, eng._logits, eng.vocab_size, eng.n_embd)
+            torch.argmax(eng._logits, dim=0, keepdim=True, out=self._argmax_out)
 
         # Advance GPU d_pos_mtp
         advance_d_pos(self._d_pos_mtp)
@@ -500,7 +600,7 @@ class CUDAGraphMTPDrafter:
     @torch.inference_mode()
     def prefill_step(self, token_id: int, h_trunk_hc: torch.Tensor, pos: int) -> None:
         assert self._g_mtp_prefill is not None
-        self._d_pos_mtp.fill_(int(pos))
+        self._d_pos_mtp.fill_(self._map_mtp_pos(pos))
         self._emb_in.copy_(self.engine._embed_token_bf16(token_id))
         self._h_in.copy_(h_trunk_hc)
         self._g_mtp_prefill.replay()
@@ -515,7 +615,7 @@ class CUDAGraphMTPDrafter:
     ) -> List[int]:
         """Autoregressively draft K tokens using 1-Graph `graph_mtp_step` (~1 ms/draft!)."""
         assert self._g_mtp_step is not None
-        self._d_pos_mtp.fill_(int(start_pos))
+        self._d_pos_mtp.fill_(self._map_mtp_pos(start_pos))
         self._h_in.copy_(h_trunk_hc)
         tok = int(start_token_id)
         drafts: List[int] = []
@@ -541,20 +641,28 @@ class CUDAGraphMTPDrafter:
         """Sync `blk.40` KV cache & idx_k_ring up to `start_pos + n_acc_drafts - 1` using exact trunk states."""
         self.qsa_state.idx_k_ring.copy_(self._ring_after_k0)
         for m in range(n_acc_drafts):
-            pos_m = min(start_pos + m, self.engine.max_ctx - 1)
+            pos_m = self._map_mtp_pos(start_pos + m)
             self.prefill_step(int(verify_tokens[m + 1]), h_trunk_hc_m[m], pos=pos_m)
 
 
 class Qwen4MTPCUDAGraphEngine:
     """Wave 7: 1-Graph `blk.40` MTP Drafter + 2-Graph `M=4` 1-Read Backbone + GPU-Coalesced MoE Verifier (`EXACT=True`!)."""
 
-    def __init__(self, engine: Qwen4MoEEngine) -> None:
+    def __init__(self, engine: Qwen4MoEEngine, K: int = 2, use_c2f: bool = True) -> None:
+        if K not in (1, 2, 3):
+            raise ValueError(f"Supported MTP draft length K in (1, 2, 3), got K={K}")
         self.engine = engine
         self.device = engine.device
-        self.M = 4
-        self.K = 3
-        self.drafter = CUDAGraphMTPDrafter(engine)
+        self.K = int(K)
+        self.M = self.K + 1
+        self.use_c2f = bool(use_c2f and engine._c2f_head is not None)
+        self.drafter = CUDAGraphMTPDrafter(engine, use_c2f=self.use_c2f)
         self.stats = MTPVerificationStats()
+        self._qsa_fast_scratch = (
+            engine._qsa_fast_scratch
+            if getattr(engine, "_qsa_fast_scratch", None) is not None
+            else (QSAFastInt4Scratch(self.device, n_head_q=engine.n_head_q, head_dim=engine.head_dim, n_splits=16) if engine.kv_mode == "int4" else None)
+        )
 
         dev = self.device
         M = self.M
@@ -569,6 +677,7 @@ class Qwen4MTPCUDAGraphEngine:
         self._h_trunk_m4 = torch.empty((M, hc, n_embd), device=dev, dtype=torch.bfloat16)
         self._hc_xn_m4 = torch.empty((M, hc, n_embd), device=dev, dtype=torch.bfloat16)
         self._hc_lo_inj_m4 = torch.empty((M, hc_lr + hc), device=dev, dtype=torch.float32)
+        self._hc_inj_m4 = torch.empty((M, hc), device=dev, dtype=torch.float32)
         self._hc_lo_only_m4 = torch.empty((M, hc_lr), device=dev, dtype=torch.float32)
         self._hc_gate_m4 = torch.empty((M, hc_dim), device=dev, dtype=torch.bfloat16)
         self._cur_m4 = torch.empty((M, n_embd), device=dev, dtype=torch.bfloat16)
@@ -601,6 +710,7 @@ class Qwen4MTPCUDAGraphEngine:
 
         # M=4 GPU-Coalesced MoE scratch (ZERO CPU syncs!)
         self._router_logits_m4 = torch.empty((M, engine.n_experts), device=dev, dtype=torch.float32)
+        self._router_logits_m4_bf16 = torch.empty((M, engine.n_experts), device=dev, dtype=torch.bfloat16)
         self._topk_ids_m4 = torch.empty((M, engine.top_k), device=dev, dtype=torch.int32)
         self._topk_weights_m4 = torch.empty((M, engine.top_k), device=dev, dtype=torch.float32)
         self._u_eids = torch.empty((32,), device=dev, dtype=torch.int32)
@@ -624,15 +734,19 @@ class Qwen4MTPCUDAGraphEngine:
         self._logits_m4 = torch.empty((M, engine.vocab_size), device=dev, dtype=torch.float32)
         self._target_ids_m4 = torch.empty((M,), device=dev, dtype=torch.int64)
 
-        # Exact rollback checkpoints for steps m = 0, 1, 2 (step m=3 needs no rollback if all 4 accepted!)
-        n_ckpts = M - 1  # 3
+        # Exact rollback checkpoints for steps m = 0..M-2 (BF16 when Wave 8/10A BF16 GDN -> saves 120-150 MB VRAM!)
+        n_ckpts = M - 1
         self._gdn_conv_ckpts: Dict[int, torch.Tensor] = {
             il: torch.empty((n_ckpts, engine.ssm_conv_kernel - 1, engine.ssm_conv_dim), device=dev, dtype=torch.float32)
             for il in engine.gdn_states
         }
         self._gdn_s_ckpts: Dict[int, torch.Tensor] = {
-            il: torch.empty((n_ckpts, engine.ssm_num_v_heads, engine.ssm_head_dim, engine.ssm_head_dim), device=dev, dtype=torch.float32)
-            for il in engine.gdn_states
+            il: torch.empty(
+                (n_ckpts, engine.ssm_num_v_heads, engine.ssm_head_dim, engine.ssm_head_dim),
+                device=dev,
+                dtype=st.state_s.dtype,
+            )
+            for il, st in engine.gdn_states.items()
         }
         self._qsa_ring_ckpts: Dict[int, torch.Tensor] = {
             il: torch.empty((n_ckpts, engine.kpool, engine.idx_dim), device=dev, dtype=torch.float32)
@@ -661,27 +775,44 @@ class Qwen4MTPCUDAGraphEngine:
 
         xn_2d = self._hc_xn_m4.view(M, eng.hc_dim)
         w4 = eng.hc_w4.get((il, down_key))
+        inj_f32 = self._hc_inj_m4
         if w4 is not None:
             quantize_x_q8_1(xn_2d, self._x_q8_m4_8192)
-            gemv_w4_g32_dp4a(w4[0], w4[1], self._x_q8_m4_8192, self._hc_lo_inj_m4, eng.hc_lr + eng.hc, eng.hc_dim)
+            hc_w4_down_silu_q8_1(
+                w4[0], w4[1], self._x_q8_m4_8192, self._x_q8_m4_256,
+                out_inject_f32=inj_f32, hc=eng.hc, hc_lr=eng.hc_lr, K=eng.hc_dim,
+            )
+            lo_bf16 = None
         else:
             w_dn = bb[down_key]
             gemv_gguf(w_dn.data, xn_2d, self._hc_lo_inj_m4, w_dn.ggml_type_id, eng.hc_lr + eng.hc, eng.hc_dim)
-
-        self._hc_lo_inj_m4.mul_(1.0 / float(eng.hc))
-        lo_bf16 = F.silu(self._hc_lo_inj_m4[:, : eng.hc_lr]).to(torch.bfloat16).contiguous()
-        inj_f32 = self._hc_lo_inj_m4[:, eng.hc_lr :].contiguous()
+            self._hc_lo_inj_m4.mul_(1.0 / float(eng.hc))
+            lo_bf16 = F.silu(self._hc_lo_inj_m4[:, : eng.hc_lr]).to(torch.bfloat16).contiguous()
+            inj_f32.copy_(self._hc_lo_inj_m4[:, eng.hc_lr :])
+            quantize_x_q8_1(lo_bf16, self._x_q8_m4_256)
 
         w_up = bb[up_key]
-        if eng.use_dp4a and w_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
-            quantize_x_q8_1(lo_bf16, self._x_q8_m4_256)
+        if w_up.ggml_type_id == GGML_TYPE_Q6_K:
+            hc_q6k_up_and_mix_pre(
+                w_up.data, self._x_q8_m4_256, self._hc_xn_m4,
+                out_cur_bf16=self._cur_m4, out_cur_q8_1=self._x_q8_m4_2048,
+                hc=eng.hc, n_embd=eng.n_embd, K=eng.hc_lr,
+            )
+        elif eng.use_dp4a and w_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
             gemv_gguf_q8_1(w_up.data, self._x_q8_m4_256, self._hc_gate_m4, w_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
+            gate_3d = self._hc_gate_m4.view(M, eng.hc, eng.n_embd)
+            for m in range(M):
+                hc_mix_pre(self._hc_xn_m4[m], gate_3d[m], out=self._cur_m4[m])
+            quantize_x_q8_1(self._cur_m4, self._x_q8_m4_2048)
         else:
+            if lo_bf16 is None:
+                lo_bf16 = F.silu(self._hc_lo_inj_m4[:, : eng.hc_lr]).to(torch.bfloat16).contiguous()
             gemv_gguf(w_up.data, lo_bf16, self._hc_gate_m4, w_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
-
-        gate_3d = self._hc_gate_m4.view(M, eng.hc, eng.n_embd)
-        for m in range(M):
-            hc_mix_pre(self._hc_xn_m4[m], gate_3d[m], out=self._cur_m4[m])
+            gate_3d = self._hc_gate_m4.view(M, eng.hc, eng.n_embd)
+            for m in range(M):
+                hc_mix_pre(self._hc_xn_m4[m], gate_3d[m], out=self._cur_m4[m])
+            if eng.use_dp4a:
+                quantize_x_q8_1(self._cur_m4, self._x_q8_m4_2048)
         return self._cur_m4, inj_f32
 
     def _run_deltanet_m4(self, il: int, cur_m4: torch.Tensor) -> torch.Tensor:
@@ -690,40 +821,59 @@ class Qwen4MTPCUDAGraphEngine:
         st = eng.gdn_states[il]
         M = self.M
 
-        # 1-Read T=4 backbone projections!
+        # 1-Read T=M backbone projections (reusing `_x_q8_m4_2048` from `_hc_pre_m4`!)
         need_q8 = eng.use_dp4a or eng.compress_backbone_w4
-        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if need_q8 else None
+        x_q8 = self._x_q8_m4_2048 if need_q8 else None
         qkvz_m = eng.ssm_conv_dim + eng.ssm_num_v_heads * eng.ssm_head_dim
         eng._gemv_backbone_w45(il, "attn_qkv_gate.weight", cur_m4, x_q8, self._gdn_qkvz_m4, qkvz_m, eng.n_embd)
         wba = bb["ssm_beta_alpha.weight"]
         gemv_gguf(wba.data, cur_m4, self._gdn_ba_m4, wba.ggml_type_id, 2 * eng.ssm_num_v_heads, eng.n_embd)
 
-        # Sequential recurrent state update across m = 0..3 with exact snapshots at m = 0, 1, 2
+        # Sequential recurrent state update across m = 0..M-1 with exact snapshots at m = 0..M-2
+        use_bf16_gdn = (st.state_s.dtype == torch.bfloat16)
         for m in range(M):
             qkv_m = self._gdn_qkvz_m4[m, : eng.ssm_conv_dim]
             z_m = self._gdn_qkvz_m4[m, eng.ssm_conv_dim :].view(eng.ssm_num_v_heads, eng.ssm_head_dim)
             beta_m = self._gdn_ba_m4[m, : eng.ssm_num_v_heads]
             alpha_m = self._gdn_ba_m4[m, eng.ssm_num_v_heads :]
-            gdn_decode_step(
-                qkv_mixed=qkv_m,
-                z_gate=z_m,
-                beta_raw=beta_m,
-                alpha_raw=alpha_m,
-                ssm_dt=bb["ssm_dt.bias"].data,
-                ssm_a=bb["ssm_a"].data,
-                conv_state=st.conv_state,
-                conv_weight=eng.ssm_conv_w_f32[il],
-                state_s=st.state_s,
-                ssm_norm=bb["ssm_norm.weight"].data,
-                eps_norm=eng.eps,
-                num_k_heads=eng.ssm_num_k_heads,
-                num_v_heads=eng.ssm_num_v_heads,
-                head_dim=eng.ssm_head_dim,
-                q_buf=eng._gdn_q,
-                k_buf=eng._gdn_k,
-                v_buf=eng._gdn_v,
-                out=self._gdn_out_m4[m],
-            )
+            if use_bf16_gdn:
+                gdn_decode_step_bf16_fused(
+                    qkv_mixed=qkv_m,
+                    z_gate=z_m,
+                    beta_raw=beta_m,
+                    alpha_raw=alpha_m,
+                    ssm_dt=bb["ssm_dt.bias"].data,
+                    ssm_a=bb["ssm_a"].data,
+                    conv_state=st.conv_state,
+                    conv_weight=eng.ssm_conv_w_f32[il],
+                    state_s_bf16=st.state_s,
+                    ssm_norm=bb["ssm_norm.weight"].data,
+                    eps_norm=eng.eps,
+                    num_k_heads=eng.ssm_num_k_heads,
+                    num_v_heads=eng.ssm_num_v_heads,
+                    out=self._gdn_out_m4[m],
+                )
+            else:
+                gdn_decode_step(
+                    qkv_mixed=qkv_m,
+                    z_gate=z_m,
+                    beta_raw=beta_m,
+                    alpha_raw=alpha_m,
+                    ssm_dt=bb["ssm_dt.bias"].data,
+                    ssm_a=bb["ssm_a"].data,
+                    conv_state=st.conv_state,
+                    conv_weight=eng.ssm_conv_w_f32[il],
+                    state_s=st.state_s,
+                    ssm_norm=bb["ssm_norm.weight"].data,
+                    eps_norm=eng.eps,
+                    num_k_heads=eng.ssm_num_k_heads,
+                    num_v_heads=eng.ssm_num_v_heads,
+                    head_dim=eng.ssm_head_dim,
+                    q_buf=eng._gdn_q,
+                    k_buf=eng._gdn_k,
+                    v_buf=eng._gdn_v,
+                    out=self._gdn_out_m4[m],
+                )
             if m < M - 1:
                 self._gdn_conv_ckpts[il][m].copy_(st.conv_state)
                 self._gdn_s_ckpts[il][m].copy_(st.state_s)
@@ -739,9 +889,9 @@ class Qwen4MTPCUDAGraphEngine:
         st = eng.qsa_states[il]
         M = self.M
 
-        # 1-Read T=4 Indexer + Q/K/V projections!
+        # 1-Read T=M Indexer + Q/K/V projections (reusing `_x_q8_m4_2048` from `_hc_pre_m4`!)
         need_q8 = eng.use_dp4a or eng.compress_backbone_w4
-        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if need_q8 else None
+        x_q8 = self._x_q8_m4_2048 if need_q8 else None
         eng._gemv_backbone_w45(il, "indexer.k_proj.weight", cur_m4, x_q8, self._idx_k_raw_m4, eng.idx_dim, eng.n_embd)
         eng._gemv_backbone_w45(il, "indexer.q_proj.weight", cur_m4, x_q8, self._idx_q_m4, eng.n_idx_head * eng.idx_dim, eng.n_embd)
         eng._gemv_backbone_w45(il, "attn_q.weight", cur_m4, x_q8, self._qsa_qfull_m4, eng.n_head_q * 2 * eng.head_dim, eng.n_embd)
@@ -792,8 +942,8 @@ class Qwen4MTPCUDAGraphEngine:
             )
 
             if eng.kv_mode == "int4":
-                assert st.k_int4 is not None and st.v_int4 is not None
-                qsa_decode_step_int4_dpos(
+                assert st.k_int4 is not None and st.v_int4 is not None and self._qsa_fast_scratch is not None
+                qsa_decode_step_int4_fast_dpos(
                     q_in=eng._qsa_q_in,
                     k_in=self._qsa_k_m4[m].view(eng.n_head_kv, eng.head_dim),
                     v_in=self._qsa_v_m4[m].view(eng.n_head_kv, eng.head_dim),
@@ -811,11 +961,8 @@ class Qwen4MTPCUDAGraphEngine:
                     d_n_sel=eng._d_n_sel,
                     rope_dim=eng.rope_dim,
                     eps=eng.eps,
-                    n_splits=4,
-                    q_rot_buf=eng._qsa_qrot,
-                    partial_out=eng._qsa_pout,
-                    partial_m=eng._qsa_pm,
-                    partial_l=eng._qsa_pl,
+                    n_splits=16,
+                    scratch=self._qsa_fast_scratch,
                     out=self._qsa_out_m4[m],
                 )
             else:
@@ -860,8 +1007,13 @@ class Qwen4MTPCUDAGraphEngine:
         exps = lw.routed_experts
         M = self.M
 
-        # 1. Batched Router [4, 256] -> Top-8 [4, 8]
-        torch.mm(cur_m4.float(), bb["ffn_gate_inp.weight"].data.t(), out=self._router_logits_m4)
+        # 1. Batched Router [M, 256] -> Top-8 [M, 8]
+        w_router_bf16 = eng.router_w_bf16.get(il)
+        if w_router_bf16 is not None:
+            torch.mm(cur_m4, w_router_bf16.t(), out=self._router_logits_m4_bf16)
+            self._router_logits_m4.copy_(self._router_logits_m4_bf16)
+        else:
+            torch.mm(cur_m4.float(), bb["ffn_gate_inp.weight"].data.t(), out=self._router_logits_m4)
         moe_router_topk(
             self._router_logits_m4,
             top_k=eng.top_k,
@@ -880,34 +1032,54 @@ class Qwen4MTPCUDAGraphEngine:
             d_n_unique=self._d_n_unique,
         )
 
-        # 3. Quantize cur_m4 [4, 2048] ONCE -> reused for gate_exps, up_exps, gate_shexp, up_shexp!
-        quantize_x_q8_1(cur_m4, self._x_q8_m4_2048)
-
+        # 3. Reuse `_x_q8_m4_2048` from `_hc_pre_m4`! Fused Coalesced Gate+Up+SwiGLU+Q8_1 + Down!
         ht_g = exps["ffn_gate_exps.weight"]
         ht_u = exps["ffn_up_exps.weight"]
         ht_d = exps["ffn_down_exps.weight"]
 
-        moe_coalesced_m4_dp4a_gemv(
-            ht_g.ptr_table, self._x_q8_m4_2048, self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
-            self._moe_gate_m4, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, M=M, x_is_per_slot=False,
-        )
-        moe_coalesced_m4_dp4a_gemv(
-            ht_u.ptr_table, self._x_q8_m4_2048, self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
-            self._moe_up_m4, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, M=M, x_is_per_slot=False,
-        )
-        moe_swiglu_fuse(self._moe_gate_m4, self._moe_up_m4, out=self._moe_act_m4)
-        quantize_x_q8_1(self._moe_act_m4, self._moe_act_q8_m4)
+        if ht_g.ggml_type_id in COALESCED_M4_FUSED_TYPES and ht_g.ggml_type_id == ht_u.ggml_type_id:
+            moe_coalesced_m4_fused_gate_up_swiglu_q8_1(
+                ht_g.ptr_table, ht_u.ptr_table, self._x_q8_m4_2048,
+                self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
+                self._moe_act_q8_m4, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, M=M,
+            )
+        else:
+            moe_coalesced_m4_dp4a_gemv(
+                ht_g.ptr_table, self._x_q8_m4_2048, self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
+                self._moe_gate_m4, ht_g.ggml_type_id, ht_g.N_out, ht_g.K, M=M, x_is_per_slot=False,
+            )
+            moe_coalesced_m4_dp4a_gemv(
+                ht_u.ptr_table, self._x_q8_m4_2048, self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
+                self._moe_up_m4, ht_u.ggml_type_id, ht_u.N_out, ht_u.K, M=M, x_is_per_slot=False,
+            )
+            moe_swiglu_fuse(self._moe_gate_m4, self._moe_up_m4, out=self._moe_act_m4)
+            quantize_x_q8_1(self._moe_act_m4, self._moe_act_q8_m4)
         moe_coalesced_m4_dp4a_gemv(
             ht_d.ptr_table, self._moe_act_q8_m4, self._u_eids, self._tok_mask, self._tok_slot_map, self._d_n_unique,
             self._moe_down_m4, ht_d.ggml_type_id, ht_d.N_out, ht_d.K, M=M, x_is_per_slot=True,
         )
 
-        # 4. 1-Read T=4 Shared Expert + Sigmoid Gate
+        # 4. 1-Read T=M Shared Expert (Wave 10A Fused Native Q5_K Dual Gate+Up+SwiGLU+Q8_1!) + Sigmoid Gate
         need_q8 = eng.use_dp4a or eng.compress_backbone_w4
-        eng._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_gate_m4, eng.n_ff_shexp, eng.n_embd)
-        eng._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_up_m4, eng.n_ff_shexp, eng.n_embd)
-        moe_swiglu_fuse(self._sh_gate_m4, self._sh_up_m4, out=self._sh_act_m4)
-        sh_q8 = quantize_x_q8_1(self._sh_act_m4, self._x_q8_m4_512) if need_q8 else None
+        t_gsh = bb.get("ffn_gate_shexp.weight")
+        t_ush = bb.get("ffn_up_shexp.weight")
+        if (
+            need_q8
+            and t_gsh is not None
+            and t_ush is not None
+            and t_gsh.ggml_type_id == GGML_TYPE_Q5_K
+            and t_ush.ggml_type_id == GGML_TYPE_Q5_K
+        ):
+            shexp_q5k_dual_gate_up_swiglu_q8_1(
+                t_gsh.data, t_ush.data, self._x_q8_m4_2048, self._x_q8_m4_512,
+                out_act_bf16=None, N_out=eng.n_ff_shexp, K=eng.n_embd,
+            )
+            sh_q8 = self._x_q8_m4_512
+        else:
+            eng._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_gate_m4, eng.n_ff_shexp, eng.n_embd)
+            eng._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_up_m4, eng.n_ff_shexp, eng.n_embd)
+            moe_swiglu_fuse(self._sh_gate_m4, self._sh_up_m4, out=self._sh_act_m4)
+            sh_q8 = quantize_x_q8_1(self._sh_act_m4, self._x_q8_m4_512) if need_q8 else None
         eng._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act_m4, sh_q8, self._sh_down_m4, eng.n_embd, eng.n_ff_shexp)
 
         torch.mv(cur_m4.float(), bb["ffn_gate_inp_shexp.weight"].data, out=self._sh_gate_scalar_m4)
@@ -971,27 +1143,43 @@ class Qwen4MTPCUDAGraphEngine:
             hc_rms_norm(self._res_hc_m4[m], eng.output_hc_norm_bf16, eps=eng.eps, out=self._hc_xn_m4[m])
         xn_2d = self._hc_xn_m4.view(M, eng.hc_dim)
 
-        if eng.output_hc_down_w4 is not None:
+        if eng.output_hc_down_w4 is not None and eng.output_hc_up_w4 is not None:
             quantize_x_q8_1(xn_2d, self._x_q8_m4_8192)
-            gemv_w4_g32_dp4a(eng.output_hc_down_w4[0], eng.output_hc_down_w4[1], self._x_q8_m4_8192, self._hc_lo_only_m4, eng.hc_lr, eng.hc_dim)
-        else:
-            gemv_gguf(eng.output_hc_down.data, xn_2d, self._hc_lo_only_m4, eng.output_hc_down.ggml_type_id, eng.hc_lr, eng.hc_dim)
-
-        lo_bf16 = F.silu(self._hc_lo_only_m4 * (1.0 / float(eng.hc))).to(torch.bfloat16).contiguous()
-        if eng.output_hc_up_w4 is not None:
-            quantize_x_q8_1(lo_bf16, self._x_q8_m4_256)
+            hc_w4_down_silu_q8_1(
+                eng.output_hc_down_w4[0], eng.output_hc_down_w4[1],
+                self._x_q8_m4_8192, self._x_q8_m4_256,
+                out_inject_f32=None, hc=eng.hc, hc_lr=eng.hc_lr, K=eng.hc_dim,
+            )
             gemv_w4_g32_dp4a(eng.output_hc_up_w4[0], eng.output_hc_up_w4[1], self._x_q8_m4_256, self._hc_gate_m4, eng.hc_dim, eng.hc_lr)
         else:
-            gemv_gguf(eng.output_hc_up.data, lo_bf16, self._hc_gate_m4, eng.output_hc_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
+            if eng.output_hc_down_w4 is not None:
+                quantize_x_q8_1(xn_2d, self._x_q8_m4_8192)
+                gemv_w4_g32_dp4a(eng.output_hc_down_w4[0], eng.output_hc_down_w4[1], self._x_q8_m4_8192, self._hc_lo_only_m4, eng.hc_lr, eng.hc_dim)
+            else:
+                gemv_gguf(eng.output_hc_down.data, xn_2d, self._hc_lo_only_m4, eng.output_hc_down.ggml_type_id, eng.hc_lr, eng.hc_dim)
+
+            lo_bf16 = F.silu(self._hc_lo_only_m4 * (1.0 / float(eng.hc))).to(torch.bfloat16).contiguous()
+            if eng.output_hc_up_w4 is not None:
+                quantize_x_q8_1(lo_bf16, self._x_q8_m4_256)
+                gemv_w4_g32_dp4a(eng.output_hc_up_w4[0], eng.output_hc_up_w4[1], self._x_q8_m4_256, self._hc_gate_m4, eng.hc_dim, eng.hc_lr)
+            else:
+                gemv_gguf(eng.output_hc_up.data, lo_bf16, self._hc_gate_m4, eng.output_hc_up.ggml_type_id, eng.hc_dim, eng.hc_lr)
 
         gate_3d = self._hc_gate_m4.view(M, eng.hc, eng.n_embd)
         for m in range(M):
             hc_mix_pre(self._hc_xn_m4[m], gate_3d[m], out=self._cur_m4[m])
 
-        # 1-Read T=4 Full Q5_K __dp4a LM Head -> target_ids[4] on GPU!
-        x_q8 = quantize_x_q8_1(self._cur_m4, self._x_q8_m4_2048) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(eng._lm_head, self._cur_m4, x_q8, self._logits_m4, eng.vocab_size, eng.n_embd)
-        torch.argmax(self._logits_m4, dim=-1, out=self._target_ids_m4)
+        # C2F-128 batched M (0.3-0.5 ms!) OR 1-Read T=M Full Q5_K __dp4a LM Head -> target_ids[M] on GPU!
+        if self.use_c2f and eng._c2f_head is not None:
+            lm_ptr = eng._lm_head.dev_ptr if eng._lm_head.is_pinned else 0
+            eng._c2f_head.forward_batched_m(
+                self._cur_m4, eng._lm_head.data, eng._lm_head.ggml_type_id,
+                self._target_ids_m4, lm_head_dev_ptr=lm_ptr,
+            )
+        else:
+            x_q8 = quantize_x_q8_1(self._cur_m4, self._x_q8_m4_2048) if eng.use_dp4a else None
+            eng._gemv_maybe_dp4a(eng._lm_head, self._cur_m4, x_q8, self._logits_m4, eng.vocab_size, eng.n_embd)
+            torch.argmax(self._logits_m4, dim=-1, out=self._target_ids_m4)
 
     @torch.inference_mode()
     def capture_all_graphs(self) -> Dict[str, Any]:
@@ -1005,7 +1193,7 @@ class Qwen4MTPCUDAGraphEngine:
         eng.reset_state()
         self.drafter.reset_state()
 
-        self._d_pos_m.copy_(torch.tensor([[0], [1], [2], [3]], device=self.device, dtype=torch.int32))
+        self._d_pos_m.copy_(torch.tensor([[m] for m in range(self.M)], device=self.device, dtype=torch.int32))
         self._ple_emb_m4_gpu.zero_()
         emb = eng._embed_token_bf16(100)
         for m in range(self.M):
@@ -1054,11 +1242,16 @@ class Qwen4MTPCUDAGraphEngine:
         elapsed_s = time.perf_counter() - t0
         if eng.verbose:
             print(
-                f"[Wave7 MTP CUDAGraph] Captured 4 graphs (MTP step/prefill + M=4 Layer0 + M=4 L1..39) "
+                f"[Wave10B MTP CUDAGraph] Captured 4 graphs (K={self.K}/M={self.M}, c2f={self.use_c2f}) "
                 f"in {elapsed_s:.2f}s | Pool VRAM delta={vram_delta_mb:.1f} MB",
                 flush=True,
             )
         return {"capture_time_s": round(elapsed_s, 2), "n_graphs": 4, "vram_delta_mb": round(vram_delta_mb, 1)}
+
+    def seed_kv_context(self, target_ctx: int) -> None:
+        """Seed BOTH trunk and `blk.40` KV caches to `target_ctx` for exact long-context (up to 128K) benchmarks."""
+        self.engine.seed_kv_context(target_ctx)
+        self.drafter.seed_kv_context(target_ctx)
 
     @torch.inference_mode()
     def verify_m4_graphed(
@@ -1165,7 +1358,7 @@ class Qwen4MTPCUDAGraphEngine:
         t_pf0 = time.perf_counter()
         t_0 = prompt_ids[-1]
         for idx, tid in enumerate(prompt_ids):
-            t_0 = eng.decode_step_zero_split(tid, use_c2f=False)
+            t_0 = eng.decode_step_zero_split(tid, use_c2f=self.use_c2f)
             if idx < len(prompt_ids) - 1:
                 self.drafter.prefill_step(prompt_ids[idx + 1], eng._res_hc, pos=idx)
         h_trunk_hc = eng._res_hc.clone()

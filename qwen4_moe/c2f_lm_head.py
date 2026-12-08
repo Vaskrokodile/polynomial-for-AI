@@ -15,6 +15,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -568,6 +569,129 @@ extern "C" __global__ void c2f_stage2_q5_k_dp4a_kernel(
 }
 
 // ============================================================================
+// Stage 2 (Pinned-RAM Coalesced Row->SMEM): 128-bit uint4 PCIe stream -> SMEM
+// Grid: ((n_total + 3) / 4,), Block: (128,) -> 4 warps/block, 1 warp/candidate
+// ============================================================================
+__device__ __forceinline__ float ld_f16_sm_c2f(const unsigned char* p) {
+    return fp16_to_f32(*(const unsigned short*)p);
+}
+
+__device__ __forceinline__ void get_scale_min_k4_sm_c2f(
+    int j,
+    const unsigned char* q,
+    unsigned char& d,
+    unsigned char& m
+) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4)  | ((q[j] >> 6) << 4);
+    }
+}
+
+extern "C" __global__ void c2f_stage2_q5_k_dp4a_pinned_kernel(
+    const unsigned char* __restrict__ W_bytes,      // [V, (K/256)*176] Q5_K in CUDA-pinned host RAM
+    const unsigned char* __restrict__ W_hot_vram,   // Optional [n_hot, (K/256)*176] Q5_K in VRAM (or 0)
+    const BlockQ8_1* __restrict__ x_q8,             // [K / 32] BlockQ8_1
+    const int* __restrict__ cand_ids,               // [n_cand] int32
+    const int* __restrict__ hot_ids,                // [n_hot] int32
+    int* __restrict__ out_tok_ids,                  // [n_cand + n_hot] int32
+    float* __restrict__ out_logits,                 // [n_cand + n_hot] FP32
+    int K,
+    int n_cand,
+    int n_hot
+) {
+    __shared__ __align__(16) unsigned char smem_rows[4][1408];
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int idx = blockIdx.x * 4 + warp;
+    int n_total = n_cand + n_hot;
+    if (idx >= n_total) return;
+
+    int tok_id = (idx < n_cand) ? cand_ids[idx] : hot_ids[idx - n_cand];
+    int n_blocks = K >> 8;
+    const unsigned char* row_ptr = (idx >= n_cand && W_hot_vram != 0)
+        ? (W_hot_vram + (long long)(idx - n_cand) * (long long)n_blocks * 176)
+        : (W_bytes + (long long)tok_id * (long long)n_blocks * 176);
+    unsigned char* sm_row = smem_rows[warp];
+
+    int sb = lane >> 4;
+    int j = (lane >> 2) & 3;
+    int sub = lane & 3;
+
+    float acc = 0.0f;
+    for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+        int chunk_b = min(8, n_blocks - b_base);
+        int chunk_bytes = chunk_b * 176;
+        const unsigned char* src = row_ptr + (long long)b_base * 176;
+
+        // Cooperative 32-lane coalesced 128-bit uint4 stream from pinned RAM -> SMEM
+        unsigned long long addr = (unsigned long long)src;
+        if ((addr & 15ull) == 0ull) {
+            const uint4* s4 = (const uint4*)src;
+            uint4* d4 = (uint4*)sm_row;
+            int n_u4 = chunk_bytes >> 4; // 88 uint4s for 8 blocks (1408 B)
+            for (int i = lane; i < n_u4; i += 32) {
+                d4[i] = __ldg(s4 + i);
+            }
+        } else {
+            const unsigned int* s1 = (const unsigned int*)src;
+            unsigned int* d1 = (unsigned int*)sm_row;
+            int n_u1 = chunk_bytes >> 2;
+            for (int i = lane; i < n_u1; i += 32) {
+                d1[i] = __ldg(s1 + i);
+            }
+        }
+        __syncwarp();
+
+        for (int b_loc = sb; b_loc < chunk_b; b_loc += 2) {
+            int b = b_base + b_loc;
+            const unsigned char* blk = sm_row + b_loc * 176;
+            float d = ld_f16_sm_c2f(blk);
+            float dmin = ld_f16_sm_c2f(blk + 2);
+            unsigned char sc0, m0, sc1, m1;
+            get_scale_min_k4_sm_c2f(2 * j,     blk + 4, sc0, m0);
+            get_scale_min_k4_sm_c2f(2 * j + 1, blk + 4, sc1, m1);
+
+            int2 vl = *(const int2*)(blk + 48 + 32 * j + 8 * sub);
+            int2 vh = *(const int2*)(blk + 16 + 8 * sub);
+            int vh0 = vh.x >> (2 * j);
+            int vh1 = vh.y >> (2 * j);
+
+            int w0 = (vl.x & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+            int w1 = (vl.y & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+            int w2 = ((vl.x >> 4) & 0x0F0F0F0F) | ((vh0 << 3) & 0x10101010);
+            int w3 = ((vl.y >> 4) & 0x0F0F0F0F) | ((vh1 << 3) & 0x10101010);
+
+            float d_sc0 = d * (float)sc0;
+            float d_sc1 = d * (float)sc1;
+            float dm_m0 = dmin * (float)m0;
+            float dm_m1 = dmin * (float)m1;
+
+            const BlockQ8_1* bq0 = x_q8 + (b << 3) + 2 * j;
+            const BlockQ8_1* bq1 = bq0 + 1;
+            int dot0 = dp4a(w1, __ldg(&bq0->qs[2 * sub + 1]), dp4a(w0, __ldg(&bq0->qs[2 * sub]), 0));
+            int dot1 = dp4a(w3, __ldg(&bq1->qs[2 * sub + 1]), dp4a(w2, __ldg(&bq1->qs[2 * sub]), 0));
+            float c = d_sc0 * fp16_to_f32(__ldg(&bq0->d_f16)) * (float)dot0
+                    + d_sc1 * fp16_to_f32(__ldg(&bq1->d_f16)) * (float)dot1;
+            if (sub == 0) {
+                c -= dm_m0 * fp16_to_f32(__ldg(&bq0->s_f16))
+                   + dm_m1 * fp16_to_f32(__ldg(&bq1->s_f16));
+            }
+            acc += c;
+        }
+        __syncwarp();
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        out_tok_ids[idx] = tok_id;
+        out_logits[idx] = acc;
+    }
+}
+
+// ============================================================================
 // Stage 2 Argmax over n_total <= 1024 candidates (Grid: (1,), Block: (256,))
 // ============================================================================
 extern "C" __global__ void c2f_argmax_kernel(
@@ -629,7 +753,7 @@ def _get_c2f_module() -> CudaModule:
     if _C2F_MOD is None:
         _C2F_MOD = compile_and_load(
             _C2F_CUDA_SRC,
-            name="qwen4_c2f_lm_head",
+            name="qwen4_c2f_lm_head_v2",
             cache_dir=QWEN4_PTX_CACHE_DIR,
         )
     return _C2F_MOD
@@ -853,6 +977,16 @@ class C2FLMHeadQwen4:
         self._stage2_logits = torch.empty((self.n_total,), device=dev, dtype=torch.float32)
         self._top1_id = torch.empty((1,), device=dev, dtype=torch.int32)
         self._top1_val = torch.empty((1,), device=dev, dtype=torch.float32)
+        self._hot_rows_vram: Optional[torch.Tensor] = None
+
+    def attach_pinned_hot_cache(self, W_lm_pinned_u8: torch.Tensor, W_lm_type: Union[int, str] = GGML_TYPE_Q5_K) -> None:
+        """Cache ONLY the `n_hot` (1,024) rows of pinned `output.weight` (~1.44 MiB) contiguously in VRAM!"""
+        tid = resolve_ggml_type(W_lm_type)
+        row_bytes = row_bytes_for_type(tid, self.K)
+        hot_ids_cpu = self.hot_ids.cpu().to(torch.int64)
+        W_2d = W_lm_pinned_u8.view(self.V, row_bytes)
+        hot_rows_cpu = W_2d.index_select(0, hot_ids_cpu).contiguous()
+        self._hot_rows_vram = hot_rows_cpu.to(device=self.hot_ids.device, non_blocking=False).contiguous()
 
     @classmethod
     def from_file(
@@ -887,10 +1021,11 @@ class C2FLMHeadQwen4:
     def forward(
         self,
         x: torch.Tensor,
-        W_lm_bytes: torch.Tensor,
+        W_lm_bytes: Optional[torch.Tensor],
         W_lm_type: Union[int, str] = GGML_TYPE_Q5_K,
+        lm_head_dev_ptr: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Run Stage-1 (INT4 C2F-64) + Stage-2 (exact Q5_K on 256+512 cands) -> (top1_id, top1_val, (tok_ids, logits))."""
+        """Run Stage-1 (INT4 C2F) + Stage-2 (exact Q5_K __dp4a on VRAM or Pinned-RAM) -> (top1_id, top1_val, (tok_ids, logits))."""
         tid = resolve_ggml_type(W_lm_type)
         if tid != GGML_TYPE_Q5_K:
             raise NotImplementedError(f"Stage-2 currently implements Q5_K, got type id {tid}")
@@ -922,11 +1057,26 @@ class C2FLMHeadQwen4:
                 self.rank,
             ),
         )
-        # Stage 2: Exact __dp4a Q8_1 x Q5_K dot product on 512 Stage-1 + n_hot Hot tokens
-        mod.get_kernel("c2f_stage2_q5_k_dp4a_kernel").launch(
-            ((self.n_total + 3) // 4,),
-            (128,),
-            (
+        # Stage 2: Exact __dp4a Q8_1 x Q5_K dot product (Pinned-RAM coalesced Row->SMEM + optional VRAM Hot cache)
+        if lm_head_dev_ptr != 0:
+            s2_kname = "c2f_stage2_q5_k_dp4a_pinned_kernel"
+            w_arg = ctypes.c_uint64(int(lm_head_dev_ptr))
+            hot_arg = self._hot_rows_vram if self._hot_rows_vram is not None else ctypes.c_uint64(0)
+            s2_args = (
+                w_arg,
+                hot_arg,
+                self._x_q8_buf,
+                self._cand_ids,
+                self.hot_ids,
+                self._stage2_tok_ids,
+                self._stage2_logits,
+                self.K,
+                self.n_cand,
+                self.n_hot,
+            )
+        else:
+            s2_kname = "c2f_stage2_q5_k_dp4a_kernel"
+            s2_args = (
                 W_lm_bytes,
                 self._x_q8_buf,
                 self._cand_ids,
@@ -936,7 +1086,11 @@ class C2FLMHeadQwen4:
                 self.K,
                 self.n_cand,
                 self.n_hot,
-            ),
+            )
+        mod.get_kernel(s2_kname).launch(
+            ((self.n_total + 3) // 4,),
+            (128,),
+            s2_args,
         )
         # Stage 2 Argmax
         mod.get_kernel("c2f_argmax_kernel").launch(
@@ -945,6 +1099,20 @@ class C2FLMHeadQwen4:
             (self._stage2_tok_ids, self._stage2_logits, self._top1_id, self._top1_val, self.n_total),
         )
         return self._top1_id, self._top1_val, (self._stage2_tok_ids, self._stage2_logits)
+
+    def forward_batched_m(
+        self,
+        x_m: torch.Tensor,
+        W_lm_bytes: Optional[torch.Tensor],
+        W_lm_type: Union[int, str],
+        out_ids_i64: torch.Tensor,
+        lm_head_dev_ptr: int = 0,
+    ) -> torch.Tensor:
+        """100% CUDAGraph-safe batched M-token C2F LM Head (zero dynamic allocations)."""
+        for m in range(int(x_m.shape[0])):
+            top1_id, _, _ = self.forward(x_m[m], W_lm_bytes, W_lm_type, lm_head_dev_ptr=lm_head_dev_ptr)
+            out_ids_i64[m : m + 1].copy_(top1_id)
+        return out_ids_i64
 
 
 def _bench_us(fn, warmup: int = 20, iters: int = 100) -> float:
@@ -1051,43 +1219,79 @@ def run_verification(
         queries.append(h.to(torch.bfloat16))
         q_labels.append("gaussian_manifold")
 
+    # Also allocate CUDA-pinned host RAM copy of output.weight to test Pinned-RAM Coalesced Stage-2!
+    W_lm_pinned = torch.empty((n_bytes,), dtype=torch.uint8, pin_memory=True)
+    W_lm_pinned.copy_(W_lm_gpu.cpu())
+    lm_head_pinned_ptr = int(W_lm_pinned.data_ptr())
+
     full_out = torch.empty((V,), device=dev, dtype=torch.float32)
     hits_by_cat = {"realistic_peaked": 0, "hot_bpe": 0, "gaussian_manifold": 0}
     tot_by_cat = {"realistic_peaked": 0, "hot_bpe": 0, "gaussian_manifold": 0}
     total_hits = 0
+    total_hits_pinned = 0
 
     for h, cat in zip(queries, q_labels):
         gemv_gguf(W_lm_gpu, h, full_out, ggml_type_name, V, K)
         exact_top1 = int(full_out.argmax().item())
         top1_id, _, _ = c2f.forward(h, W_lm_gpu, ggml_type_name)
         pred_top1 = int(top1_id.item())
+        top1_pin, _, _ = c2f.forward(h, None, ggml_type_name, lm_head_dev_ptr=lm_head_pinned_ptr)
+        pred_pin = int(top1_pin.item())
         tot_by_cat[cat] += 1
         if pred_top1 == exact_top1:
             hits_by_cat[cat] += 1
             total_hits += 1
+        if pred_pin == exact_top1:
+            total_hits_pinned += 1
 
-    # Microbenchmarks (Eager + CUDAGraph)
+    # Verify forward_batched_m (M=4) in CUDAGraph on Pinned RAM
+    x_m4 = torch.stack(queries[:4], dim=0).contiguous()
+    out_m4_vram = torch.empty((4,), device=dev, dtype=torch.int64)
+    out_m4_pin = torch.empty((4,), device=dev, dtype=torch.int64)
+    c2f.forward_batched_m(x_m4, W_lm_gpu, ggml_type_name, out_m4_vram)
+    c2f.forward_batched_m(x_m4, None, ggml_type_name, out_m4_pin, lm_head_dev_ptr=lm_head_pinned_ptr)
+    assert torch.equal(out_m4_vram, out_m4_pin), "forward_batched_m VRAM vs Pinned mismatch!"
+
+    # Microbenchmarks (VRAM vs Pinned-RAM, Stage-2 only + Total CUDAGraph)
     h0 = queries[0]
-    us_c2f = _bench_us(lambda: c2f.forward(h0, W_lm_gpu, ggml_type_name), warmup=20, iters=100)
-    us_c2f_graph = _bench_graph_us(lambda: c2f.forward(h0, W_lm_gpu, ggml_type_name), warmup=10, iters=100)
+    mod = _get_c2f_module()
+    c2f.forward(h0, W_lm_gpu, ggml_type_name)  # populate _x_q8_buf and _cand_ids
+    us_s2_vram = _bench_graph_us(
+        lambda: mod.get_kernel("c2f_stage2_q5_k_dp4a_kernel").launch(
+            ((c2f.n_total + 3) // 4,), (128,),
+            (W_lm_gpu, c2f._x_q8_buf, c2f._cand_ids, c2f.hot_ids, c2f._stage2_tok_ids, c2f._stage2_logits, c2f.K, c2f.n_cand, c2f.n_hot),
+        ),
+        warmup=10, iters=100,
+    )
+    us_s2_pin = _bench_graph_us(
+        lambda: mod.get_kernel("c2f_stage2_q5_k_dp4a_pinned_kernel").launch(
+            ((c2f.n_total + 3) // 4,), (128,),
+            (ctypes.c_uint64(lm_head_pinned_ptr), c2f._x_q8_buf, c2f._cand_ids, c2f.hot_ids, c2f._stage2_tok_ids, c2f._stage2_logits, c2f.K, c2f.n_cand, c2f.n_hot),
+        ),
+        warmup=10, iters=50,
+    )
+    us_c2f_vram_graph = _bench_graph_us(lambda: c2f.forward(h0, W_lm_gpu, ggml_type_name), warmup=10, iters=100)
+    us_c2f_pin_graph = _bench_graph_us(lambda: c2f.forward(h0, None, ggml_type_name, lm_head_dev_ptr=lm_head_pinned_ptr), warmup=10, iters=50)
     us_full = _bench_us(lambda: gemv_gguf(W_lm_gpu, h0, full_out, ggml_type_name, V, K), warmup=10, iters=50)
-    speedup = us_full / us_c2f_graph
+    speedup_vram = us_full / us_c2f_vram_graph
+    speedup_pin = us_full / us_c2f_pin_graph
 
     acc_all = 100.0 * total_hits / len(queries)
-    print(f"\n=== C2F-{c2f.rank} + Hot-{c2f.n_hot} LM Head Verification Results (Qwen4-35B-A3B, V=248320, Q5_K __dp4a) ===")
+    acc_pin = 100.0 * total_hits_pinned / len(queries)
+    print(f"\n=== C2F-{c2f.rank} + Hot-{c2f.n_hot} (s1_per_blk={c2f.stage1_per_block}, n_total={c2f.n_total}) Verification ===")
     for cat in ("realistic_peaked", "hot_bpe", "gaussian_manifold"):
         print(f"  {cat:18s}: {hits_by_cat[cat]:3d}/{tot_by_cat[cat]:3d} ({100.0*hits_by_cat[cat]/tot_by_cat[cat]:.1f}%)")
-    print(f"  OVERALL Top-1 Exact Match: {total_hits}/{len(queries)} ({acc_all:.2f}%)")
-    print(f"  C2F-{c2f.rank} Eager (S1+S2):      {us_c2f:7.2f} us")
-    print(f"  C2F-{c2f.rank} CUDAGraph (S1+S2):  {us_c2f_graph:7.2f} us")
-    print(f"  Full Q5_K output.weight:    {us_full:7.2f} us")
-    print(f"  Speedup (vs Full Q5_K):     {speedup:7.2f}x")
+    print(f"  OVERALL Top-1 Exact (VRAM):       {total_hits}/{len(queries)} ({acc_all:.2f}%)")
+    print(f"  OVERALL Top-1 Exact (Pinned-RAM): {total_hits_pinned}/{len(queries)} ({acc_pin:.2f}%)")
+    print(f"  VRAM   Stage-2 / Total CUDAGraph: {us_s2_vram:7.2f} us / {us_c2f_vram_graph:7.2f} us ({speedup_vram:5.2f}x vs Full Q5_K)")
+    print(f"  Pinned Stage-2 / Total CUDAGraph: {us_s2_pin:7.2f} us / {us_c2f_pin_graph:7.2f} us ({speedup_pin:5.2f}x vs Full Q5_K, frees 349.6 MB VRAM!)")
+    print(f"  Full Q5_K output.weight (VRAM):   {us_full:7.2f} us")
     print(
-        f"  VRAM Footprint:             {c2f.vram_bytes / (1000*1000):.2f} MB "
+        f"  VRAM Footprint:                   {c2f.vram_bytes / (1000*1000):.2f} MB "
         f"(vs {n_bytes / (1000*1000):.2f} MB full Q5_K = {n_bytes / c2f.vram_bytes:.1f}x smaller)"
     )
-    assert acc_all >= 99.0, f"Top-1 Exact Match {acc_all:.2f}% < 99.0%!"
-    print("  [PASS] C2F-64 LM Head verified (>= 99% Top-1 Exact Match).")
+    assert acc_all >= 99.0 and acc_pin >= 99.0, f"Top-1 Exact Match VRAM={acc_all:.2f}%, Pinned={acc_pin:.2f}% < 99.0%!"
+    print("  [PASS] C2F LM Head verified on BOTH VRAM and Pinned-RAM (+ forward_batched_m M=4).")
 
 
 def main() -> None:

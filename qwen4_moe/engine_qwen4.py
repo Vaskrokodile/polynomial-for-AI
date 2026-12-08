@@ -50,6 +50,8 @@ from gguf_loader import (  # noqa: E402
 )
 from ggml_gemv_kernels import (  # noqa: E402
     DP4A_SUPPORTED_TYPES,
+    GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K,
     gemv_gguf,
     gemv_gguf_q8_1,
     gemv_w4_g32_dp4a,
@@ -103,6 +105,12 @@ from fused_arch_kernels import (  # noqa: E402
     hc_w4_up_and_mix_pre,
     moe_router_topk_vram_aware,
 )
+from fused_native_wave10_kernels import (  # noqa: E402
+    hc_q6k_up_and_mix_pre,
+    hc_w4_down_silu_q8_1,
+    moe_reduce_and_hc_combine_rmsnorm_q8_1,
+    shexp_q5k_dual_gate_up_swiglu_q8_1,
+)
 
 
 # GGML IQ4_NL 16-entry non-linear LUT (matches ggml_gemv_kernels.py)
@@ -152,6 +160,9 @@ class Qwen4MoEEngine:
         max_ctx: int = 32768,
         load_mtp: bool = False,
         mtp_on_vram: bool = False,
+        mtp_vram_experts: Optional[int] = None,
+        drop_cold_mtp_experts: bool = False,
+        output_weight_on_pinned: bool = False,
         device: str = "cuda:0",
         c2f_lm_head: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         use_c2f_lm_head: bool = False,
@@ -167,7 +178,10 @@ class Qwen4MoEEngine:
         adaptive_topk_tau: float = 1.0,
         adaptive_topk_min_k: int = 4,
         use_wave8_ultra: bool = False,
+        use_wave10_fusions: bool = True,
         vram_router_mode: str = "exact",
+        cold_prune_tau: float = 0.0,
+        keep_exact_top: int = 1,
         qsa_top_k: int = 2048,
         profile_expert_freqs: bool = False,
         verbose: bool = True,
@@ -184,13 +198,19 @@ class Qwen4MoEEngine:
         self.compress_hc_w4 = bool(compress_hc_w4)
         self.compress_backbone_w4 = bool(compress_backbone_w4)
         self.token_embd_on_cpu = bool(token_embd_on_cpu)
+        self.output_weight_on_pinned = bool(output_weight_on_pinned)
+        self.mtp_vram_experts = mtp_vram_experts
+        self.drop_cold_mtp_experts = bool(drop_cold_mtp_experts)
         self.kv_mode = str(kv_mode).lower()
         assert self.kv_mode in ("int8", "int4"), f"Unsupported kv_mode={kv_mode!r}, expected 'int8' or 'int4'"
         self.adaptive_topk_tau = float(adaptive_topk_tau)
         self.adaptive_topk_min_k = int(adaptive_topk_min_k)
         self.use_wave8_ultra = bool(use_wave8_ultra)
+        self.use_wave10_fusions = bool(use_wave10_fusions)
         self.vram_router_mode = str(vram_router_mode).lower()
         assert self.vram_router_mode in ("exact", "vram_tail", "vram_only"), f"Invalid vram_router_mode={vram_router_mode!r}"
+        self.cold_prune_tau = float(cold_prune_tau)
+        self.keep_exact_top = int(keep_exact_top)
         self.qsa_top_k = int(qsa_top_k)
         self.profile_expert_freqs = bool(profile_expert_freqs)
         self.verbose = verbose
@@ -202,7 +222,10 @@ class Qwen4MoEEngine:
                 vram_expert_budget_gb=vram_expert_budget_gb,
                 load_mtp=load_mtp,
                 mtp_on_vram=mtp_on_vram,
+                mtp_vram_experts=self.mtp_vram_experts,
+                drop_cold_mtp_experts=self.drop_cold_mtp_experts,
                 token_embd_on_cpu=self.token_embd_on_cpu,
+                output_weight_on_pinned=self.output_weight_on_pinned,
                 device=device,
                 verbose=verbose,
             )
@@ -324,14 +347,18 @@ class Qwen4MoEEngine:
                     f"C2F-64 LM head artifact not found: {self.c2f_lm_head_path}. "
                     "Build it with `c2f_lm_head.py --build`."
                 )
+            s1_per_blk = 2 if self._lm_head.is_pinned else 4
             self._c2f_head = C2FLMHeadQwen4.from_file(
                 self.c2f_lm_head_path,
                 device=str(self.device),
-                stage1_per_block=4,
+                stage1_per_block=s1_per_blk,
             )
+            if self._lm_head.is_pinned:
+                self._c2f_head.attach_pinned_hot_cache(self._lm_head.data, self._lm_head.ggml_type_id)
             if self.verbose:
                 print(
-                    f"[Wave2] Loaded C2FLMHeadQwen4 ({self._c2f_head.vram_bytes / 1e6:.2f} MB VRAM) "
+                    f"[Wave2] Loaded C2FLMHeadQwen4 ({self._c2f_head.vram_bytes / 1e6:.2f} MB VRAM, "
+                    f"s1={s1_per_blk}, hot_cache={'VRAM' if self._lm_head.is_pinned else 'inline'}) "
                     f"from {self.c2f_lm_head_path}",
                     flush=True,
                 )
@@ -444,11 +471,15 @@ class Qwen4MoEEngine:
         self.ple_norm_query_bf16: Dict[int, torch.Tensor] = {}
         self.ple_norm_conv_bf16: Dict[int, torch.Tensor] = {}
         self.ple_conv_w_f32: Dict[int, torch.Tensor] = {}
+        self.router_w_bf16: Dict[int, torch.Tensor] = {}
 
         for il in range(self.n_layers):
             bb = self.loader.layers[il].backbone
             self.hc_attn_norm_bf16[il] = bb["hc_attn_norm.weight"].data.to(torch.bfloat16).reshape(self.hc, self.n_embd).contiguous()
             self.hc_ffn_norm_bf16[il] = bb["hc_ffn_norm.weight"].data.to(torch.bfloat16).reshape(self.hc, self.n_embd).contiguous()
+            if self.use_wave8_ultra and "ffn_gate_inp.weight" in bb:
+                self.router_w_bf16[il] = bb["ffn_gate_inp.weight"].data.to(torch.bfloat16).contiguous()
+                del bb["ffn_gate_inp.weight"]
 
             if self.loader.layers[il].kind == "DeltaNet":
                 w_conv = bb["ssm_conv1d.weight"].data
@@ -705,6 +736,7 @@ class Qwen4MoEEngine:
 
         # MoE FFN scratch
         self._router_logits = torch.empty((self.n_experts,), device=dev, dtype=torch.float32)
+        self._router_logits_bf16 = torch.empty((self.n_experts,), device=dev, dtype=torch.bfloat16)
         self._topk_ids = torch.empty((self.top_k,), device=dev, dtype=torch.int32)
         self._topk_weights = torch.empty((self.top_k,), device=dev, dtype=torch.float32)
         self._moe_gate = torch.empty((self.top_k, self.n_ff_exp), device=dev, dtype=torch.bfloat16)
@@ -2308,6 +2340,9 @@ class Qwen4MoEEngine:
 
         # 2. GPU-side pointer gather (ZERO CPU sync!)
         self._topk_ids_i64.copy_(self._topk_ids)
+        if self.profile_expert_freqs:
+            ids_cpu = self._topk_ids.cpu().to(torch.int64)
+            self.expert_freqs[il].index_add_(0, ids_cpu, torch.ones_like(ids_cpu))
         ht_gate = exps["ffn_gate_exps.weight"]
         ht_up = exps["ffn_up_exps.weight"]
         ht_down = exps["ffn_down_exps.weight"]
@@ -2446,14 +2481,21 @@ class Qwen4MoEEngine:
         up_key: str,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Assumes `self._hc_xn` [4, 2048] BF16 and `self._x_q8_8192` are ALREADY computed!
-        Outputs `self._cur` [2048] BF16 AND `self._x_q8_2048` Q8_1 in ONE `hc_w4_up_and_mix_pre`!
+        Wave 10A: 1-launch `hc_w4_down_silu_q8_1` + 1-launch exact `hc_q6k_up_and_mix_pre`!
         """
         w4_dn = self.hc_w4[(il, down_key)]
-        gemv_w4_g32_dp4a(w4_dn[0], w4_dn[1], self._x_q8_8192, self._hc_lo_inj, self.hc_lr + self.hc, self.hc_dim)
-        self._hc_lo_inj.mul_(1.0 / float(self.hc))
-        lo_bf16 = F.silu(self._hc_lo_inj[: self.hc_lr]).to(torch.bfloat16)
-        inject_f32 = self._hc_lo_inj[self.hc_lr :]
-        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+        if self.use_wave10_fusions:
+            inject_f32 = self._hc_lo_inj[self.hc_lr :]
+            hc_w4_down_silu_q8_1(
+                w4_dn[0], w4_dn[1], self._x_q8_8192, self._x_q8_256,
+                out_inject_f32=inject_f32, hc=self.hc, hc_lr=self.hc_lr, K=self.hc_dim,
+            )
+        else:
+            gemv_w4_g32_dp4a(w4_dn[0], w4_dn[1], self._x_q8_8192, self._hc_lo_inj, self.hc_lr + self.hc, self.hc_dim)
+            self._hc_lo_inj.mul_(1.0 / float(self.hc))
+            lo_bf16 = F.silu(self._hc_lo_inj[: self.hc_lr]).to(torch.bfloat16)
+            inject_f32 = self._hc_lo_inj[self.hc_lr :]
+            quantize_x_q8_1(lo_bf16, self._x_q8_256)
 
         w4_up = self.hc_w4.get((il, up_key))
         if w4_up is not None:
@@ -2463,9 +2505,16 @@ class Qwen4MoEEngine:
             )
         else:
             w_up = self.loader.layers[il].backbone[up_key]
-            gemv_gguf_q8_1(w_up.data, self._x_q8_256, self._hc_gate, w_up.ggml_type_id, self.hc_dim, self.hc_lr)
-            hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
-            quantize_x_q8_1(self._cur, self._x_q8_2048)
+            if self.use_wave10_fusions and w_up.ggml_type_id == GGML_TYPE_Q6_K:
+                hc_q6k_up_and_mix_pre(
+                    w_up.data, self._x_q8_256, self._hc_xn,
+                    out_cur_bf16=self._cur, out_cur_q8_1=self._x_q8_2048,
+                    hc=self.hc, n_embd=self.n_embd, K=self.hc_lr,
+                )
+            else:
+                gemv_gguf_q8_1(w_up.data, self._x_q8_256, self._hc_gate, w_up.ggml_type_id, self.hc_dim, self.hc_lr)
+                hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
+                quantize_x_q8_1(self._cur, self._x_q8_2048)
         return self._cur, inject_f32
 
     def _run_deltanet_layer_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
@@ -2588,18 +2637,31 @@ class Qwen4MoEEngine:
         self._gemv_backbone_w45(il, "attn_output.weight", qsa_flat, self._x_q8_4096, self._block_out, self.n_embd, self.n_head_q * self.head_dim)
         return self._block_out
 
-    def _run_moe_ffn_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
-        """Wave 8 Ultra MoE: VRAM-aware router + Fused Gate+Up+SwiGLU+Q8_1 + Dual W4 Shared Expert!"""
+    def _run_moe_ffn_wave8(
+        self,
+        il: int,
+        cur: torch.Tensor,
+        ffn_inject: Optional[torch.Tensor] = None,
+        next_w_norm: Optional[torch.Tensor] = None,
+        fused_hc_combine: bool = False,
+    ) -> torch.Tensor:
+        """Wave 8/10/11 Ultra MoE: VRAM-aware / Precision Cold-Tail Prune router + Fused Gate+Up+SwiGLU+Q8_1
+        + Native Q5_K Dual Shared Expert + optional 1-launch `moe_reduce_and_hc_combine_rmsnorm_q8_1`!"""
         lw = self.loader.layers[il]
         bb = lw.backbone
         exps = lw.routed_experts
 
-        # 1. Router (exact / vram_tail / vram_only + adaptive K_dyn in [min_k..k_max])
+        # 1. Router (exact / precision cold-tail prune / vram_tail / vram_only + adaptive K_dyn)
         k_max = self.top_k
         topk_ids = self._topk_ids[:k_max]
         topk_weights = self._topk_weights[:k_max]
-        torch.mv(bb["ffn_gate_inp.weight"].data, cur.float(), out=self._router_logits)
-        if self.vram_router_mode == "exact" and self.adaptive_topk_tau >= 1.0:
+        w_router_bf16 = self.router_w_bf16.get(il)
+        if w_router_bf16 is not None:
+            torch.mv(w_router_bf16, cur, out=self._router_logits_bf16)
+            self._router_logits.copy_(self._router_logits_bf16)
+        else:
+            torch.mv(bb["ffn_gate_inp.weight"].data, cur.float(), out=self._router_logits)
+        if self.vram_router_mode == "exact" and self.adaptive_topk_tau >= 1.0 and self.cold_prune_tau <= 0.0:
             moe_router_topk(
                 self._router_logits,
                 top_k=k_max,
@@ -2625,6 +2687,8 @@ class Qwen4MoEEngine:
                 topk_weights=topk_weights,
                 d_k_active=self._d_k_active,
                 d_k_accum=self._d_k_accum,
+                cold_prune_tau=self.cold_prune_tau,
+                keep_exact_top=self.keep_exact_top,
             )
             dk_arg = self._d_k_active
 
@@ -2655,7 +2719,7 @@ class Qwen4MoEEngine:
             ptr_table=ptrs_d, d_k_active=dk_arg,
         )
 
-        # 4. Shared Expert: Fused W4_G32 Dual Gate+Up+SwiGLU+Q8_1 (7.88 us!) or exact native Q5_K __dp4a fallback!
+        # 4. Shared Expert: Fused W4_G32 OR Wave 10A exact native Q5_K dual Gate+Up+SwiGLU+Q8_1!
         wg_sh = self._w4_backbone.get((il, "ffn_gate_shexp.weight"))
         wu_sh = self._w4_backbone.get((il, "ffn_up_shexp.weight"))
         if wg_sh is not None and wu_sh is not None:
@@ -2664,11 +2728,36 @@ class Qwen4MoEEngine:
                 self._x_q8_2048, self._x_q8_512, N_out=self.n_ff_shexp, K=self.n_embd,
             )
         else:
-            self._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur, self._x_q8_2048, self._sh_gate, self.n_ff_shexp, self.n_embd)
-            self._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur, self._x_q8_2048, self._sh_up, self.n_ff_shexp, self.n_embd)
-            moe_swiglu_fuse(self._sh_gate, self._sh_up, out=self._sh_act)
-            quantize_x_q8_1(self._sh_act, self._x_q8_512)
+            t_gsh = bb["ffn_gate_shexp.weight"]
+            t_ush = bb["ffn_up_shexp.weight"]
+            if self.use_wave10_fusions and t_gsh.ggml_type_id == GGML_TYPE_Q5_K and t_ush.ggml_type_id == GGML_TYPE_Q5_K:
+                shexp_q5k_dual_gate_up_swiglu_q8_1(
+                    t_gsh.data, t_ush.data, self._x_q8_2048, self._x_q8_512,
+                    out_act_bf16=None, N_out=self.n_ff_shexp, K=self.n_embd,
+                )
+            else:
+                self._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur, self._x_q8_2048, self._sh_gate, self.n_ff_shexp, self.n_embd)
+                self._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur, self._x_q8_2048, self._sh_up, self.n_ff_shexp, self.n_embd)
+                moe_swiglu_fuse(self._sh_gate, self._sh_up, out=self._sh_act)
+                quantize_x_q8_1(self._sh_act, self._x_q8_512)
         self._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act, self._x_q8_512, self._sh_down, self.n_embd, self.n_ff_shexp)
+
+        if fused_hc_combine and ffn_inject is not None and self.use_wave10_fusions:
+            moe_reduce_and_hc_combine_rmsnorm_q8_1(
+                moe_down=moe_down,
+                topk_weights=topk_weights,
+                sh_down=self._sh_down,
+                sh_gate_w=bb["ffn_gate_inp_shexp.weight"].data,
+                cur_bf16=cur,
+                res_hc=self._res_hc,
+                ffn_inject=ffn_inject,
+                next_w_norm=next_w_norm,
+                out_xn=(self._hc_xn if next_w_norm is not None else None),
+                out_xn_q8_1=(self._x_q8_8192 if next_w_norm is not None else None),
+                d_k_active=dk_arg,
+                eps=self.eps,
+            )
+            return self._block_out
 
         torch.mv(bb["ffn_gate_inp_shexp.weight"].data.unsqueeze(0), cur.float(), out=self._sh_gate_scalar)
         moe_weighted_reduce(
@@ -2681,7 +2770,7 @@ class Qwen4MoEEngine:
         return self._block_out
 
     def _run_wave8_ultra_layer0(self) -> None:
-        """Graph 0 in Wave 8 Ultra: Layer 0 with fused HC + BF16 GDN + Fused MoE."""
+        """Graph 0 in Wave 8/10/11 Ultra: Layer 0 with fused HC + BF16 GDN + Fused MoE."""
         hc_rms_norm(self._res_hc, self.hc_attn_norm_bf16[0], eps=self.eps, out=self._hc_xn)
         quantize_x_q8_1(self._hc_xn.view(-1), self._x_q8_8192)
         cur, attn_inj = self._hc_pre_from_xn_q8_wave8(0, "hc_attn_down_inject.weight", "hc_attn_up.weight")
@@ -2691,12 +2780,15 @@ class Qwen4MoEEngine:
             out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
         )
         cur, ffn_inj = self._hc_pre_from_xn_q8_wave8(0, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
-        ffn_out = self._run_moe_ffn_wave8(0, cur)
-        # Plain combine (Layer 1 PLE modifies _res_hc before Layer 1 Pre-Attn HC!)
-        hc_combine_post(self._res_hc, ffn_out, ffn_inj)
+        if self.use_wave10_fusions:
+            # Plain combine (Layer 1 PLE modifies _res_hc before Layer 1 Pre-Attn HC!)
+            self._run_moe_ffn_wave8(0, cur, ffn_inject=ffn_inj, next_w_norm=None, fused_hc_combine=True)
+        else:
+            ffn_out = self._run_moe_ffn_wave8(0, cur)
+            hc_combine_post(self._res_hc, ffn_out, ffn_inj)
 
     def _run_wave8_ultra_1_to_39(self, use_c2f: bool) -> None:
-        """Graph 1 in Wave 8 Ultra: PLE + ALL Layers 1..39 + advance_d_pos + Final HC + C2F-128/Q5_K LM Head."""
+        """Graph 1 in Wave 8/10/11 Ultra: PLE + ALL Layers 1..39 + advance_d_pos + Final HC + C2F-128/Q5_K LM Head."""
         if 1 in self.ple_layers:
             self._run_ple_engram_from_static_gpu(1)
 
@@ -2715,21 +2807,30 @@ class Qwen4MoEEngine:
                 out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
             )
             cur, ffn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
-            ffn_out = self._run_moe_ffn_wave8(il, cur)
-
             next_norm = self.hc_attn_norm_bf16[il + 1] if (il + 1 < self.n_layers) else self.output_hc_norm_bf16
-            hc_combine_and_rmsnorm_q8_1(
-                self._res_hc, ffn_out, ffn_inj, next_norm,
-                out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
-            )
+            if self.use_wave10_fusions:
+                self._run_moe_ffn_wave8(il, cur, ffn_inject=ffn_inj, next_w_norm=next_norm, fused_hc_combine=True)
+            else:
+                ffn_out = self._run_moe_ffn_wave8(il, cur)
+                hc_combine_and_rmsnorm_q8_1(
+                    self._res_hc, ffn_out, ffn_inj, next_norm,
+                    out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+                )
 
         advance_d_pos(self._d_pos)
 
         # Final Output HC (already has `_hc_xn` and `_x_q8_8192` from Layer 39 post-combine!)
         assert self.output_hc_down_w4 is not None and self.output_hc_up_w4 is not None
-        gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
-        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
-        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+        if self.use_wave10_fusions:
+            hc_w4_down_silu_q8_1(
+                self.output_hc_down_w4[0], self.output_hc_down_w4[1],
+                self._x_q8_8192, self._x_q8_256,
+                out_inject_f32=None, hc=self.hc, hc_lr=self.hc_lr, K=self.hc_dim,
+            )
+        else:
+            gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
+            lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
+            quantize_x_q8_1(lo_bf16, self._x_q8_256)
         hc_w4_up_and_mix_pre(
             self.output_hc_up_w4[0], self.output_hc_up_w4[1], self._x_q8_256, self._hc_xn,
             out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
@@ -2737,7 +2838,10 @@ class Qwen4MoEEngine:
 
         if use_c2f:
             assert self._c2f_head is not None
-            top1_id, _, _ = self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id)
+            lm_ptr = self._lm_head.dev_ptr if self._lm_head.is_pinned else 0
+            top1_id, _, _ = self._c2f_head.forward(
+                self._cur, self._lm_head.data, self._lm_head.ggml_type_id, lm_head_dev_ptr=lm_ptr
+            )
             self._argmax_out.copy_(top1_id)
         else:
             self._gemv_maybe_dp4a(self._lm_head, self._cur, self._x_q8_2048, self._logits, self.vocab_size, self.n_embd)
@@ -2814,9 +2918,16 @@ class Qwen4MoEEngine:
 
         e0.record()
         assert self.output_hc_down_w4 is not None and self.output_hc_up_w4 is not None
-        gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
-        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
-        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+        if self.use_wave10_fusions:
+            hc_w4_down_silu_q8_1(
+                self.output_hc_down_w4[0], self.output_hc_down_w4[1],
+                self._x_q8_8192, self._x_q8_256,
+                out_inject_f32=None, hc=self.hc, hc_lr=self.hc_lr, K=self.hc_dim,
+            )
+        else:
+            gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
+            lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
+            quantize_x_q8_1(lo_bf16, self._x_q8_256)
         hc_w4_up_and_mix_pre(
             self.output_hc_up_w4[0], self.output_hc_up_w4[1], self._x_q8_256, self._hc_xn,
             out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
@@ -2826,7 +2937,8 @@ class Qwen4MoEEngine:
 
         e0.record()
         if self.use_c2f_lm_head and self._c2f_head is not None:
-            self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id)
+            lm_ptr = self._lm_head.dev_ptr if self._lm_head.is_pinned else 0
+            self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id, lm_head_dev_ptr=lm_ptr)
         else:
             self._gemv_maybe_dp4a(self._lm_head, self._cur, self._x_q8_2048, self._logits, self.vocab_size, self.n_embd)
         e1.record(); torch.cuda.synchronize(self.device)
@@ -2873,12 +2985,14 @@ class Qwen4MoEEngine:
                 self._run_final_hc_and_head_w45(use_c2f=c2f_flag)
 
         # 1. Warmup 2 full passes on side stream
+        capture_full = not (use_c2f and self._lm_head.is_pinned)
         cap_stream = torch.cuda.Stream(device=self.device)
         cap_stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(cap_stream):
             for _ in range(2):
                 _seg_0()
-                _seg_1_to_39(False)
+                if capture_full:
+                    _seg_1_to_39(False)
                 if use_c2f and self._c2f_head is not None:
                     self._d_pos.zero_()
                     _seg_1_to_39(True)
@@ -2899,11 +3013,14 @@ class Qwen4MoEEngine:
                 _seg_0()
         self._g_zs_layer0 = g0
 
-        g1 = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(cap_stream):
-            with torch.cuda.graph(g1, pool=self._zs_pool):
-                _seg_1_to_39(False)
-        self._g_zs_1_to_39 = g1
+        if capture_full:
+            g1 = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(cap_stream):
+                with torch.cuda.graph(g1, pool=self._zs_pool):
+                    _seg_1_to_39(False)
+            self._g_zs_1_to_39 = g1
+        else:
+            self._g_zs_1_to_39 = None
 
         if use_c2f and self._c2f_head is not None:
             g1_c2f = torch.cuda.CUDAGraph()
@@ -2920,7 +3037,7 @@ class Qwen4MoEEngine:
 
         vram_delta_mb = (torch.cuda.memory_allocated(self.device) - vram_before) / (1024 ** 2)
         elapsed_s = time.perf_counter() - t0
-        n_graphs = 2 + (1 if self._g_zs_1_to_39_c2f is not None else 0)
+        n_graphs = 1 + (1 if self._g_zs_1_to_39 is not None else 0) + (1 if self._g_zs_1_to_39_c2f is not None else 0)
         if self.verbose:
             print(
                 f"[Wave45 Zero-Split CUDAGraph] Captured {n_graphs} graphs in {elapsed_s:.2f}s | "

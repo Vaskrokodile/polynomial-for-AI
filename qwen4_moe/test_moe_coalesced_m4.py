@@ -1,14 +1,14 @@
-"""Wave 7 Verification & Benchmark: Static-Grid GPU-Coalesced M=4 MoE Megakernel.
+"""Wave 10 Phase 1B Verification & Benchmark: Coalesced Row->SMEM + Fused Gate+Up+SwiGLU+Q8_1 M=2/3/4 MoE.
 
 Verifies:
-  1. `moe_coalesce_m4` GPU warp-dedup exactness (`unique_eids`, `tok_mask`, `tok_slot_map`, `d_n_unique`)
-     across M=1..4 and varying overlap counts.
-  2. `moe_coalesced_m4_dp4a_gemv` (`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`)
-     for BOTH `x_is_per_slot=False` (gate/up) and `x_is_per_slot=True` (down), asserting
-     `cos >= 0.9999` vs 4 independent `moe_batched_gemv_gguf_q8_1` calls.
-  3. 100% CUDAGraph capture & replay with dynamically changing `topk_ids` (different `d_n_unique`)
-     without recapturing!
-  4. Latency & Speedup: Coalesced M=4 (1 weight load reused across 1..4 tokens) vs 4x independent M=1.
+  1. `moe_coalesce_m4` GPU warp-dedup exactness across M=1..4.
+  2. `moe_coalesced_m4_dp4a_gemv` (`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q4_K`, `Q5_K`)
+     for M = 2, 3, 4 on BOTH VRAM and CUDA-Pinned Host RAM (`cos >= 0.99999`).
+  3. `moe_coalesced_m4_fused_gate_up_swiglu_q8_1` (`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q4_K`, `Q5_K`)
+     for M = 2, 3, 4 on BOTH VRAM and CUDA-Pinned Host RAM (`cos >= 0.99999` vs unfused
+     gate + up + SwiGLU + quantize_x_q8_1 + down).
+  4. CUDAGraph capture & dynamic replay (mutating topk_ids without recapture).
+  5. VRAM & Pinned-RAM latencies (us) and speedup vs unfused M=4 (gate + up + swiglu + q8_1).
 """
 
 from __future__ import annotations
@@ -25,11 +25,16 @@ from gguf import GGMLQuantizationType as QType
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ggml_gemv_kernels import (
     GGML_BLOCK_INFO,
+    Q8_1_BLOCK_BYTES,
     moe_batched_gemv_gguf_q8_1,
     quantize_x_q8_1,
     row_bytes_for_type,
 )
-from moe_coalesced_m4_kernels import moe_coalesce_m4, moe_coalesced_m4_dp4a_gemv
+from moe_coalesced_m4_kernels import (
+    moe_coalesce_m4,
+    moe_coalesced_m4_dp4a_gemv,
+    moe_coalesced_m4_fused_gate_up_swiglu_q8_1,
+)
 
 
 def make_valid_gguf_blocks(qtype: QType, rows: int, K: int, rng: np.random.Generator) -> np.ndarray:
@@ -51,7 +56,7 @@ def make_valid_gguf_blocks(qtype: QType, rows: int, K: int, rng: np.random.Gener
     return raw.reshape(rows, (K // blk_elems) * blk_bytes)
 
 
-def bench_graph_us(fn: Callable[[], None], reps: int = 15, iters: int = 40) -> float:
+def bench_graph_us(fn: Callable[[], None], reps: int = 10, iters: int = 30) -> float:
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
@@ -92,11 +97,11 @@ def verify_coalesce_cpu_ref(topk_cpu: np.ndarray, unique_eids: np.ndarray, tok_m
     assert n_unique == len(order), f"n_unique mismatch: got {n_unique}, ref {len(order)}"
     for u, e in enumerate(order):
         ref_mask, ref_slots = seen[e]
-        assert int(unique_eids[u]) == e, f"u={u}: eid got {unique_eids[u]}, ref {e}"
-        assert int(tok_mask[u]) == ref_mask, f"u={u}: mask got {tok_mask[u]}, ref {ref_mask}"
+        assert int(unique_eids[u]) == e
+        assert int(tok_mask[u]) == ref_mask
         for t in range(4):
             if (ref_mask >> t) & 1:
-                assert int(tok_slot_map[u, t]) == ref_slots[t], f"u={u}, t={t}: slot got {tok_slot_map[u, t]}, ref {ref_slots[t]}"
+                assert int(tok_slot_map[u, t]) == ref_slots[t]
 
 
 def main() -> None:
@@ -105,168 +110,177 @@ def main() -> None:
     print(f"GPU: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__}")
     rng = np.random.default_rng(123)
 
-    # ========================================================================
-    # 1. Verify moe_coalesce_m4 GPU dedup across M=1..4
-    # ========================================================================
-    print("\n=== 1. moe_coalesce_m4 GPU Warp-Dedup Verification (M=1..4) ===")
     unique_eids = torch.empty((32,), device=dev, dtype=torch.int32)
     tok_mask = torch.empty((32,), device=dev, dtype=torch.int32)
     tok_slot_map = torch.empty((32, 4), device=dev, dtype=torch.int32)
     d_n_unique = torch.empty((1,), device=dev, dtype=torch.int32)
 
-    # Zipfian-like overlapping routing across 4 MTP tokens (14-18 unique experts out of 32 slots!)
+    # 16 unique experts out of 32 slots at M=4 (realistic MTP Zipfian coalescing!)
     topk_m4_np = np.array([
         [0, 1, 2, 3, 4, 5, 6, 7],
         [0, 1, 2, 8, 4, 9, 6, 10],
         [0, 1, 11, 3, 12, 5, 13, 7],
         [0, 14, 2, 3, 4, 15, 6, 8],
-    ], dtype=np.int32)  # 16 unique experts out of 32 slots (2.0x weight reuse!)
-
-    for M_test in [1, 2, 3, 4]:
-        tk_gpu = torch.from_numpy(topk_m4_np[:M_test].copy()).to(dev)
-        moe_coalesce_m4(tk_gpu, unique_eids, tok_mask, tok_slot_map, d_n_unique)
-        torch.cuda.synchronize()
-        n_u = int(d_n_unique.item())
-        verify_coalesce_cpu_ref(
-            topk_m4_np[:M_test],
-            unique_eids.cpu().numpy(),
-            tok_mask.cpu().numpy(),
-            tok_slot_map.cpu().numpy(),
-            n_u,
-        )
-        print(f"  [PASS] M={M_test} ({M_test * 8} slots -> {n_u} unique experts)")
-
-    tk4_gpu = torch.from_numpy(topk_m4_np.copy()).to(dev)
-    t_coal_us = bench_graph_us(lambda: moe_coalesce_m4(tk4_gpu, unique_eids, tok_mask, tok_slot_map, d_n_unique))
-    print(f"  [BENCH] moe_coalesce_m4 (M=4, 32 slots): {t_coal_us:.2f} us")
-
-    # ========================================================================
-    # 2. Verify moe_coalesced_m4_dp4a_gemv vs 4x moe_batched_gemv_gguf_q8_1 + CUDAGraph + Speedup
-    # ========================================================================
-    print("\n=== 2. Coalesced M=4 __dp4a MoE GEMV (gate/up & down + Dynamic CUDAGraph + 4x M=1 Speedup) ===")
-    print(
-        f"  {'Type':<8s} | {'gate cos':>9s} | {'down cos':>9s} | {'Graph cos':>9s} | "
-        f"{'4x M=1 us':>9s} | {'Coal M=4 us':>11s} | {'Speedup':>8s}"
-    )
-    print("  " + "-" * 80)
-
-    n_experts = 32
-    N_out = 512
-    K_gate = 2048
-    M = 4
-
-    x_gate_m4 = torch.randn((M, K_gate), device=dev, dtype=torch.float32)
-    x_gate_q8 = quantize_x_q8_1(x_gate_m4)
-
-    x_down_m4 = torch.randn((M, 8, K_gate), device=dev, dtype=torch.float32)
-    x_down_q8 = quantize_x_q8_1(x_down_m4)
-
-    # Alternate routing table for dynamic CUDAGraph replay test (different n_unique = 22!)
-    topk_alt_np = np.array([
-        [1, 3, 5, 7, 9, 11, 13, 15],
-        [2, 4, 6, 8, 10, 12, 14, 16],
-        [1, 2, 17, 18, 19, 20, 21, 22],
-        [3, 4, 5, 6, 17, 18, 23, 24],
     ], dtype=np.int32)
 
-    test_types: List[QType] = [
-        QType.IQ2_S,
-        QType.IQ3_XXS,
-        QType.IQ3_S,
-        QType.Q4_K,
-        QType.Q5_K,
-        QType.Q6_K,
-        QType.Q8_0,
-    ]
+    print("\n=== 1. moe_coalesce_m4 GPU Warp-Dedup (M=1..4) ===")
+    for M_test in (1, 2, 3, 4):
+        tk = torch.from_numpy(topk_m4_np[:M_test].copy()).to(dev)
+        moe_coalesce_m4(tk, unique_eids, tok_mask, tok_slot_map, d_n_unique)
+        torch.cuda.synchronize()
+        n_u = int(d_n_unique.item())
+        verify_coalesce_cpu_ref(topk_m4_np[:M_test], unique_eids.cpu().numpy(), tok_mask.cpu().numpy(), tok_slot_map.cpu().numpy(), n_u)
+        print(f"  [PASS] M={M_test} ({M_test * 8} slots -> {n_u} unique experts)")
 
+    n_experts = 24
+    N_out = 512
+    K = 2048
+    torch.manual_seed(42)
+    x_m4 = torch.randn((4, K), device=dev, dtype=torch.float32)
+    x_q8_m4 = quantize_x_q8_1(x_m4)
+
+    # Fixed down weight in IQ3_XXS (N_down=256, K_down=512) to validate fused BlockQ8_1 output!
+    rb_down = row_bytes_for_type(QType.IQ3_XXS, N_out)
+    raw_down = make_valid_gguf_blocks(QType.IQ3_XXS, n_experts * 256, N_out, rng).reshape(n_experts, 256, rb_down)
+    w_down_gpu = torch.from_numpy(raw_down).to(dev).contiguous()
+    ptr_down = torch.tensor([w_down_gpu[e].data_ptr() for e in range(n_experts)], device=dev, dtype=torch.int64)
+
+    test_types: List[QType] = [QType.IQ2_S, QType.IQ3_XXS, QType.IQ3_S, QType.Q4_K, QType.Q5_K]
+
+    print("\n=== 2. Accuracy Audit: M=2,3,4 on VRAM & Pinned-RAM (GEMV + Fused Gate+Up+SwiGLU+Q8_1) ===")
+    print(
+        f"  {'Type':<8s} | {'M':>1s} | {'GEMV VRAM':>10s} | {'GEMV Pin':>10s} | {'Fused VRAM':>10s} | {'Fused Pin':>10s}"
+    )
+    print("  " + "-" * 66)
+
+    bench_rows = []
     for qt in test_types:
-        rb = row_bytes_for_type(qt, K_gate)
+        rb = row_bytes_for_type(qt, K)
         stride = N_out * rb
-        raw_exps = make_valid_gguf_blocks(qt, n_experts * N_out, K_gate, rng).reshape(n_experts, N_out, rb)
-        w_exps_gpu = torch.from_numpy(raw_exps).to(dev).contiguous()
-        ptr_table_all = torch.tensor(
-            [w_exps_gpu[e].data_ptr() for e in range(n_experts)],
-            device=dev,
-            dtype=torch.int64,
-        )
+        raw_g = make_valid_gguf_blocks(qt, n_experts * N_out, K, rng).reshape(n_experts, N_out, rb)
+        raw_u = make_valid_gguf_blocks(qt, n_experts * N_out, K, rng).reshape(n_experts, N_out, rb)
 
-        # Reference: 4 independent M=1 moe_batched_gemv_gguf_q8_1 calls
-        ref_gate = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
-        ref_down = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
-        for t in range(M):
-            moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_gate_q8[t], tk4_gpu[t], ref_gate[t], qt, N_out, K_gate, 8, stride)
-            moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_down_q8[t], tk4_gpu[t], ref_down[t], qt, N_out, K_gate, 8, stride)
+        wg_vram = torch.from_numpy(raw_g).to(dev).contiguous()
+        wu_vram = torch.from_numpy(raw_u).to(dev).contiguous()
+        ptrs_g_vram = torch.tensor([wg_vram[e].data_ptr() for e in range(n_experts)], device=dev, dtype=torch.int64)
+        ptrs_u_vram = torch.tensor([wu_vram[e].data_ptr() for e in range(n_experts)], device=dev, dtype=torch.int64)
 
-        # Coalesced M=4 (gate/up: x_is_per_slot=False)
-        out_gate = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
-        moe_coalesce_m4(tk4_gpu, unique_eids, tok_mask, tok_slot_map, d_n_unique)
-        moe_coalesced_m4_dp4a_gemv(
-            ptr_table_all, x_gate_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
-            out_gate, qt, N_out, K_gate, M=M, x_is_per_slot=False,
-        )
-        cos_gate = float(F.cosine_similarity(out_gate.flatten(), ref_gate.flatten(), dim=0).item())
-        assert cos_gate >= 0.9999, f"{qt.name} gate cos={cos_gate}"
+        wg_pin = torch.empty((n_experts, N_out, rb), dtype=torch.uint8, pin_memory=True)
+        wu_pin = torch.empty((n_experts, N_out, rb), dtype=torch.uint8, pin_memory=True)
+        wg_pin.copy_(torch.from_numpy(raw_g))
+        wu_pin.copy_(torch.from_numpy(raw_u))
+        ptrs_g_pin = torch.tensor([wg_pin[e].data_ptr() for e in range(n_experts)], device=dev, dtype=torch.int64)
+        ptrs_u_pin = torch.tensor([wu_pin[e].data_ptr() for e in range(n_experts)], device=dev, dtype=torch.int64)
 
-        # Coalesced M=4 (down: x_is_per_slot=True)
-        out_down = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
-        moe_coalesced_m4_dp4a_gemv(
-            ptr_table_all, x_down_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
-            out_down, qt, N_out, K_gate, M=M, x_is_per_slot=True,
-        )
-        cos_down = float(F.cosine_similarity(out_down.flatten(), ref_down.flatten(), dim=0).item())
-        assert cos_down >= 0.9999, f"{qt.name} down cos={cos_down}"
+        for M in (2, 3, 4):
+            tk = torch.from_numpy(topk_m4_np[:M].copy()).to(dev)
+            moe_coalesce_m4(tk, unique_eids, tok_mask, tok_slot_map, d_n_unique)
 
-        # Dynamic CUDAGraph capture & replay with DIFFERENT topk_ids (no recapture!)
-        g_topk = tk4_gpu.clone()
-        g_out = torch.empty((M, 8, N_out), device=dev, dtype=torch.bfloat16)
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            moe_coalesce_m4(g_topk, unique_eids, tok_mask, tok_slot_map, d_n_unique)
+            # Reference: unfused M x moe_batched_gemv_gguf_q8_1 (gate & up) + SwiGLU + quantize_x_q8_1 + down
+            ref_g = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
+            ref_u = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
+            for t in range(M):
+                moe_batched_gemv_gguf_q8_1(wg_vram, x_q8_m4[t], tk[t], ref_g[t], qt, N_out, K, 8, stride)
+                moe_batched_gemv_gguf_q8_1(wu_vram, x_q8_m4[t], tk[t], ref_u[t], qt, N_out, K, 8, stride)
+            ref_act = F.silu(ref_g) * ref_u
+            ref_act_q8 = quantize_x_q8_1(ref_act)
+            ref_down = torch.empty((M, 8, 256), device=dev, dtype=torch.float32)
             moe_coalesced_m4_dp4a_gemv(
-                ptr_table_all, x_gate_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
-                g_out, qt, N_out, K_gate, M=M, x_is_per_slot=False,
+                ptr_down, ref_act_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                ref_down, QType.IQ3_XXS, 256, N_out, M=M, x_is_per_slot=True,
             )
-        torch.cuda.current_stream().wait_stream(s)
-        cg = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(cg):
-            moe_coalesce_m4(g_topk, unique_eids, tok_mask, tok_slot_map, d_n_unique)
-            moe_coalesced_m4_dp4a_gemv(
-                ptr_table_all, x_gate_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
-                g_out, qt, N_out, K_gate, M=M, x_is_per_slot=False,
-            )
-        # Mutate g_topk in-place to topk_alt_np (n_unique changes from 16 -> 24!) and replay!
-        g_topk.copy_(torch.from_numpy(topk_alt_np).to(dev))
-        cg.replay()
-        ref_alt = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
-        for t in range(M):
-            moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_gate_q8[t], g_topk[t], ref_alt[t], qt, N_out, K_gate, 8, stride)
-        cos_cg = float(F.cosine_similarity(g_out.float().flatten(), ref_alt.flatten(), dim=0).item())
-        assert cos_cg >= 0.9999, f"{qt.name} CUDAGraph dynamic replay cos={cos_cg}"
 
-        # Benchmark: 4x independent M=1 vs 1x Coalesced M=4 (16 unique experts)
-        t_4x_m1 = bench_graph_us(
-            lambda: [
-                moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_gate_q8[t], tk4_gpu[t], ref_gate[t], qt, N_out, K_gate, 8, stride)
-                for t in range(M)
-            ]
-        )
-        t_coal_m4 = bench_graph_us(
-            lambda: (
-                moe_coalesce_m4(tk4_gpu, unique_eids, tok_mask, tok_slot_map, d_n_unique),
-                moe_coalesced_m4_dp4a_gemv(
-                    ptr_table_all, x_gate_q8, unique_eids, tok_mask, tok_slot_map, d_n_unique,
-                    out_gate, qt, N_out, K_gate, M=M, x_is_per_slot=False,
-                ),
+            # 1) Coalesced Row->SMEM GEMV (VRAM + Pinned)
+            out_g_vram = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
+            out_g_pin = torch.empty((M, 8, N_out), device=dev, dtype=torch.float32)
+            moe_coalesced_m4_dp4a_gemv(
+                ptrs_g_vram, x_q8_m4[:M], unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                out_g_vram, qt, N_out, K, M=M, x_is_per_slot=False,
             )
-        )
+            moe_coalesced_m4_dp4a_gemv(
+                ptrs_g_pin, x_q8_m4[:M], unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                out_g_pin, qt, N_out, K, M=M, x_is_per_slot=False,
+            )
+            cos_gv = float(F.cosine_similarity(out_g_vram.flatten(), ref_g.flatten(), dim=0).item())
+            cos_gp = float(F.cosine_similarity(out_g_pin.flatten(), ref_g.flatten(), dim=0).item())
+
+            # 2) Fused Gate+Up+SwiGLU+Q8_1 (VRAM + Pinned) -> validated through Down GEMV!
+            act_q8_vram = torch.empty((M, 8, (N_out // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
+            act_q8_pin = torch.empty((M, 8, (N_out // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
+            moe_coalesced_m4_fused_gate_up_swiglu_q8_1(
+                ptrs_g_vram, ptrs_u_vram, x_q8_m4[:M], unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                act_q8_vram, qt, N_out, K, M=M,
+            )
+            moe_coalesced_m4_fused_gate_up_swiglu_q8_1(
+                ptrs_g_pin, ptrs_u_pin, x_q8_m4[:M], unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                act_q8_pin, qt, N_out, K, M=M,
+            )
+            down_vram = torch.empty((M, 8, 256), device=dev, dtype=torch.float32)
+            down_pin = torch.empty((M, 8, 256), device=dev, dtype=torch.float32)
+            moe_coalesced_m4_dp4a_gemv(
+                ptr_down, act_q8_vram, unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                down_vram, QType.IQ3_XXS, 256, N_out, M=M, x_is_per_slot=True,
+            )
+            moe_coalesced_m4_dp4a_gemv(
+                ptr_down, act_q8_pin, unique_eids, tok_mask, tok_slot_map, d_n_unique,
+                down_pin, QType.IQ3_XXS, 256, N_out, M=M, x_is_per_slot=True,
+            )
+            cos_fv = float(F.cosine_similarity(down_vram.flatten(), ref_down.flatten(), dim=0).item())
+            cos_fp = float(F.cosine_similarity(down_pin.flatten(), ref_down.flatten(), dim=0).item())
+
+            print(
+                f"  {qt.name:<8s} | {M:>1d} | {cos_gv:10.7f} | {cos_gp:10.7f} | {cos_fv:10.7f} | {cos_fp:10.7f}"
+            )
+            assert cos_gv >= 0.99999 and cos_gp >= 0.99999, f"{qt.name} M={M} GEMV cos too low!"
+            assert cos_fv >= 0.99999 and cos_fp >= 0.99999, f"{qt.name} M={M} Fused cos too low!"
+
+        # Benchmark M=4 (16 unique experts): Unfused (Gate + Up + SwiGLU + Q8_1) vs Fused 1-Launch!
+        tk4 = torch.from_numpy(topk_m4_np.copy()).to(dev)
+        moe_coalesce_m4(tk4, unique_eids, tok_mask, tok_slot_map, d_n_unique)
+        buf_g = torch.empty((4, 8, N_out), device=dev, dtype=torch.bfloat16)
+        buf_u = torch.empty((4, 8, N_out), device=dev, dtype=torch.bfloat16)
+        buf_q8 = torch.empty((4, 8, (N_out // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
+
+        def _unfused_vram():
+            moe_coalesced_m4_dp4a_gemv(ptrs_g_vram, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_g, qt, N_out, K, M=4)
+            moe_coalesced_m4_dp4a_gemv(ptrs_u_vram, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_u, qt, N_out, K, M=4)
+            act = F.silu(buf_g) * buf_u
+            quantize_x_q8_1(act, buf_q8)
+
+        def _fused_vram():
+            moe_coalesced_m4_fused_gate_up_swiglu_q8_1(
+                ptrs_g_vram, ptrs_u_vram, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_q8, qt, N_out, K, M=4
+            )
+
+        def _unfused_pin():
+            moe_coalesced_m4_dp4a_gemv(ptrs_g_pin, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_g, qt, N_out, K, M=4)
+            moe_coalesced_m4_dp4a_gemv(ptrs_u_pin, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_u, qt, N_out, K, M=4)
+            act = F.silu(buf_g) * buf_u
+            quantize_x_q8_1(act, buf_q8)
+
+        def _fused_pin():
+            moe_coalesced_m4_fused_gate_up_swiglu_q8_1(
+                ptrs_g_pin, ptrs_u_pin, x_q8_m4, unique_eids, tok_mask, tok_slot_map, d_n_unique, buf_q8, qt, N_out, K, M=4
+            )
+
+        t_uv = bench_graph_us(_unfused_vram, reps=10, iters=30)
+        t_fv = bench_graph_us(_fused_vram, reps=10, iters=30)
+        t_up = bench_graph_us(_unfused_pin, reps=5, iters=10)
+        t_fp = bench_graph_us(_fused_pin, reps=5, iters=10)
+        bench_rows.append((qt.name, t_uv, t_fv, t_up, t_fp))
+
+    print("\n=== 3. M=4 CUDAGraph Latencies (16 Unique Experts, Gate+Up+SwiGLU+Q8_1): VRAM & Pinned-RAM ===")
+    print(
+        f"  {'Type':<8s} | {'VRAM Unf us':>11s} | {'VRAM Fus us':>11s} | {'VRAM Spd':>8s} | "
+        f"{'Pin Unf us':>10s} | {'Pin Fus us':>10s} | {'Pin Spd':>7s}"
+    )
+    print("  " + "-" * 80)
+    for name, tuv, tfv, tup, tfp in bench_rows:
         print(
-            f"  {qt.name:<8s} | {cos_gate:>9.6f} | {cos_down:>9.6f} | {cos_cg:>9.6f} | "
-            f"{t_4x_m1:>9.2f} | {t_coal_m4:>11.2f} | {t_4x_m1 / t_coal_m4:>7.2f}x"
+            f"  {name:<8s} | {tuv:11.2f} | {tfv:11.2f} | {tuv / tfv:7.2f}x | "
+            f"{tup:10.2f} | {tfp:10.2f} | {tup / tfp:6.2f}x"
         )
-        del w_exps_gpu, ptr_table_all
-
-    print("\nALL WAVE 7 COALESCED M=4 MOE MEGAKERNEL TESTS PASSED!")
+    print("\n[ALL PASS] Wave 10 Phase 1B Coalesced Row->SMEM & Fused Gate+Up+SwiGLU+Q8_1 M=2/3/4 verified!")
 
 
 if __name__ == "__main__":

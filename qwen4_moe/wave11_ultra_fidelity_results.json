@@ -1,0 +1,476 @@
+{
+  "budget_gb": 7.05,
+  "max_ctx": 131072,
+  "freqs_file": "expert_freqs_multidomain.pt",
+  "n_vram_experts_per_layer": 169,
+  "configs": [
+    {
+      "name": "Wave11A_Exact_K8_FullQ5K",
+      "cold_prune_tau": 0.0,
+      "keep_exact_top": 1,
+      "use_c2f": false,
+      "vram_alloc_gb": 9.501,
+      "vram_reserved_gb": 9.686,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 1.0,
+        "Code": 1.0,
+        "Science": 1.0
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 32.38,
+          "ms_tok": 30.89,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 100.0,
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index (bucket). Since the hash function maps keys to a fixed number of buckets, collisions are inevitable. Here are the main strategies to"
+        },
+        "Code": {
+          "tok_s": 31.12,
+          "ms_tok": 32.14,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 100.0,
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively."
+        },
+        "Science": {
+          "tok_s": 30.72,
+          "ms_tok": 32.56,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 100.0,
+          "generated_text": "# Quantum Entanglement in Simple Terms\n\n## The Core Idea\n\nImagine you have two coins, but instead of being independent, they're mysteriously linked. No matter how far apart they are, if you flip one and it lands on"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 43.72,
+          "ms_tok": 22.87,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 40.63,
+          "ms_tok": 24.61,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 39.91,
+          "ms_tok": 25.06,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 39.39,
+          "ms_tok": 25.39,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 37.52,
+          "ms_tok": 26.65,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 35.92,
+          "ms_tok": 27.84,
+          "k_avg": 8.0
+        }
+      ]
+    },
+    {
+      "name": "Wave11B_Exact_K8_C2F128",
+      "cold_prune_tau": 0.0,
+      "keep_exact_top": 1,
+      "use_c2f": true,
+      "vram_alloc_gb": 9.501,
+      "vram_reserved_gb": 9.686,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 1.0,
+        "Code": 1.0,
+        "Science": 1.0
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 34.58,
+          "ms_tok": 28.92,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 4.2,
+          "generated_text": "# Hash Table Collision Handle\n\nA hash function maps a **key** to an **index** in a fixed-size **array** (the bucket array). When the hash function maps **more** keys to the *same* index, a"
+        },
+        "Code": {
+          "tok_s": 25.75,
+          "ms_tok": 38.83,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 8.3,
+          "generated_text": "# Fibonacci Number Functions in Python\n\n## 1. Iterative (Most Common)\n\nBest for general use \u2014 efficient and no recursion limits.\n\n```python\ndef fibonacci_recursive(n: int) -> int:\n    if n <"
+        },
+        "Science": {
+          "tok_s": 33.47,
+          "ms_tok": 29.88,
+          "k_avg": 8.0,
+          "cos": 1.0,
+          "match_pct": 4.2,
+          "generated_text": "# Quantum En entanglement in Plain English\n\n## The Core Idea\n\nQuantum entanglement is when **2 or more particles are linked together** so that what happens to one is instantly connected to what happens to the other \u2014 even"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 44.28,
+          "ms_tok": 22.58,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 47.21,
+          "ms_tok": 21.18,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 40.23,
+          "ms_tok": 24.86,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 46.22,
+          "ms_tok": 21.64,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 41.6,
+          "ms_tok": 24.04,
+          "k_avg": 8.0
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 37.41,
+          "ms_tok": 26.73,
+          "k_avg": 8.0
+        }
+      ]
+    },
+    {
+      "name": "Wave11C_ColdPrune_0.10_C2F128",
+      "cold_prune_tau": 0.1,
+      "keep_exact_top": 1,
+      "use_c2f": true,
+      "vram_alloc_gb": 9.509,
+      "vram_reserved_gb": 9.705,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 0.975098,
+        "Code": 0.974719,
+        "Science": 0.960853
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 5.75,
+          "ms_tok": 173.93,
+          "k_avg": 7.92,
+          "cos": 0.975098,
+          "match_pct": 2.1,
+          "generated_text": "# Hash Table Collision Resolution\n\n## The Core Problem\n\nA hash function maps a **key** to an **index** in a fixed-size **array** (the \"buckets\" or \"slots\" of the hash map).\n\n**Key"
+        },
+        "Code": {
+          "tok_s": 7.87,
+          "ms_tok": 126.99,
+          "k_avg": 7.77,
+          "cos": 0.974719,
+          "match_pct": 2.1,
+          "generated_text": "# Fibonacci Number Computation in Python\n\n## 1. Iterative (Most Common)\n\n```python\ndef fib(n: int) -> int:\n    if n < 0:\n        raise ValueError(\"n can't be"
+        },
+        "Science": {
+          "tok_s": 8.03,
+          "ms_tok": 124.6,
+          "k_avg": 7.87,
+          "cos": 0.960853,
+          "match_pct": 8.3,
+          "generated_text": "# Quantum En entanglement: A Plain-English Walkthrough\n\n## The core mystery\n\nStart with a normal, everyday object: a pair of coins. You can flip one, look at it, and instantly know the other is the"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 51.53,
+          "ms_tok": 19.41,
+          "k_avg": 7.85
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 47.28,
+          "ms_tok": 21.15,
+          "k_avg": 7.85
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 49.15,
+          "ms_tok": 20.35,
+          "k_avg": 7.86
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 49.79,
+          "ms_tok": 20.08,
+          "k_avg": 7.85
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 49.8,
+          "ms_tok": 20.08,
+          "k_avg": 7.85
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 44.21,
+          "ms_tok": 22.62,
+          "k_avg": 7.84
+        }
+      ]
+    },
+    {
+      "name": "Wave11D_ColdPrune_0.14_FullQ5K",
+      "cold_prune_tau": 0.14,
+      "keep_exact_top": 1,
+      "use_c2f": false,
+      "vram_alloc_gb": 9.517,
+      "vram_reserved_gb": 9.725,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 0.961598,
+        "Code": 0.9635,
+        "Science": 0.95914
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 47.07,
+          "ms_tok": 21.25,
+          "k_avg": 7.85,
+          "cos": 0.961598,
+          "match_pct": 45.8,
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Since this is inevitable (due to the pigeonhole principle), hash tables use strategies to resolve it.\n\n---\n\n## "
+        },
+        "Code": {
+          "tok_s": 46.36,
+          "ms_tok": 21.57,
+          "k_avg": 7.77,
+          "cos": 0.9635,
+          "match_pct": 22.9,
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\n"
+        },
+        "Science": {
+          "tok_s": 42.4,
+          "ms_tok": 23.58,
+          "k_avg": 7.71,
+          "cos": 0.95914,
+          "match_pct": 12.5,
+          "generated_text": "# Quantum Entanglement, Simply Explained\n\n## The Core Idea\n\nImagine you have a pair of magic coins. You separate them and give one to a friend who travels far away. When you flip your coin and see **heads**,"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 55.0,
+          "ms_tok": 18.18,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 50.84,
+          "ms_tok": 19.67,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 49.95,
+          "ms_tok": 20.02,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 50.03,
+          "ms_tok": 19.99,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 49.56,
+          "ms_tok": 20.18,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 50.74,
+          "ms_tok": 19.71,
+          "k_avg": 7.76
+        }
+      ]
+    },
+    {
+      "name": "Wave11D_ColdPrune_0.14_C2F128",
+      "cold_prune_tau": 0.14,
+      "keep_exact_top": 1,
+      "use_c2f": true,
+      "vram_alloc_gb": 9.517,
+      "vram_reserved_gb": 9.725,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 0.961598,
+        "Code": 0.9635,
+        "Science": 0.95914
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 50.79,
+          "ms_tok": 19.69,
+          "k_avg": 7.87,
+          "cos": 0.961598,
+          "match_pct": 2.1,
+          "generated_text": "# Hash Table Collision Resolution\n\n## The Core Problem\n\nA hash function maps keys to specific slots (indices) in an underlying **array** of fixed size.\n\n**Example: A hash function that maps keys to slots**\n\nHash function"
+        },
+        "Code": {
+          "tok_s": 42.73,
+          "ms_tok": 23.4,
+          "k_avg": 7.63,
+          "cos": 0.9635,
+          "match_pct": 2.1,
+          "generated_text": "# Fibonacci Number Computation in Python\n\n## 1. Iterative (Most Common)\n\nThis is the standard, production-ready solution:\n\ndef memoize(f: typing.\n    # Type hints\n    def wrapper(n: int"
+        },
+        "Science": {
+          "tok_s": 46.9,
+          "ms_tok": 21.32,
+          "k_avg": 7.69,
+          "cos": 0.95914,
+          "match_pct": 6.2,
+          "generated_text": "# Quantum Entraining: A Plain-Language Walkthrough\n\n## The core mystery\n\nIn the everyday world, if you have a pair of objects \u2014 a left-sock and a right-sock \u2014 you can mail one to a friend in"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 57.14,
+          "ms_tok": 17.5,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 55.22,
+          "ms_tok": 18.11,
+          "k_avg": 7.77
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 50.56,
+          "ms_tok": 19.78,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 50.7,
+          "ms_tok": 19.73,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 53.08,
+          "ms_tok": 18.84,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 54.09,
+          "ms_tok": 18.49,
+          "k_avg": 7.76
+        }
+      ]
+    },
+    {
+      "name": "Wave11E_ColdPrune_0.18_C2F128",
+      "cold_prune_tau": 0.18,
+      "keep_exact_top": 1,
+      "use_c2f": true,
+      "vram_alloc_gb": 9.525,
+      "vram_reserved_gb": 9.744,
+      "pinned_ram_gb": 3.627,
+      "cos": {
+        "Prose": 0.961598,
+        "Code": 0.963189,
+        "Science": 0.960112
+      },
+      "generations": {
+        "Prose": {
+          "tok_s": 50.81,
+          "ms_tok": 19.68,
+          "k_avg": 7.86,
+          "cos": 0.961598,
+          "match_pct": 2.1,
+          "generated_text": "# Hash Table Collision Resolution\n\n## The Core Problem\n\nA hash function maps keys to specific slots in an underlying **array** (the \"bucket array\"):\n\n- **Array size** = number of available slots\n- **Hash function**"
+        },
+        "Code": {
+          "tok_s": 44.19,
+          "ms_tok": 22.63,
+          "k_avg": 7.36,
+          "cos": 0.963189,
+          "match_pct": 12.5,
+          "generated_text": "# Fibonacci Number Functions in Python\n\n## 1. Iterative (Most Common)\n\n```python\ndef fib(n: int) -> int:\n    return n[0] if n <= 1 else fib(n - 1"
+        },
+        "Science": {
+          "tok_s": 50.18,
+          "ms_tok": 19.93,
+          "k_avg": 7.69,
+          "cos": 0.960112,
+          "match_pct": 4.2,
+          "generated_text": "# Quantum Entraining: A Plain-Language Walkthrough\n\n## The core mystery\n\nIn everyday (classical) world, if you have a pair of objects \u2014 say, a left-sock and a right-sock in sealed boxes \u2014"
+        }
+      },
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "tok_s": 57.71,
+          "ms_tok": 17.33,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 4096,
+          "tok_s": 54.61,
+          "ms_tok": 18.31,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 16384,
+          "tok_s": 51.53,
+          "ms_tok": 19.41,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 32768,
+          "tok_s": 52.61,
+          "ms_tok": 19.01,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 65536,
+          "tok_s": 53.7,
+          "ms_tok": 18.62,
+          "k_avg": 7.76
+        },
+        {
+          "ctx": 131072,
+          "tok_s": 53.75,
+          "ms_tok": 18.6,
+          "k_avg": 7.76
+        }
+      ]
+    }
+  ]
+}

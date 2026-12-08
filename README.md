@@ -44,7 +44,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 
 ---
 
-## Track 3: `Qwen4-35B-A3B` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) on RTX 3060 12 GB (**`62.81–66.92 tok/s` FLAT AT `131,072` (`128K`) CONTEXT, `51.37 tok/s` Real Prose, `50.27 tok/s` Real Code!**)
+## Track 3: `Qwen4-35B-A3B` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) on RTX 3060 12 GB (**`50.74 tok/s` Full Exact `Q5_K` / `54.09 tok/s` `C2F-128` AT `131,072` (`128K`) CONTEXT — 100% Flawless English & Python!**)
 
 Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` RAM** (`E:\llama.cpp\llama-cli.exe` cannot load `qwen4exp`: `unknown model architecture: 'qwen4exp'`).
 
@@ -59,7 +59,10 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` 
 | **Wave 8B Ultra** (`Adaptive K4..8`, `VRAMTail`, `QSA 2048`, `W4` Backbone) | `47.23` | `47.25` | `63.19` | `64.38` | `61.39` | **`62.81`** (`15.9 ms`) | `9.63 / 3.38 GB` | `cos=0.898` *(aggressive; minor drift)* |
 | **Wave 8C Ultra** (`K4..6`, `VRAMOnly`, `QSA 1024`, `W4` Backbone) | `51.37` | `50.27` | `66.35` | `66.48` | `66.60` | **`66.92`** (`14.9 ms`) | `9.65 / 3.38 GB` | `cos=0.59–0.71` *(speed ceiling demo)* |
 | **Wave 9A Recommended (`100% Exact K=8`, Exact Native Backbone, Full `Q5_K`, `QSA 2048`, `2×` Coalesced MoE)** | **`34.43`** | **`35.04`** | **`39.00`** | **`41.72`** | **`42.10`** | **`42.59`** (`23.5 ms`) | **`9.47 / 3.75 GB`** | **`cos=1.0000000`, 100% Razor-Sharp Exact!** |
-| **Wave 9B Recommended (`100% Exact K=8`, Exact Native Backbone, `C2F-128` `127 µs`, `QSA 2048`)** | `30.00` | `28.54` | **`45.04`** | **`44.93`** | **`41.90`** | **`44.48`** (`22.5 ms`) | **`9.47 / 3.75 GB`** | **`cos=1.0000000`, `47.09 tok/s` @ `4K`, Sharp!** |
+| **Wave 9B** (`100% Exact K=8`, Exact Native Backbone, `C2F-128` `127 µs`, `QSA 2048`) | `30.00` | `28.54` | `45.04` | `44.93` | `41.90` | `44.48` (`22.5 ms`) | `9.47 / 3.75 GB` | `cos=1.0000000`, `47.09 tok/s` @ `4K` |
+| **Wave 10A** (`-600` Zero-Loss Native Fusions, `100% Exact K=8`, Exact Native Backbone) | **`38.05`** | **`38.31`** | `41.12` | **`48.21`** | **`46.97`** | **`46.06`** (`21.7 ms`) | **`9.48 / 3.75 GB`** | **`53.16 tok/s` @ `4K`, `100% Exact K=8`!** |
+| **Wave 11D Gold Recommended** (`-680` Native Fusions + 8-Domain Zipf `169/256` + Precision Cold-Tail Prune `tau=0.14`, **Full `Q5_K`**, `QSA 2048`) | **`47.07`** | **`46.36`** | **`55.00`** | **`50.03`** | **`49.56`** | **`50.74`** (**`19.7 ms`**) | **`9.52 / 3.63 GB`** | **`K_avg=7.76/8`, 100% FLAWLESS (ZERO TYPOS!)** ✅ |
+| **Wave 11D Fast** (Same as Wave 11D Gold + `C2F-128 s1=4` VRAM LM Head) | **`50.79`** | `42.73` | **`57.14`** | **`50.70`** | **`53.08`** | **`54.09`** (**`18.5 ms`**) | **`9.52 / 3.63 GB`** | **`K_avg=7.76/8`, `55.22 tok/s` @ `4K`!** |
 
 ---
 
@@ -96,6 +99,7 @@ python -u inference/train_lfm3_eagle.py
 - [Qwen4 Exp 05: `C2F-128 + Hot-1024` (`200/200` `100%`) + Dynamic Adaptive Top-K MoE (`30.1 tok/s`, `14.3%` TOPs saved)](experiments/qwen4_exp05_low_tops_sparse_moe_c2f128.md)
 - [Qwen4 Exp 06: 4-Graph `CUDAGraph` Native `blk.40` VRAM MTP + GPU-Coalesced `M=4` MoE (`30.30 tok/s`, `τ=2.91`, `6.5×` vs Eager MTP)](experiments/qwen4_exp06_cudagraph_mtp_m4_coalesced.md)
 - [Qwen4 Exp 07: **Wave 8 Ultra — `62.81–66.92 tok/s` AT `131,072` (`128K`) Context (`9.97×` QSA + Fused BF16 GDN/HC/MoE + `W4` Backbone + `C2F-128` `140 µs`)**](experiments/qwen4_exp07_62tps_128k_ultra_megakernels.md)
-- [Qwen4 Exp 08: **Wave 9 Ultra-Fidelity (Recommended) — `42.59–44.48 tok/s` AT `128K` Context (`47.09 tok/s` @ `4K`) With `100%` Exact `K=8` + Exact Native Backbone (`cos=1.0000000`)**](experiments/qwen4_exp08_ultra_fidelity_128k.md)
+- [Qwen4 Exp 08: **Wave 9 Ultra-Fidelity — `42.59–44.48 tok/s` AT `128K` Context (`47.09 tok/s` @ `4K`) With `100%` Exact `K=8` + Exact Native Backbone (`cos=1.0000000`)**](experiments/qwen4_exp08_ultra_fidelity_128k.md)
+- [Qwen4 Exp 09: **Waves 10–11 Ultra-Fidelity (Recommended) — `50.74 tok/s` Full Exact `Q5_K` (100% Flawless!) & `54.09 tok/s` `C2F-128` AT `131,072` (`128K`) Context (`-680` Native Fusions + 8-Domain Zipf + Precision Cold-Tail Prune)**](experiments/qwen4_exp09_wave10_11_ultra_fidelity_128k.md)
 - [Inference Moonshot Roadmap](inference/MOONSHOT_ROADMAP.md)
 - [Training Documentation & Verified Benchmarks](training/README.md)

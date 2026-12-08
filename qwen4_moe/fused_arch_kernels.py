@@ -500,7 +500,9 @@ extern "C" __global__ void moe_router_topk_vram_aware_kernel(
     float tau_cum,
     int vram_only_tail,                        // 1: restrict tail (or all) to is_vram==1
     int keep_top1_exact,                       // 1: slot 0 is always exact global argmax
-    float vram_bonus                           // soft logit bonus when vram_only_tail==0
+    float vram_bonus,                          // soft logit bonus when vram_only_tail==0
+    float cold_prune_tau,                      // >0: drop ONLY cold tail experts with norm_w < cold_prune_tau (0 substitution!)
+    int keep_exact_top                         // >=1: always keep exact top `keep_exact_top` experts even if cold
 ) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -619,27 +621,79 @@ extern "C" __global__ void moe_router_topk_vram_aware_kernel(
         float sum_topk = 0.0f;
         for (int k = 0; k < top_k; ++k) sum_topk += s_sel_w[k];
 
-        float target = tau_cum * sum_topk;
-        float cum = 0.0f;
-        int k_active = top_k;
-        for (int k = 0; k < top_k; ++k) {
-            cum += s_sel_w[k];
-            if ((k + 1) >= min_k && cum >= target) {
-                k_active = k + 1;
-                break;
+        if (cold_prune_tau > 0.0f && vram_only_tail == 0) {
+            // Wave 11 Precision Cold-Tail Pruning: ZERO wrong-expert substitution!
+            // Keep ALL VRAM winners + exact top `keep_exact_top` + any cold winner with norm_w >= cold_prune_tau.
+            float inv_topk = 1.0f / (sum_topk + 1e-20f);
+            int kept_ids[16];
+            float kept_w[16];
+            int n_kept = 0;
+            for (int k = 0; k < top_k; ++k) {
+                int eid = s_sel_ids[k];
+                float w = s_sel_w[k];
+                float nw = w * inv_topk;
+                int iv = (is_vram != 0) ? (int)is_vram[eid] : 1;
+                if (iv != 0 || k < keep_exact_top || nw >= cold_prune_tau) {
+                    kept_ids[n_kept] = eid;
+                    kept_w[n_kept] = w;
+                    n_kept++;
+                }
             }
-        }
-        if (k_active < min_k) k_active = min_k;
-        if (k_active > top_k) k_active = top_k;
+            if (n_kept == 0) {
+                kept_ids[0] = s_sel_ids[0];
+                kept_w[0] = s_sel_w[0];
+                n_kept = 1;
+            }
 
-        float inv_sum = 1.0f / (cum + 1e-20f);
-        for (int k = 0; k < top_k; ++k) {
-            topk_ids[k] = s_sel_ids[k];
-            topk_weights[k] = (k < k_active) ? (s_sel_w[k] * inv_sum) : 0.0f;
-        }
-        d_k_active[0] = k_active;
-        if (d_k_accum != 0) {
-            atomicAdd(d_k_accum, k_active);
+            float kept_total = 0.0f;
+            for (int k = 0; k < n_kept; ++k) kept_total += kept_w[k];
+
+            int k_active = n_kept;
+            float cum = kept_total;
+            if (tau_cum < 1.0f) {
+                float target = tau_cum * kept_total;
+                cum = 0.0f;
+                int eff_min_k = (min_k < n_kept) ? min_k : n_kept;
+                for (int k = 0; k < n_kept; ++k) {
+                    cum += kept_w[k];
+                    if ((k + 1) >= eff_min_k && cum >= target) {
+                        k_active = k + 1;
+                        break;
+                    }
+                }
+            }
+            float inv_sum = 1.0f / (cum + 1e-20f);
+            for (int k = 0; k < top_k; ++k) {
+                topk_ids[k] = (k < k_active) ? kept_ids[k] : kept_ids[0];
+                topk_weights[k] = (k < k_active) ? (kept_w[k] * inv_sum) : 0.0f;
+            }
+            d_k_active[0] = k_active;
+            if (d_k_accum != 0) {
+                atomicAdd(d_k_accum, k_active);
+            }
+        } else {
+            float target = tau_cum * sum_topk;
+            float cum = 0.0f;
+            int k_active = top_k;
+            for (int k = 0; k < top_k; ++k) {
+                cum += s_sel_w[k];
+                if ((k + 1) >= min_k && cum >= target) {
+                    k_active = k + 1;
+                    break;
+                }
+            }
+            if (k_active < min_k) k_active = min_k;
+            if (k_active > top_k) k_active = top_k;
+
+            float inv_sum = 1.0f / (cum + 1e-20f);
+            for (int k = 0; k < top_k; ++k) {
+                topk_ids[k] = s_sel_ids[k];
+                topk_weights[k] = (k < k_active) ? (s_sel_w[k] * inv_sum) : 0.0f;
+            }
+            d_k_active[0] = k_active;
+            if (d_k_accum != 0) {
+                atomicAdd(d_k_accum, k_active);
+            }
         }
     }
 }
@@ -654,7 +708,7 @@ def _get_module() -> CudaModule:
     if _MOD is None:
         _MOD = compile_and_load(
             _FUSED_ARCH_CUDA_SRC,
-            name="qwen4_fused_arch_sm86",
+            name="qwen4_fused_arch_sm86_v2",
             cache_dir=_PTX_CACHE_DIR,
         )
     return _MOD
@@ -791,6 +845,8 @@ def moe_router_topk_vram_aware(
     topk_weights: Optional[torch.Tensor] = None,   # [top_k] FP32
     d_k_active: Optional[torch.Tensor] = None,     # [1] int32
     d_k_accum: Optional[torch.Tensor] = None,      # [1] int32 (optional)
+    cold_prune_tau: float = 0.0,                   # >0: precision cold-tail prune (0 substitution!)
+    keep_exact_top: int = 1,                       # >=1: always keep exact top-k even if cold
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """GPU-side VRAM-aware adaptive Top-K MoE router (zero CPU sync, CUDAGraph-safe)."""
     dev = router_logits.device
@@ -821,6 +877,8 @@ def moe_router_topk_vram_aware(
             1 if vram_only_tail else 0,
             1 if keep_top1_exact else 0,
             float(vram_bonus),
+            float(cold_prune_tau),
+            int(keep_exact_top),
         ),
     )
     return topk_ids, topk_weights, d_k_active
