@@ -1,0 +1,294 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 6.95,
+  "max_ctx": 131072,
+  "load_time_s": 95.54,
+  "vram_allocated_gb": 9.478,
+  "vram_reserved_gb": 9.564,
+  "pinned_ram_gb": 3.752,
+  "n_vram_experts_per_layer": 166,
+  "ssd_engram_available": true,
+  "zipf_repack": {
+    "elapsed_s": 5.231684600003064,
+    "total_swaps": 2036.0,
+    "projected_hit_rate": 0.9983386075949368
+  },
+  "configs": [
+    {
+      "config": {
+        "name": "Wave9A_Exact_K8_FullQ5K_QSA2048",
+        "top_k": 8,
+        "min_k": 8,
+        "tau_cum": 1.0,
+        "vram_router_mode": "exact",
+        "qsa_top_k": 2048,
+        "use_c2f": false
+      },
+      "capture": {
+        "capture_time_s": 1.67,
+        "n_graphs": 3,
+        "vram_delta_mb": 16.3
+      },
+      "fidelity_vs_9a": {
+        "prose_cos": 1.0,
+        "code_cos": 1.0,
+        "prose_tok_match_pct": 100.0,
+        "code_tok_match_pct": 100.0
+      },
+      "generations": [
+        {
+          "prompt": "Explain how a hash table handles collisions:",
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Here are the main strategies to resolve them:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\n",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.656,
+          "decode_s": 1.365,
+          "tok_s": 34.43,
+          "ms_tok": 29.04,
+          "vram_gb": 9.47,
+          "pinned_ram_gb": 3.752
+        },
+        {
+          "prompt": "Write a Python function to compute Fibonacci numbers:",
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\"\"\"\n   ",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.649,
+          "decode_s": 1.341,
+          "tok_s": 35.04,
+          "ms_tok": 28.54,
+          "vram_gb": 9.47,
+          "pinned_ram_gb": 3.752
+        }
+      ],
+      "context_sweep_512_to_128k": [
+        {
+          "ctx": 512,
+          "seed_len": 512,
+          "ms_tok": 25.64,
+          "tok_s": 39.0,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 4096,
+          "seed_len": 4096,
+          "ms_tok": 22.6,
+          "tok_s": 44.25,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 16384,
+          "seed_len": 16384,
+          "ms_tok": 24.09,
+          "tok_s": 41.51,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 32768,
+          "seed_len": 32768,
+          "ms_tok": 23.97,
+          "tok_s": 41.72,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 65536,
+          "seed_len": 65536,
+          "ms_tok": 23.75,
+          "tok_s": 42.1,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 131072,
+          "seed_len": 131034,
+          "ms_tok": 23.48,
+          "tok_s": 42.59,
+          "vram_gb": 9.47
+        }
+      ]
+    },
+    {
+      "config": {
+        "name": "Wave9B_Exact_K8_C2F128_QSA2048",
+        "top_k": 8,
+        "min_k": 8,
+        "tau_cum": 1.0,
+        "vram_router_mode": "exact",
+        "qsa_top_k": 2048,
+        "use_c2f": true
+      },
+      "capture": {
+        "capture_time_s": 1.67,
+        "n_graphs": 3,
+        "vram_delta_mb": 16.3
+      },
+      "fidelity_vs_9a": {
+        "prose_cos": 1.0,
+        "code_cos": 1.0,
+        "prose_tok_match_pct": 2.1,
+        "code_tok_match_pct": 6.2
+      },
+      "generations": [
+        {
+          "prompt": "Explain how a hash table handles collisions:",
+          "generated_text": "# Hash Table Collision Resolution\n\n## The Core Problem\n\nA hash function maps a **key** to an **index** in a fixed-size **array** (the \"buckets\" or \"slots\" of the hash map).\n\n> A",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.626,
+          "decode_s": 1.567,
+          "tok_s": 30.0,
+          "ms_tok": 33.33,
+          "vram_gb": 9.47,
+          "pinned_ram_gb": 3.752
+        },
+        {
+          "prompt": "Write a Python function to compute Fibonacci numbers:",
+          "generated_text": "# Fibonacci Number Computation in Python\n\n## Method 1: Iterative (Most Common)\n\n```python\ndef fibonacci_recursive_basic(n: int) -> int:\n    if n < 0:\n        return None\n   ",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.623,
+          "decode_s": 1.647,
+          "tok_s": 28.54,
+          "ms_tok": 35.03,
+          "vram_gb": 9.47,
+          "pinned_ram_gb": 3.752
+        }
+      ],
+      "context_sweep_512_to_128k": [
+        {
+          "ctx": 512,
+          "seed_len": 512,
+          "ms_tok": 22.2,
+          "tok_s": 45.04,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 4096,
+          "seed_len": 4096,
+          "ms_tok": 21.24,
+          "tok_s": 47.09,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 16384,
+          "seed_len": 16384,
+          "ms_tok": 22.9,
+          "tok_s": 43.68,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 32768,
+          "seed_len": 32768,
+          "ms_tok": 22.26,
+          "tok_s": 44.93,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 65536,
+          "seed_len": 65536,
+          "ms_tok": 23.87,
+          "tok_s": 41.9,
+          "vram_gb": 9.47
+        },
+        {
+          "ctx": 131072,
+          "seed_len": 131034,
+          "ms_tok": 22.48,
+          "tok_s": 44.48,
+          "vram_gb": 9.47
+        }
+      ]
+    },
+    {
+      "config": {
+        "name": "Wave9C_GentleAdaptive_K6to8_ExactRouter_QSA1024_C2F128",
+        "top_k": 8,
+        "min_k": 6,
+        "tau_cum": 0.96,
+        "vram_router_mode": "exact",
+        "qsa_top_k": 1024,
+        "use_c2f": true
+      },
+      "capture": {
+        "capture_time_s": 1.1,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "fidelity_vs_9a": {
+        "prose_cos": 0.9656023,
+        "code_cos": 0.9929016,
+        "prose_tok_match_pct": 4.2,
+        "code_tok_match_pct": 2.1
+      },
+      "generations": [
+        {
+          "prompt": "Explain how a hash table handles collisions:",
+          "generated_text": "# Hash Table Collision\n\n## The Core Problem\n\nA hash function maps keys to specific slots in an underlying array. A collision occurs when **a new key hashes to a slot that is already occupied** by a key that was inserted previously.",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.644,
+          "decode_s": 1.356,
+          "tok_s": 34.66,
+          "ms_tok": 28.85,
+          "vram_gb": 9.478,
+          "pinned_ram_gb": 3.752
+        },
+        {
+          "prompt": "Write a Python function to compute Fibonacci numbers:",
+          "generated_text": "# Fibonacci Number Computation in Python\n\n## Basic Implementation\n\nA **Fibonacci sequence** is a series where each number is the sum of the two preceding ones: `0, 1, 1, 2, 3",
+          "prompt_tokens": 32,
+          "generated_tokens": 48,
+          "prefill_s": 0.617,
+          "decode_s": 1.864,
+          "tok_s": 25.22,
+          "ms_tok": 39.66,
+          "vram_gb": 9.478,
+          "pinned_ram_gb": 3.752
+        }
+      ],
+      "context_sweep_512_to_128k": [
+        {
+          "ctx": 512,
+          "seed_len": 512,
+          "ms_tok": 22.97,
+          "tok_s": 43.54,
+          "vram_gb": 9.478
+        },
+        {
+          "ctx": 4096,
+          "seed_len": 4096,
+          "ms_tok": 22.09,
+          "tok_s": 45.27,
+          "vram_gb": 9.478
+        },
+        {
+          "ctx": 16384,
+          "seed_len": 16384,
+          "ms_tok": 23.6,
+          "tok_s": 42.37,
+          "vram_gb": 9.478
+        },
+        {
+          "ctx": 32768,
+          "seed_len": 32768,
+          "ms_tok": 23.05,
+          "tok_s": 43.38,
+          "vram_gb": 9.478
+        },
+        {
+          "ctx": 65536,
+          "seed_len": 65536,
+          "ms_tok": 22.9,
+          "tok_s": 43.66,
+          "vram_gb": 9.478
+        },
+        {
+          "ctx": 131072,
+          "seed_len": 131034,
+          "ms_tok": 24.21,
+          "tok_s": 41.3,
+          "vram_gb": 9.478
+        }
+      ]
+    }
+  ]
+}

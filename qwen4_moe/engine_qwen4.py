@@ -324,7 +324,11 @@ class Qwen4MoEEngine:
                     f"C2F-64 LM head artifact not found: {self.c2f_lm_head_path}. "
                     "Build it with `c2f_lm_head.py --build`."
                 )
-            self._c2f_head = C2FLMHeadQwen4.from_file(self.c2f_lm_head_path, device=str(self.device))
+            self._c2f_head = C2FLMHeadQwen4.from_file(
+                self.c2f_lm_head_path,
+                device=str(self.device),
+                stage1_per_block=4,
+            )
             if self.verbose:
                 print(
                     f"[Wave2] Loaded C2FLMHeadQwen4 ({self._c2f_head.vram_bytes / 1e6:.2f} MB VRAM) "
@@ -2451,11 +2455,17 @@ class Qwen4MoEEngine:
         inject_f32 = self._hc_lo_inj[self.hc_lr :]
         quantize_x_q8_1(lo_bf16, self._x_q8_256)
 
-        w4_up = self.hc_w4[(il, up_key)]
-        hc_w4_up_and_mix_pre(
-            w4_up[0], w4_up[1], self._x_q8_256, self._hc_xn,
-            out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
-        )
+        w4_up = self.hc_w4.get((il, up_key))
+        if w4_up is not None:
+            hc_w4_up_and_mix_pre(
+                w4_up[0], w4_up[1], self._x_q8_256, self._hc_xn,
+                out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
+            )
+        else:
+            w_up = self.loader.layers[il].backbone[up_key]
+            gemv_gguf_q8_1(w_up.data, self._x_q8_256, self._hc_gate, w_up.ggml_type_id, self.hc_dim, self.hc_lr)
+            hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
+            quantize_x_q8_1(self._cur, self._x_q8_2048)
         return self._cur, inject_f32
 
     def _run_deltanet_layer_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
@@ -2645,13 +2655,19 @@ class Qwen4MoEEngine:
             ptr_table=ptrs_d, d_k_active=dk_arg,
         )
 
-        # 4. Fused W4_G32 Dual Gate+Up+SwiGLU+Q8_1 Shared Expert (7.88 us!) + W4 Down!
-        wg_sh = self._w4_backbone[(il, "ffn_gate_shexp.weight")]
-        wu_sh = self._w4_backbone[(il, "ffn_up_shexp.weight")]
-        w4_g32_dual_gate_up_swiglu_q8_1(
-            wg_sh[0], wg_sh[1], wu_sh[0], wu_sh[1],
-            self._x_q8_2048, self._x_q8_512, N_out=self.n_ff_shexp, K=self.n_embd,
-        )
+        # 4. Shared Expert: Fused W4_G32 Dual Gate+Up+SwiGLU+Q8_1 (7.88 us!) or exact native Q5_K __dp4a fallback!
+        wg_sh = self._w4_backbone.get((il, "ffn_gate_shexp.weight"))
+        wu_sh = self._w4_backbone.get((il, "ffn_up_shexp.weight"))
+        if wg_sh is not None and wu_sh is not None:
+            w4_g32_dual_gate_up_swiglu_q8_1(
+                wg_sh[0], wg_sh[1], wu_sh[0], wu_sh[1],
+                self._x_q8_2048, self._x_q8_512, N_out=self.n_ff_shexp, K=self.n_embd,
+            )
+        else:
+            self._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur, self._x_q8_2048, self._sh_gate, self.n_ff_shexp, self.n_embd)
+            self._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur, self._x_q8_2048, self._sh_up, self.n_ff_shexp, self.n_embd)
+            moe_swiglu_fuse(self._sh_gate, self._sh_up, out=self._sh_act)
+            quantize_x_q8_1(self._sh_act, self._x_q8_512)
         self._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act, self._x_q8_512, self._sh_down, self.n_embd, self.n_ff_shexp)
 
         torch.mv(bb["ffn_gate_inp_shexp.weight"].data.unsqueeze(0), cur.float(), out=self._sh_gate_scalar)

@@ -1679,6 +1679,47 @@ __device__ __forceinline__ unsigned int ld_u32_b2(const unsigned char* p) {
     return (unsigned int)__ldg(p16) | ((unsigned int)__ldg(p16 + 1) << 16);
 }
 
+__device__ __forceinline__ float ld_f16_sm(const unsigned char* p) {
+    return f16_to_f32(*(const unsigned short*)p);
+}
+
+__device__ __forceinline__ unsigned int ld_u32_sm(const unsigned char* p) {
+    const unsigned short* p16 = (const unsigned short*)p;
+    return (unsigned int)p16[0] | ((unsigned int)p16[1] << 16);
+}
+
+__device__ __forceinline__ void stream_chunk_to_smem(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int n_bytes,
+    int lane
+) {
+    unsigned long long addr = (unsigned long long)src;
+    if (((addr & 15ull) == 0ull) && ((n_bytes & 15) == 0)) {
+        const uint4* s4 = (const uint4*)src;
+        uint4* d4 = (uint4*)dst;
+        int n4 = n_bytes >> 4;
+        for (int i = lane; i < n4; i += 32) {
+            d4[i] = __ldg(s4 + i);
+        }
+    } else if (((addr & 3ull) == 0ull) && ((n_bytes & 3) == 0)) {
+        const unsigned int* s1 = (const unsigned int*)src;
+        unsigned int* d1 = (unsigned int*)dst;
+        int n1 = n_bytes >> 2;
+        for (int i = lane; i < n1; i += 32) {
+            d1[i] = __ldg(s1 + i);
+        }
+    } else {
+        const unsigned short* s2 = (const unsigned short*)src;
+        unsigned short* d2 = (unsigned short*)dst;
+        int n2 = n_bytes >> 1;
+        for (int i = lane; i < n2; i += 32) {
+            d2[i] = __ldg(s2 + i);
+        }
+    }
+    __syncwarp();
+}
+
 __device__ __forceinline__ void st_out_dp4a(void* out_ptr, long long idx, float val, int out_is_bf16) {
     if (out_is_bf16) {
         ((unsigned short*)out_ptr)[idx] = f32_to_bf16(val);
@@ -1804,7 +1845,7 @@ extern "C" __global__ void quantize_x_q8_1_kernel(
 }
 
 // ============================================================================
-// 1. IQ2_S __dp4a Q8_1 (ZERO smem! L1 __ldg uint2 grid, 8 threads/superblock)
+// 1. IQ2_S __dp4a Q8_1 (Coalesced uint4/uint32 row->smem stream + L1 __ldg grid!)
 // ============================================================================
 template <int BT>
 __device__ __forceinline__ void dp4a_iq2_s_impl(
@@ -1818,12 +1859,14 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
     long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride,
     int out_is_bf16
 ) {
+    __shared__ __align__(16) unsigned char sm_rows[4][896];
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int slot = blockIdx.y;
     int row = blockIdx.x * 4 + warp_id;
     if (row >= M) return;
 
+    unsigned char* sm_row = sm_rows[warp_id];
     const unsigned char* W_exp = resolve_expert_ptr_dp4a(W_base, ptr_table, expert_ids, expert_stride_bytes, slot);
     int n_blocks = K >> 8;
     const unsigned char* row_ptr = W_exp + (long long)row * (long long)n_blocks * 82;
@@ -1836,43 +1879,34 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
     #pragma unroll
     for (int i = 0; i < (BT == 1 ? 1 : 8); ++i) acc[i] = 0.0f;
 
-    for (int b = sb; b < n_blocks; b += 4) {
-        const unsigned char* blk = row_ptr + (long long)b * 82;
-        float d_all = ld_f16_b2(blk);
-        unsigned int qs32  = ld_u32_b2(blk + 2 + 4 * ib);
-        unsigned int sgn32 = ld_u32_b2(blk + 34 + 4 * ib);
-        unsigned int qh_b  = __ldg(blk + 66 + ib);
-        unsigned int sc_b  = __ldg(blk + 74 + ib);
+    for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+        int chunk_b = min(8, n_blocks - b_base);
+        stream_chunk_to_smem(row_ptr + (long long)b_base * 82, sm_row, chunk_b * 82, lane);
 
-        float s0 = d_all * (0.25f * (0.5f + (float)(sc_b & 0xFu)));
-        float s1 = d_all * (0.25f * (0.5f + (float)(sc_b >> 4)));
+        for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+            int b = b_base + b_loc;
+            const unsigned char* blk = sm_row + b_loc * 82;
+            float d_all = ld_f16_sm(blk);
+            unsigned int qs32  = ld_u32_sm(blk + 2 + 4 * ib);
+            unsigned int sgn32 = ld_u32_sm(blk + 34 + 4 * ib);
+            unsigned int qh_b  = blk[66 + ib];
+            unsigned int sc_b  = blk[74 + ib];
 
-        int w[8];
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            unsigned int idx = ((qs32 >> (8 * l)) & 0xFFu) | (((qh_b >> (2 * l)) & 3u) << 8);
-            uint2 g = __ldg(iq2s_grid + idx);
-            unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
-            w[2 * l + 0] = apply_signs_i8x4(g.x, sb_l & 0xFu);
-            w[2 * l + 1] = apply_signs_i8x4(g.y, sb_l >> 4);
-        }
+            float s0 = d_all * (0.25f * (0.5f + (float)(sc_b & 0xFu)));
+            float s1 = d_all * (0.25f * (0.5f + (float)(sc_b >> 4)));
 
-        if (BT == 1) {
-            const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int sumi0 = 0, sumi1 = 0;
-            sumi0 = dp4a(w[0], __ldg(&bq->qs[0]), sumi0);
-            sumi0 = dp4a(w[1], __ldg(&bq->qs[1]), sumi0);
-            sumi0 = dp4a(w[2], __ldg(&bq->qs[2]), sumi0);
-            sumi0 = dp4a(w[3], __ldg(&bq->qs[3]), sumi0);
-            sumi1 = dp4a(w[4], __ldg(&bq->qs[4]), sumi1);
-            sumi1 = dp4a(w[5], __ldg(&bq->qs[5]), sumi1);
-            sumi1 = dp4a(w[6], __ldg(&bq->qs[6]), sumi1);
-            sumi1 = dp4a(w[7], __ldg(&bq->qs[7]), sumi1);
-            acc[0] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[0]);
-        } else {
-            for (int t = 0; t < T; ++t) {
-                const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+            int w[8];
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                unsigned int idx = ((qs32 >> (8 * l)) & 0xFFu) | (((qh_b >> (2 * l)) & 3u) << 8);
+                uint2 g = __ldg(iq2s_grid + idx);
+                unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
+                w[2 * l + 0] = apply_signs_i8x4(g.x, sb_l & 0xFu);
+                w[2 * l + 1] = apply_signs_i8x4(g.y, sb_l >> 4);
+            }
+
+            if (BT == 1) {
+                const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
                 float d8 = f16_to_f32(__ldg(&bq->d_f16));
                 int sumi0 = 0, sumi1 = 0;
                 sumi0 = dp4a(w[0], __ldg(&bq->qs[0]), sumi0);
@@ -1883,15 +1917,31 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
                 sumi1 = dp4a(w[5], __ldg(&bq->qs[5]), sumi1);
                 sumi1 = dp4a(w[6], __ldg(&bq->qs[6]), sumi1);
                 sumi1 = dp4a(w[7], __ldg(&bq->qs[7]), sumi1);
-                acc[t] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[t]);
+                acc[0] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[0]);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+                    float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                    int sumi0 = 0, sumi1 = 0;
+                    sumi0 = dp4a(w[0], __ldg(&bq->qs[0]), sumi0);
+                    sumi0 = dp4a(w[1], __ldg(&bq->qs[1]), sumi0);
+                    sumi0 = dp4a(w[2], __ldg(&bq->qs[2]), sumi0);
+                    sumi0 = dp4a(w[3], __ldg(&bq->qs[3]), sumi0);
+                    sumi1 = dp4a(w[4], __ldg(&bq->qs[4]), sumi1);
+                    sumi1 = dp4a(w[5], __ldg(&bq->qs[5]), sumi1);
+                    sumi1 = dp4a(w[6], __ldg(&bq->qs[6]), sumi1);
+                    sumi1 = dp4a(w[7], __ldg(&bq->qs[7]), sumi1);
+                    acc[t] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[t]);
+                }
             }
         }
+        __syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }
 
 // ============================================================================
-// 2. IQ3_XXS __dp4a Q8_1 (ZERO smem! L1 __ldg uint32 grid, 8 threads/superblock)
+// 2. IQ3_XXS __dp4a Q8_1 (Coalesced uint4/uint32 row->smem stream + L1 __ldg grid!)
 // ============================================================================
 template <int BT>
 __device__ __forceinline__ void dp4a_iq3_xxs_impl(
@@ -1905,12 +1955,14 @@ __device__ __forceinline__ void dp4a_iq3_xxs_impl(
     long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride,
     int out_is_bf16
 ) {
+    __shared__ __align__(16) unsigned char sm_rows[4][896];
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int slot = blockIdx.y;
     int row = blockIdx.x * 4 + warp_id;
     if (row >= M) return;
 
+    unsigned char* sm_row = sm_rows[warp_id];
     const unsigned char* W_exp = resolve_expert_ptr_dp4a(W_base, ptr_table, expert_ids, expert_stride_bytes, slot);
     int n_blocks = K >> 8;
     const unsigned char* row_ptr = W_exp + (long long)row * (long long)n_blocks * 98;
@@ -1923,51 +1975,58 @@ __device__ __forceinline__ void dp4a_iq3_xxs_impl(
     #pragma unroll
     for (int i = 0; i < (BT == 1 ? 1 : 8); ++i) acc[i] = 0.0f;
 
-    for (int b = sb; b < n_blocks; b += 4) {
-        const unsigned char* blk = row_ptr + (long long)b * 98;
-        float d_all = ld_f16_b2(blk);
-        unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-        unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-        unsigned int aux32 = ld_u32_b2(blk + 66 + 4 * ib);
+    for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+        int chunk_b = min(8, n_blocks - b_base);
+        stream_chunk_to_smem(row_ptr + (long long)b_base * 98, sm_row, chunk_b * 98, lane);
 
-        float scale = d_all * (0.5f * (0.5f + (float)(aux32 >> 28)));
+        for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+            int b = b_base + b_loc;
+            const unsigned char* blk = sm_row + b_loc * 98;
+            float d_all = ld_f16_sm(blk);
+            unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+            unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+            unsigned int aux32 = ld_u32_sm(blk + 66 + 4 * ib);
 
-        int w[8];
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            unsigned int q_word = (l < 2) ? qs0 : qs1;
-            int sh = (l & 1) * 16;
-            unsigned int g0 = __ldg(iq3xxs_grid + ((q_word >> sh) & 0xFFu));
-            unsigned int g1 = __ldg(iq3xxs_grid + ((q_word >> (sh + 8)) & 0xFFu));
-            unsigned int s7 = (aux32 >> (7 * l)) & 0x7Fu;
-            unsigned int s8 = s7 | ((__popc(s7) & 1u) << 7);
-            w[2 * l + 0] = apply_signs_i8x4(g0, s8 & 0xFu);
-            w[2 * l + 1] = apply_signs_i8x4(g1, s8 >> 4);
-        }
+            float scale = d_all * (0.5f * (0.5f + (float)(aux32 >> 28)));
 
-        if (BT == 1) {
-            const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int sumi = 0;
+            int w[8];
             #pragma unroll
-            for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
-            acc[0] = fmaf(scale * d8, (float)sumi, acc[0]);
-        } else {
-            for (int t = 0; t < T; ++t) {
-                const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+            for (int l = 0; l < 4; ++l) {
+                unsigned int q_word = (l < 2) ? qs0 : qs1;
+                int sh = (l & 1) * 16;
+                unsigned int g0 = __ldg(iq3xxs_grid + ((q_word >> sh) & 0xFFu));
+                unsigned int g1 = __ldg(iq3xxs_grid + ((q_word >> (sh + 8)) & 0xFFu));
+                unsigned int s7 = (aux32 >> (7 * l)) & 0x7Fu;
+                unsigned int s8 = s7 | ((__popc(s7) & 1u) << 7);
+                w[2 * l + 0] = apply_signs_i8x4(g0, s8 & 0xFu);
+                w[2 * l + 1] = apply_signs_i8x4(g1, s8 >> 4);
+            }
+
+            if (BT == 1) {
+                const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
                 float d8 = f16_to_f32(__ldg(&bq->d_f16));
                 int sumi = 0;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
-                acc[t] = fmaf(scale * d8, (float)sumi, acc[t]);
+                acc[0] = fmaf(scale * d8, (float)sumi, acc[0]);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+                    float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
+                    acc[t] = fmaf(scale * d8, (float)sumi, acc[t]);
+                }
             }
         }
+        __syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }
 
 // ============================================================================
-// 3. IQ3_S __dp4a Q8_1 (ZERO smem! L1 __ldg uint32 grid, 8 threads/superblock)
+// 3. IQ3_S __dp4a Q8_1 (Coalesced uint4/uint32 row->smem stream + L1 __ldg grid!)
 // ============================================================================
 template <int BT>
 __device__ __forceinline__ void dp4a_iq3_s_impl(
@@ -1981,12 +2040,14 @@ __device__ __forceinline__ void dp4a_iq3_s_impl(
     long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride,
     int out_is_bf16
 ) {
+    __shared__ __align__(16) unsigned char sm_rows[4][896];
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int slot = blockIdx.y;
     int row = blockIdx.x * 4 + warp_id;
     if (row >= M) return;
 
+    unsigned char* sm_row = sm_rows[warp_id];
     const unsigned char* W_exp = resolve_expert_ptr_dp4a(W_base, ptr_table, expert_ids, expert_stride_bytes, slot);
     int n_blocks = K >> 8;
     const unsigned char* row_ptr = W_exp + (long long)row * (long long)n_blocks * 110;
@@ -2001,48 +2062,55 @@ __device__ __forceinline__ void dp4a_iq3_s_impl(
     #pragma unroll
     for (int i = 0; i < (BT == 1 ? 1 : 8); ++i) acc[i] = 0.0f;
 
-    for (int b = sb; b < n_blocks; b += 4) {
-        const unsigned char* blk = row_ptr + (long long)b * 110;
-        float d_all = ld_f16_b2(blk);
-        unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-        unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-        unsigned int qh_b  = __ldg(blk + 66 + ib);
-        unsigned int sgn32 = ld_u32_b2(blk + 74 + 4 * ib);
-        unsigned int sc_b  = __ldg(blk + 106 + sc_idx);
+    for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+        int chunk_b = min(8, n_blocks - b_base);
+        stream_chunk_to_smem(row_ptr + (long long)b_base * 110, sm_row, chunk_b * 110, lane);
 
-        float scale = d_all * (float)(1 + 2 * (int)((sc_b >> sc_shift) & 0xFu));
+        for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+            int b = b_base + b_loc;
+            const unsigned char* blk = sm_row + b_loc * 110;
+            float d_all = ld_f16_sm(blk);
+            unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+            unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+            unsigned int qh_b  = blk[66 + ib];
+            unsigned int sgn32 = ld_u32_sm(blk + 74 + 4 * ib);
+            unsigned int sc_b  = blk[106 + sc_idx];
 
-        int w[8];
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            unsigned int q_word = (l < 2) ? qs0 : qs1;
-            int sh = (l & 1) * 16;
-            unsigned int idx0 = ((q_word >> sh) & 0xFFu) | (((qh_b >> (2 * l)) & 1u) << 8);
-            unsigned int idx1 = ((q_word >> (sh + 8)) & 0xFFu) | (((qh_b >> (2 * l + 1)) & 1u) << 8);
-            unsigned int g0 = __ldg(iq3s_grid + idx0);
-            unsigned int g1 = __ldg(iq3s_grid + idx1);
-            unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
-            w[2 * l + 0] = apply_signs_i8x4(g0, sb_l & 0xFu);
-            w[2 * l + 1] = apply_signs_i8x4(g1, sb_l >> 4);
-        }
+            float scale = d_all * (float)(1 + 2 * (int)((sc_b >> sc_shift) & 0xFu));
 
-        if (BT == 1) {
-            const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int sumi = 0;
+            int w[8];
             #pragma unroll
-            for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
-            acc[0] = fmaf(scale * d8, (float)sumi, acc[0]);
-        } else {
-            for (int t = 0; t < T; ++t) {
-                const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+            for (int l = 0; l < 4; ++l) {
+                unsigned int q_word = (l < 2) ? qs0 : qs1;
+                int sh = (l & 1) * 16;
+                unsigned int idx0 = ((q_word >> sh) & 0xFFu) | (((qh_b >> (2 * l)) & 1u) << 8);
+                unsigned int idx1 = ((q_word >> (sh + 8)) & 0xFFu) | (((qh_b >> (2 * l + 1)) & 1u) << 8);
+                unsigned int g0 = __ldg(iq3s_grid + idx0);
+                unsigned int g1 = __ldg(iq3s_grid + idx1);
+                unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
+                w[2 * l + 0] = apply_signs_i8x4(g0, sb_l & 0xFu);
+                w[2 * l + 1] = apply_signs_i8x4(g1, sb_l >> 4);
+            }
+
+            if (BT == 1) {
+                const BlockQ8_1* bq = x_q8 + x_slot_off + (b << 3) + ib;
                 float d8 = f16_to_f32(__ldg(&bq->d_f16));
                 int sumi = 0;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
-                acc[t] = fmaf(scale * d8, (float)sumi, acc[t]);
+                acc[0] = fmaf(scale * d8, (float)sumi, acc[0]);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
+                    float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) sumi = dp4a(w[j], __ldg(&bq->qs[j]), sumi);
+                    acc[t] = fmaf(scale * d8, (float)sumi, acc[t]);
+                }
             }
         }
+        __syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }
@@ -2488,7 +2556,7 @@ def _get_dp4a_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_QWEN4, exist_ok=True)
         _DP4A_MOD = compile_and_load(
             _DP4A_CUDA_SOURCE,
-            name="qwen4_ggml_dp4a_kernels_v1",
+            name="qwen4_ggml_dp4a_kernels_v2",
             cache_dir=PTX_CACHE_DIR_QWEN4,
         )
     return _DP4A_MOD

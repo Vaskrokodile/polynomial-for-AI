@@ -26,6 +26,7 @@ from ggml_gemv_kernels import (
     Q8_1_BLOCK_BYTES,
     Q8_1_BLOCK_ELEMS,
     gemv_w4_g32_dp4a,
+    moe_batched_gemv_gguf,
     moe_batched_gemv_gguf_q8_1,
     quantize_w4_g32,
     quantize_x_q8_1,
@@ -184,7 +185,106 @@ def main() -> None:
         f"Speedup={t_sh_old / t_sh_new:>5.2f}x | 40L Saved={saved_sh_40l:>5.2f} ms"
     )
 
-    print("\nALL PHASE 1A FUSED MOE + SHARED EXPERT W4_G32 TESTS PASSED!")
+    # ========================================================================
+    # 3. WAVE 9: Cold Pinned-RAM & Mixed 6V+2P CUDAGraph Benchmark (gate+up+SwiGLU+Q8_1 AND down!)
+    # ========================================================================
+    print("\n=== 3. WAVE 9: Coalesced uint4/uint32 Row->Smem PCIe Zero-Copy inside CUDAGraph ===")
+    print(
+        f"  {'Type':<8s} | {'Pin cos':>8s} | {'Down cos':>8s} | {'VRAM(g+u+d)':>11s} | "
+        f"{'6V+2P NEW':>10s} | {'8Pin OLD':>10s} | {'8Pin NEW':>10s} | {'8Pin Spd':>8s}"
+    )
+    print("  " + "-" * 92)
+
+    for qt in [QType.IQ2_S, QType.IQ3_XXS, QType.IQ3_S]:
+        rb_gu = row_bytes_for_type(qt, K)      # K=2048
+        rb_dn = row_bytes_for_type(qt, N_out)  # K=512 (down_proj!)
+
+        raw_g = make_valid_gguf_blocks(qt, top_k * N_out, K, rng).reshape(top_k, N_out, rb_gu)
+        raw_u = make_valid_gguf_blocks(qt, top_k * N_out, K, rng).reshape(top_k, N_out, rb_gu)
+        raw_d = make_valid_gguf_blocks(qt, top_k * K, N_out, rng).reshape(top_k, K, rb_dn)
+
+        wg_vram = torch.from_numpy(raw_g).to(dev).contiguous()
+        wu_vram = torch.from_numpy(raw_u).to(dev).contiguous()
+        wd_vram = torch.from_numpy(raw_d).to(dev).contiguous()
+
+        wg_pin = torch.from_numpy(raw_g.copy()).pin_memory()
+        wu_pin = torch.from_numpy(raw_u.copy()).pin_memory()
+        wd_pin = torch.from_numpy(raw_d.copy()).pin_memory()
+
+        g_ptrs_vram = torch.tensor([wg_vram[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        u_ptrs_vram = torch.tensor([wu_vram[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        d_ptrs_vram = torch.tensor([wd_vram[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+
+        g_ptrs_mix = torch.tensor([wg_vram[s].data_ptr() if s < 6 else wg_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        u_ptrs_mix = torch.tensor([wu_vram[s].data_ptr() if s < 6 else wu_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        d_ptrs_mix = torch.tensor([wd_vram[s].data_ptr() if s < 6 else wd_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+
+        g_ptrs_pin = torch.tensor([wg_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        u_ptrs_pin = torch.tensor([wu_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+        d_ptrs_pin = torch.tensor([wd_pin[s].data_ptr() for s in range(top_k)], device=dev, dtype=torch.int64)
+
+        act_vram_q8 = torch.empty((top_k, q8_out_bytes), device=dev, dtype=torch.uint8)
+        act_pin_q8 = torch.empty((top_k, q8_out_bytes), device=dev, dtype=torch.uint8)
+        down_vram = torch.empty((top_k, K), device=dev, dtype=torch.bfloat16)
+        down_pin = torch.empty((top_k, K), device=dev, dtype=torch.bfloat16)
+
+        # Verify exact bit-level equivalence between VRAM and Pinned-RAM!
+        moe_fused_gate_up_swiglu_q8_1(g_ptrs_vram, u_ptrs_vram, x_q8, act_vram_q8, qt, N_out, K, top_k)
+        moe_batched_gemv_gguf_q8_1(None, act_vram_q8, None, down_vram, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_vram)
+
+        moe_fused_gate_up_swiglu_q8_1(g_ptrs_pin, u_ptrs_pin, x_q8, act_pin_q8, qt, N_out, K, top_k)
+        moe_batched_gemv_gguf_q8_1(None, act_pin_q8, None, down_pin, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_pin)
+        torch.cuda.synchronize()
+
+        cos_pin_gu = float(F.cosine_similarity(dequant_q8_1(act_pin_q8).flatten(), dequant_q8_1(act_vram_q8).flatten(), dim=0).item())
+        cos_pin_dn = float(F.cosine_similarity(down_pin.float().flatten(), down_vram.float().flatten(), dim=0).item())
+        assert cos_pin_gu >= 0.99998 and cos_pin_dn >= 0.99998, f"{qt.name} Pin cos failed: gu={cos_pin_gu}, dn={cos_pin_dn}"
+
+        # Benchmark full layer MoE (gate+up+SwiGLU+Q8_1 + down) inside CUDAGraph:
+        #   - 8 VRAM NEW
+        #   - Mixed 6 VRAM + 2 Pinned-RAM NEW
+        #   - 8 Cold Pinned-RAM OLD (uncoalesced FP32 scalar zero-copy) vs NEW (coalesced uint4/uint32)
+        t_vram_new = bench_graph_us(
+            lambda: (
+                moe_fused_gate_up_swiglu_q8_1(g_ptrs_vram, u_ptrs_vram, x_q8, act_vram_q8, qt, N_out, K, top_k),
+                moe_batched_gemv_gguf_q8_1(None, act_vram_q8, None, down_vram, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_vram),
+            ),
+            reps=10, iters=20,
+        )
+        t_mix_new = bench_graph_us(
+            lambda: (
+                moe_fused_gate_up_swiglu_q8_1(g_ptrs_mix, u_ptrs_mix, x_q8, act_vram_q8, qt, N_out, K, top_k),
+                moe_batched_gemv_gguf_q8_1(None, act_vram_q8, None, down_vram, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_mix),
+            ),
+            reps=5, iters=10,
+        )
+        t_pin_new = bench_graph_us(
+            lambda: (
+                moe_fused_gate_up_swiglu_q8_1(g_ptrs_pin, u_ptrs_pin, x_q8, act_pin_q8, qt, N_out, K, top_k),
+                moe_batched_gemv_gguf_q8_1(None, act_pin_q8, None, down_pin, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_pin),
+            ),
+            reps=4, iters=8,
+        )
+        # OLD baseline: uncoalesced scalar zero-copy (gate + up + swiglu + down)
+        old_g = torch.empty((top_k, N_out), device=dev, dtype=torch.bfloat16)
+        old_u = torch.empty((top_k, N_out), device=dev, dtype=torch.bfloat16)
+        old_a = torch.empty((top_k, N_out), device=dev, dtype=torch.bfloat16)
+        t_pin_old = bench_graph_us(
+            lambda: (
+                moe_batched_gemv_gguf(None, x_bf16, None, old_g, qt, N_out, K, top_k, 0, ptr_table=g_ptrs_pin, use_dp4a=False),
+                moe_batched_gemv_gguf(None, x_bf16, None, old_u, qt, N_out, K, top_k, 0, ptr_table=u_ptrs_pin, use_dp4a=False),
+                moe_swiglu_fuse(old_g, old_u, out=old_a),
+                moe_batched_gemv_gguf(None, old_a, None, down_pin, qt, K, N_out, top_k, 0, ptr_table=d_ptrs_pin, use_dp4a=False),
+            ),
+            reps=1, iters=3,
+        )
+        print(
+            f"  {qt.name:<8s} | {cos_pin_gu:>8.6f} | {cos_pin_dn:>8.6f} | {t_vram_new:>8.1f} us | "
+            f"{t_mix_new:>7.1f} us | {t_pin_old:>7.1f} us | {t_pin_new:>7.1f} us | {t_pin_old / t_pin_new:>7.2f}x"
+        )
+        del wg_vram, wu_vram, wd_vram, wg_pin, wu_pin, wd_pin
+
+    print("\nALL PHASE 1A + WAVE 9 COALESCED PCIE MOE TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -85,6 +85,47 @@ __device__ __forceinline__ unsigned int ld_u32_b2(const unsigned char* p) {
     return (unsigned int)__ldg(p16) | ((unsigned int)__ldg(p16 + 1) << 16);
 }
 
+__device__ __forceinline__ float ld_f16_sm(const unsigned char* p) {
+    return f16_to_f32(*(const unsigned short*)p);
+}
+
+__device__ __forceinline__ unsigned int ld_u32_sm(const unsigned char* p) {
+    const unsigned short* p16 = (const unsigned short*)p;
+    return (unsigned int)p16[0] | ((unsigned int)p16[1] << 16);
+}
+
+__device__ __forceinline__ void stream_chunk_to_smem_fused(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int n_bytes,
+    int lane
+) {
+    unsigned long long addr = (unsigned long long)src;
+    if (((addr & 15ull) == 0ull) && ((n_bytes & 15) == 0)) {
+        const uint4* s4 = (const uint4*)src;
+        uint4* d4 = (uint4*)dst;
+        int n4 = n_bytes >> 4;
+        for (int i = lane; i < n4; i += 32) {
+            d4[i] = __ldg(s4 + i);
+        }
+    } else if (((addr & 3ull) == 0ull) && ((n_bytes & 3) == 0)) {
+        const unsigned int* s1 = (const unsigned int*)src;
+        unsigned int* d1 = (unsigned int*)dst;
+        int n1 = n_bytes >> 2;
+        for (int i = lane; i < n1; i += 32) {
+            d1[i] = __ldg(s1 + i);
+        }
+    } else {
+        const unsigned short* s2 = (const unsigned short*)src;
+        unsigned short* d2 = (unsigned short*)dst;
+        int n2 = n_bytes >> 1;
+        for (int i = lane; i < n2; i += 32) {
+            d2[i] = __ldg(s2 + i);
+        }
+    }
+    __syncwarp();
+}
+
 __device__ __forceinline__ int apply_signs_i8x4(unsigned int g, unsigned int s4) {
     unsigned int u = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
     unsigned int mask = (0x80808080u - u) ^ 0x80808080u;
@@ -134,7 +175,7 @@ __device__ __forceinline__ void quantize_smem32_to_q8_1(
 }
 
 // ============================================================================
-// 1A. IQ2_S Fused Gate + Up + SwiGLU + Q8_1 (Grid=(N_out/32, top_k), Block=(256,))
+// 1A. IQ2_S Fused Gate + Up + SwiGLU + Q8_1 (Coalesced uint4/uint32 row->smem!)
 // ============================================================================
 extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq2_s_kernel(
     const long long* __restrict__ gate_ptrs,
@@ -162,6 +203,8 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq2_s_kernel(
     long long row_bytes = (long long)n_blocks * 82;
 
     __shared__ float sm_act[32];
+    __shared__ __align__(16) unsigned char sm_rows[8][896];
+    unsigned char* sm_row = sm_rows[warp_id];
 
     #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
@@ -172,76 +215,81 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq2_s_kernel(
         float acc_g = 0.0f;
         float acc_u = 0.0f;
 
-        for (int b = sb; b < n_blocks; b += 4) {
-            // Load x_q8 ONCE for BOTH gate & up!
-            const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int u0 = __ldg(&bq->qs[0]); int u1 = __ldg(&bq->qs[1]);
-            int u2 = __ldg(&bq->qs[2]); int u3 = __ldg(&bq->qs[3]);
-            int u4 = __ldg(&bq->qs[4]); int u5 = __ldg(&bq->qs[5]);
-            int u6 = __ldg(&bq->qs[6]); int u7 = __ldg(&bq->qs[7]);
+        for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+            int chunk_b = min(8, n_blocks - b_base);
+            int chunk_bytes = chunk_b * 82;
 
-            // Gate superblock
-            {
-                const unsigned char* blk = rg + (long long)b * 82;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs32  = ld_u32_b2(blk + 2 + 4 * ib);
-                unsigned int sgn32 = ld_u32_b2(blk + 34 + 4 * ib);
-                unsigned int qh_b  = __ldg(blk + 66 + ib);
-                unsigned int sc_b  = __ldg(blk + 74 + ib);
+            // 1. Stream gate chunk coalesced into sm_row -> compute gate dot
+            stream_chunk_to_smem_fused(rg + (long long)b_base * 82, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 82;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs32  = ld_u32_sm(blk + 2 + 4 * ib);
+                unsigned int sgn32 = ld_u32_sm(blk + 34 + 4 * ib);
+                unsigned int qh_b  = blk[66 + ib];
+                unsigned int sc_b  = blk[74 + ib];
                 float s0 = d_all * (0.25f * (0.5f + (float)(sc_b & 0xFu)));
                 float s1 = d_all * (0.25f * (0.5f + (float)(sc_b >> 4)));
 
                 int sumi0 = 0, sumi1 = 0;
                 uint2 g0 = __ldg(iq2s_grid + ((qs32 & 0xFFu) | ((qh_b & 3u) << 8)));
-                sumi0 = dp4a(apply_signs_i8x4(g0.x, sgn32 & 0xFu), u0, sumi0);
-                sumi0 = dp4a(apply_signs_i8x4(g0.y, (sgn32 >> 4) & 0xFu), u1, sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g0.x, sgn32 & 0xFu), __ldg(&bq->qs[0]), sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g0.y, (sgn32 >> 4) & 0xFu), __ldg(&bq->qs[1]), sumi0);
 
                 uint2 g1 = __ldg(iq2s_grid + (((qs32 >> 8) & 0xFFu) | (((qh_b >> 2) & 3u) << 8)));
-                sumi0 = dp4a(apply_signs_i8x4(g1.x, (sgn32 >> 8) & 0xFu), u2, sumi0);
-                sumi0 = dp4a(apply_signs_i8x4(g1.y, (sgn32 >> 12) & 0xFu), u3, sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g1.x, (sgn32 >> 8) & 0xFu), __ldg(&bq->qs[2]), sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g1.y, (sgn32 >> 12) & 0xFu), __ldg(&bq->qs[3]), sumi0);
 
                 uint2 g2 = __ldg(iq2s_grid + (((qs32 >> 16) & 0xFFu) | (((qh_b >> 4) & 3u) << 8)));
-                sumi1 = dp4a(apply_signs_i8x4(g2.x, (sgn32 >> 16) & 0xFu), u4, sumi1);
-                sumi1 = dp4a(apply_signs_i8x4(g2.y, (sgn32 >> 20) & 0xFu), u5, sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g2.x, (sgn32 >> 16) & 0xFu), __ldg(&bq->qs[4]), sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g2.y, (sgn32 >> 20) & 0xFu), __ldg(&bq->qs[5]), sumi1);
 
                 uint2 g3 = __ldg(iq2s_grid + (((qs32 >> 24) & 0xFFu) | (((qh_b >> 6) & 3u) << 8)));
-                sumi1 = dp4a(apply_signs_i8x4(g3.x, (sgn32 >> 24) & 0xFu), u6, sumi1);
-                sumi1 = dp4a(apply_signs_i8x4(g3.y, (sgn32 >> 28) & 0xFu), u7, sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g3.x, (sgn32 >> 24) & 0xFu), __ldg(&bq->qs[6]), sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g3.y, (sgn32 >> 28) & 0xFu), __ldg(&bq->qs[7]), sumi1);
 
                 acc_g = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc_g);
             }
+            __syncwarp();
 
-            // Up superblock
-            {
-                const unsigned char* blk = ru + (long long)b * 82;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs32  = ld_u32_b2(blk + 2 + 4 * ib);
-                unsigned int sgn32 = ld_u32_b2(blk + 34 + 4 * ib);
-                unsigned int qh_b  = __ldg(blk + 66 + ib);
-                unsigned int sc_b  = __ldg(blk + 74 + ib);
+            // 2. Reuse SAME sm_row for up chunk -> compute up dot
+            stream_chunk_to_smem_fused(ru + (long long)b_base * 82, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 82;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs32  = ld_u32_sm(blk + 2 + 4 * ib);
+                unsigned int sgn32 = ld_u32_sm(blk + 34 + 4 * ib);
+                unsigned int qh_b  = blk[66 + ib];
+                unsigned int sc_b  = blk[74 + ib];
                 float s0 = d_all * (0.25f * (0.5f + (float)(sc_b & 0xFu)));
                 float s1 = d_all * (0.25f * (0.5f + (float)(sc_b >> 4)));
 
                 int sumi0 = 0, sumi1 = 0;
                 uint2 g0 = __ldg(iq2s_grid + ((qs32 & 0xFFu) | ((qh_b & 3u) << 8)));
-                sumi0 = dp4a(apply_signs_i8x4(g0.x, sgn32 & 0xFu), u0, sumi0);
-                sumi0 = dp4a(apply_signs_i8x4(g0.y, (sgn32 >> 4) & 0xFu), u1, sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g0.x, sgn32 & 0xFu), __ldg(&bq->qs[0]), sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g0.y, (sgn32 >> 4) & 0xFu), __ldg(&bq->qs[1]), sumi0);
 
                 uint2 g1 = __ldg(iq2s_grid + (((qs32 >> 8) & 0xFFu) | (((qh_b >> 2) & 3u) << 8)));
-                sumi0 = dp4a(apply_signs_i8x4(g1.x, (sgn32 >> 8) & 0xFu), u2, sumi0);
-                sumi0 = dp4a(apply_signs_i8x4(g1.y, (sgn32 >> 12) & 0xFu), u3, sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g1.x, (sgn32 >> 8) & 0xFu), __ldg(&bq->qs[2]), sumi0);
+                sumi0 = dp4a(apply_signs_i8x4(g1.y, (sgn32 >> 12) & 0xFu), __ldg(&bq->qs[3]), sumi0);
 
                 uint2 g2 = __ldg(iq2s_grid + (((qs32 >> 16) & 0xFFu) | (((qh_b >> 4) & 3u) << 8)));
-                sumi1 = dp4a(apply_signs_i8x4(g2.x, (sgn32 >> 16) & 0xFu), u4, sumi1);
-                sumi1 = dp4a(apply_signs_i8x4(g2.y, (sgn32 >> 20) & 0xFu), u5, sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g2.x, (sgn32 >> 16) & 0xFu), __ldg(&bq->qs[4]), sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g2.y, (sgn32 >> 20) & 0xFu), __ldg(&bq->qs[5]), sumi1);
 
                 uint2 g3 = __ldg(iq2s_grid + (((qs32 >> 24) & 0xFFu) | (((qh_b >> 6) & 3u) << 8)));
-                sumi1 = dp4a(apply_signs_i8x4(g3.x, (sgn32 >> 24) & 0xFu), u6, sumi1);
-                sumi1 = dp4a(apply_signs_i8x4(g3.y, (sgn32 >> 28) & 0xFu), u7, sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g3.x, (sgn32 >> 24) & 0xFu), __ldg(&bq->qs[6]), sumi1);
+                sumi1 = dp4a(apply_signs_i8x4(g3.y, (sgn32 >> 28) & 0xFu), __ldg(&bq->qs[7]), sumi1);
 
                 acc_u = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc_u);
             }
+            __syncwarp();
         }
         acc_g = warp_sum_f32(acc_g);
         acc_u = warp_sum_f32(acc_u);
@@ -256,7 +304,7 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq2_s_kernel(
 }
 
 // ============================================================================
-// 1B. IQ3_XXS Fused Gate + Up + SwiGLU + Q8_1
+// 1B. IQ3_XXS Fused Gate + Up + SwiGLU + Q8_1 (Coalesced uint4/uint32 row->smem!)
 // ============================================================================
 extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
     const long long* __restrict__ gate_ptrs,
@@ -284,6 +332,8 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
     long long row_bytes = (long long)n_blocks * 98;
 
     __shared__ float sm_act[32];
+    __shared__ __align__(16) unsigned char sm_rows[8][896];
+    unsigned char* sm_row = sm_rows[warp_id];
 
     #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
@@ -294,20 +344,20 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
         float acc_g = 0.0f;
         float acc_u = 0.0f;
 
-        for (int b = sb; b < n_blocks; b += 4) {
-            const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int u[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) u[j] = __ldg(&bq->qs[j]);
+        for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+            int chunk_b = min(8, n_blocks - b_base);
+            int chunk_bytes = chunk_b * 98;
 
-            // Gate
-            {
-                const unsigned char* blk = rg + (long long)b * 98;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-                unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-                unsigned int aux32 = ld_u32_b2(blk + 66 + 4 * ib);
+            stream_chunk_to_smem_fused(rg + (long long)b_base * 98, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 98;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+                unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+                unsigned int aux32 = ld_u32_sm(blk + 66 + 4 * ib);
                 float scale = d_all * (0.5f * (0.5f + (float)(aux32 >> 28)));
                 int sumi = 0;
                 #pragma unroll
@@ -318,19 +368,23 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
                     unsigned int g1 = __ldg(iq3xxs_grid + ((qw >> (sh + 8)) & 0xFFu));
                     unsigned int s7 = (aux32 >> (7 * l)) & 0x7Fu;
                     unsigned int s8 = s7 | ((__popc(s7) & 1u) << 7);
-                    sumi = dp4a(apply_signs_i8x4(g0, s8 & 0xFu), u[2 * l + 0], sumi);
-                    sumi = dp4a(apply_signs_i8x4(g1, s8 >> 4),   u[2 * l + 1], sumi);
+                    sumi = dp4a(apply_signs_i8x4(g0, s8 & 0xFu), __ldg(&bq->qs[2 * l + 0]), sumi);
+                    sumi = dp4a(apply_signs_i8x4(g1, s8 >> 4),   __ldg(&bq->qs[2 * l + 1]), sumi);
                 }
                 acc_g = fmaf(scale * d8, (float)sumi, acc_g);
             }
+            __syncwarp();
 
-            // Up
-            {
-                const unsigned char* blk = ru + (long long)b * 98;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-                unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-                unsigned int aux32 = ld_u32_b2(blk + 66 + 4 * ib);
+            stream_chunk_to_smem_fused(ru + (long long)b_base * 98, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 98;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+                unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+                unsigned int aux32 = ld_u32_sm(blk + 66 + 4 * ib);
                 float scale = d_all * (0.5f * (0.5f + (float)(aux32 >> 28)));
                 int sumi = 0;
                 #pragma unroll
@@ -341,11 +395,12 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
                     unsigned int g1 = __ldg(iq3xxs_grid + ((qw >> (sh + 8)) & 0xFFu));
                     unsigned int s7 = (aux32 >> (7 * l)) & 0x7Fu;
                     unsigned int s8 = s7 | ((__popc(s7) & 1u) << 7);
-                    sumi = dp4a(apply_signs_i8x4(g0, s8 & 0xFu), u[2 * l + 0], sumi);
-                    sumi = dp4a(apply_signs_i8x4(g1, s8 >> 4),   u[2 * l + 1], sumi);
+                    sumi = dp4a(apply_signs_i8x4(g0, s8 & 0xFu), __ldg(&bq->qs[2 * l + 0]), sumi);
+                    sumi = dp4a(apply_signs_i8x4(g1, s8 >> 4),   __ldg(&bq->qs[2 * l + 1]), sumi);
                 }
                 acc_u = fmaf(scale * d8, (float)sumi, acc_u);
             }
+            __syncwarp();
         }
         acc_g = warp_sum_f32(acc_g);
         acc_u = warp_sum_f32(acc_u);
@@ -360,7 +415,7 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_xxs_kernel(
 }
 
 // ============================================================================
-// 1C. IQ3_S Fused Gate + Up + SwiGLU + Q8_1
+// 1C. IQ3_S Fused Gate + Up + SwiGLU + Q8_1 (Coalesced uint4/uint32 row->smem!)
 // ============================================================================
 extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_s_kernel(
     const long long* __restrict__ gate_ptrs,
@@ -390,6 +445,8 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_s_kernel(
     long long row_bytes = (long long)n_blocks * 110;
 
     __shared__ float sm_act[32];
+    __shared__ __align__(16) unsigned char sm_rows[8][896];
+    unsigned char* sm_row = sm_rows[warp_id];
 
     #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
@@ -400,22 +457,22 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_s_kernel(
         float acc_g = 0.0f;
         float acc_u = 0.0f;
 
-        for (int b = sb; b < n_blocks; b += 4) {
-            const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
-            float d8 = f16_to_f32(__ldg(&bq->d_f16));
-            int u[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) u[j] = __ldg(&bq->qs[j]);
+        for (int b_base = 0; b_base < n_blocks; b_base += 8) {
+            int chunk_b = min(8, n_blocks - b_base);
+            int chunk_bytes = chunk_b * 110;
 
-            // Gate
-            {
-                const unsigned char* blk = rg + (long long)b * 110;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-                unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-                unsigned int qh_b  = __ldg(blk + 66 + ib);
-                unsigned int sgn32 = ld_u32_b2(blk + 74 + 4 * ib);
-                unsigned int sc_b  = __ldg(blk + 106 + sc_idx);
+            stream_chunk_to_smem_fused(rg + (long long)b_base * 110, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 110;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+                unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+                unsigned int qh_b  = blk[66 + ib];
+                unsigned int sgn32 = ld_u32_sm(blk + 74 + 4 * ib);
+                unsigned int sc_b  = blk[106 + sc_idx];
                 float scale = d_all * (float)(1 + 2 * (int)((sc_b >> sc_shift) & 0xFu));
                 int sumi = 0;
                 #pragma unroll
@@ -427,21 +484,25 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_s_kernel(
                     unsigned int g0 = __ldg(iq3s_grid + idx0);
                     unsigned int g1 = __ldg(iq3s_grid + idx1);
                     unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
-                    sumi = dp4a(apply_signs_i8x4(g0, sb_l & 0xFu), u[2 * l + 0], sumi);
-                    sumi = dp4a(apply_signs_i8x4(g1, sb_l >> 4),   u[2 * l + 1], sumi);
+                    sumi = dp4a(apply_signs_i8x4(g0, sb_l & 0xFu), __ldg(&bq->qs[2 * l + 0]), sumi);
+                    sumi = dp4a(apply_signs_i8x4(g1, sb_l >> 4),   __ldg(&bq->qs[2 * l + 1]), sumi);
                 }
                 acc_g = fmaf(scale * d8, (float)sumi, acc_g);
             }
+            __syncwarp();
 
-            // Up
-            {
-                const unsigned char* blk = ru + (long long)b * 110;
-                float d_all = ld_f16_b2(blk);
-                unsigned int qs0   = ld_u32_b2(blk + 2 + 8 * ib);
-                unsigned int qs1   = ld_u32_b2(blk + 6 + 8 * ib);
-                unsigned int qh_b  = __ldg(blk + 66 + ib);
-                unsigned int sgn32 = ld_u32_b2(blk + 74 + 4 * ib);
-                unsigned int sc_b  = __ldg(blk + 106 + sc_idx);
+            stream_chunk_to_smem_fused(ru + (long long)b_base * 110, sm_row, chunk_bytes, lane);
+            for (int b_loc = sb; b_loc < chunk_b; b_loc += 4) {
+                int b = b_base + b_loc;
+                const BlockQ8_1* bq = x_q8 + (b << 3) + ib;
+                float d8 = f16_to_f32(__ldg(&bq->d_f16));
+                const unsigned char* blk = sm_row + b_loc * 110;
+                float d_all = ld_f16_sm(blk);
+                unsigned int qs0   = ld_u32_sm(blk + 2 + 8 * ib);
+                unsigned int qs1   = ld_u32_sm(blk + 6 + 8 * ib);
+                unsigned int qh_b  = blk[66 + ib];
+                unsigned int sgn32 = ld_u32_sm(blk + 74 + 4 * ib);
+                unsigned int sc_b  = blk[106 + sc_idx];
                 float scale = d_all * (float)(1 + 2 * (int)((sc_b >> sc_shift) & 0xFu));
                 int sumi = 0;
                 #pragma unroll
@@ -453,11 +514,12 @@ extern "C" __global__ void moe_fused_gate_up_swiglu_q8_1_iq3_s_kernel(
                     unsigned int g0 = __ldg(iq3s_grid + idx0);
                     unsigned int g1 = __ldg(iq3s_grid + idx1);
                     unsigned int sb_l = (sgn32 >> (8 * l)) & 0xFFu;
-                    sumi = dp4a(apply_signs_i8x4(g0, sb_l & 0xFu), u[2 * l + 0], sumi);
-                    sumi = dp4a(apply_signs_i8x4(g1, sb_l >> 4),   u[2 * l + 1], sumi);
+                    sumi = dp4a(apply_signs_i8x4(g0, sb_l & 0xFu), __ldg(&bq->qs[2 * l + 0]), sumi);
+                    sumi = dp4a(apply_signs_i8x4(g1, sb_l >> 4),   __ldg(&bq->qs[2 * l + 1]), sumi);
                 }
                 acc_u = fmaf(scale * d8, (float)sumi, acc_u);
             }
+            __syncwarp();
         }
         acc_g = warp_sum_f32(acc_g);
         acc_u = warp_sum_f32(acc_u);
@@ -562,7 +624,7 @@ def _get_fused_moe_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_QWEN4, exist_ok=True)
         _FUSED_MOE_MOD = compile_and_load(
             _FUSED_MOE_W4_CUDA_SRC,
-            name="qwen4_fused_moe_w4_v2",
+            name="qwen4_fused_moe_w4_v3",
             cache_dir=PTX_CACHE_DIR_QWEN4,
         )
     return _FUSED_MOE_MOD

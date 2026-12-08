@@ -376,6 +376,126 @@ extern "C" __global__ void c2f_stage1_int4_top512_kernel(
 }
 
 // ============================================================================
+// Stage 1b (Top-4 per block = 1024 cands): Coalesced uint4 INT4 U_r_perm @ z
+// Grid: (256,), Block: (256,)
+// ============================================================================
+extern "C" __global__ void c2f_stage1_int4_top1024_kernel(
+    const int* __restrict__ U_qweight,          // [V, rank/8] int32 (stride-256 perm)
+    const unsigned short* __restrict__ U_scales,// [V] FP16
+    const unsigned short* __restrict__ U_zeros, // [V] FP16
+    const int* __restrict__ perm_ids,           // [V] int32
+    const float* __restrict__ z_in,             // [rank] FP32
+    int* __restrict__ cand_ids_out,             // [1024] int32
+    int V,
+    int rank
+) {
+    int blk = blockIdx.x;   // 0..255
+    int tid = threadIdx.x;  // 0..255
+    int rows_per_blk = V / 256;
+    int row_start = blk * rows_per_blk;
+    int row_end = row_start + rows_per_blk;
+    int n_words = rank >> 3;
+
+    __shared__ float smem_z[128];
+    __shared__ float smem_sum_z;
+    if (tid < rank) {
+        smem_z[tid] = z_in[tid];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sz = 0.0f;
+        for (int i = 0; i < rank; ++i) sz += smem_z[i];
+        smem_sum_z = sz;
+    }
+    __syncthreads();
+    float sum_z = smem_sum_z;
+
+    // Each thread processes ~4 rows (248320 / 65536 = 3.79 rows) -> store all 4 in registers!
+    float tv[4] = {-1e38f, -1e38f, -1e38f, -1e38f};
+    int tr[4] = {row_start, row_start, row_start, row_start};
+    int cnt = 0;
+
+    for (int row = row_start + tid; row < row_end; row += blockDim.x) {
+        const uint4* qw4 = reinterpret_cast<const uint4*>(U_qweight + (long long)row * n_words);
+        int n_vec4 = n_words >> 2;
+        float dot = 0.0f;
+        for (int v = 0; v < n_vec4; ++v) {
+            uint4 pk4 = __ldg(qw4 + v);
+            unsigned int words[4] = {pk4.x, pk4.y, pk4.z, pk4.w};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                unsigned int packed = words[u];
+                int base = ((v << 2) + u) * 8;
+                dot += (float)(packed & 0xFu) * smem_z[base + 0];
+                dot += (float)((packed >> 4) & 0xFu) * smem_z[base + 1];
+                dot += (float)((packed >> 8) & 0xFu) * smem_z[base + 2];
+                dot += (float)((packed >> 12) & 0xFu) * smem_z[base + 3];
+                dot += (float)((packed >> 16) & 0xFu) * smem_z[base + 4];
+                dot += (float)((packed >> 20) & 0xFu) * smem_z[base + 5];
+                dot += (float)((packed >> 24) & 0xFu) * smem_z[base + 6];
+                dot += (float)((packed >> 28) & 0xFu) * smem_z[base + 7];
+            }
+        }
+        float sc = fp16_to_f32(__ldg(U_scales + row));
+        float zr = fp16_to_f32(__ldg(U_zeros + row));
+        float score = sc * (dot - zr * sum_z);
+        if (cnt < 4) {
+            tv[cnt] = score;
+            tr[cnt] = row;
+            cnt++;
+        } else {
+            // Replace smallest if >4 rows/thread
+            int min_i = 0;
+            if (tv[1] < tv[min_i]) min_i = 1;
+            if (tv[2] < tv[min_i]) min_i = 2;
+            if (tv[3] < tv[min_i]) min_i = 3;
+            if (score > tv[min_i]) { tv[min_i] = score; tr[min_i] = row; }
+        }
+    }
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    __shared__ float smem_val[8];
+    __shared__ int smem_row[8];
+    __shared__ int smem_win_row;
+
+    // 4-pass exact block-wide Top-4 reduction
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        // Thread-local best remaining
+        float bv = tv[0];
+        int br = tr[0];
+        int bi = 0;
+        #pragma unroll
+        for (int k = 1; k < 4; ++k) {
+            if (tv[k] > bv) { bv = tv[k]; br = tr[k]; bi = k; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            int orow = __shfl_down_sync(0xffffffffu, br, off);
+            if (ov > bv) { bv = ov; br = orow; }
+        }
+        if (lane == 0) { smem_val[warp] = bv; smem_row[warp] = br; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = smem_val[0];
+            int gr = smem_row[0];
+            for (int w = 1; w < 8; ++w) {
+                if (smem_val[w] > gv) { gv = smem_val[w]; gr = smem_row[w]; }
+            }
+            smem_win_row = gr;
+            cand_ids_out[blk * 4 + pass] = perm_ids[gr];
+        }
+        __syncthreads();
+        int win_r = smem_win_row;
+        if (br == win_r) {
+            tv[bi] = -1e38f;
+        }
+    }
+}
+
+// ============================================================================
 // Stage 2: Exact __dp4a Q8_1 x Q5_K Dot Product on (512 Stage-1 + n_hot Hot)
 // Grid: ((n_total + 3) / 4,), Block: (128,) -> 4 warps/block, 1 warp/candidate
 // ============================================================================
@@ -705,12 +825,16 @@ class C2FLMHeadQwen4:
         perm_ids: torch.Tensor,
         hot_ids: torch.Tensor,
         device: str = "cuda",
+        stage1_per_block: int = 2,
     ) -> None:
+        if stage1_per_block not in (2, 4):
+            raise ValueError(f"stage1_per_block must be 2 or 4, got {stage1_per_block}")
         dev = torch.device(device)
         self.V = int(U_qweight.shape[0])
         self.rank = int(V_64.shape[0])
         self.K = int(V_64.shape[1])
-        self.n_cand = 512
+        self.stage1_per_block = int(stage1_per_block)
+        self.n_cand = 256 * self.stage1_per_block
         self.n_hot = int(hot_ids.numel())
         self.n_total = self.n_cand + self.n_hot
 
@@ -731,7 +855,12 @@ class C2FLMHeadQwen4:
         self._top1_val = torch.empty((1,), device=dev, dtype=torch.float32)
 
     @classmethod
-    def from_file(cls, path: str = DEFAULT_C2F_PATH, device: str = "cuda") -> "C2FLMHeadQwen4":
+    def from_file(
+        cls,
+        path: str = DEFAULT_C2F_PATH,
+        device: str = "cuda",
+        stage1_per_block: int = 2,
+    ) -> "C2FLMHeadQwen4":
         p = torch.load(path, map_location="cpu", weights_only=True)
         return cls(
             V_64=p["V_64"],
@@ -741,6 +870,7 @@ class C2FLMHeadQwen4:
             perm_ids=p["perm_ids"],
             hot_ids=p["hot_ids"],
             device=device,
+            stage1_per_block=stage1_per_block,
         )
 
     @property
@@ -776,8 +906,9 @@ class C2FLMHeadQwen4:
             (128,),
             (self.V_64, x_flat, self._z_buf, self._x_q8_buf, self.rank, self.K, x_is_bf16),
         )
-        # Stage 1b: Coalesced uint4 INT4 U_r_perm @ z -> 512 candidates (Top-2 per stride-256 block)
-        mod.get_kernel("c2f_stage1_int4_top512_kernel").launch(
+        # Stage 1b: Coalesced uint4 INT4 U_r_perm @ z -> 512 or 1024 candidates
+        s1_kname = "c2f_stage1_int4_top1024_kernel" if self.stage1_per_block == 4 else "c2f_stage1_int4_top512_kernel"
+        mod.get_kernel(s1_kname).launch(
             (256,),
             (256,),
             (
@@ -861,6 +992,7 @@ def run_verification(
     inspection_json: str = DEFAULT_INSPECTION_JSON,
     c2f_path: str = DEFAULT_C2F_PATH,
     n_queries: int = 200,
+    stage1_per_block: int = 2,
 ) -> None:
     dev = torch.device("cuda")
     meta = _find_output_weight_meta(inspection_json)
@@ -876,7 +1008,7 @@ def run_verification(
     W_lm_gpu = torch.from_numpy(raw_np.copy()).to(dev)
     del raw_np
 
-    c2f = C2FLMHeadQwen4.from_file(c2f_path, device="cuda")
+    c2f = C2FLMHeadQwen4.from_file(c2f_path, device="cuda", stage1_per_block=stage1_per_block)
 
     # Build 200 realistic hidden states:
     # - 100 peaked/skewed decode hidden states (aligned with real output.weight manifold + noise,
@@ -967,6 +1099,7 @@ def main() -> None:
     parser.add_argument("--save-path", default=None)
     parser.add_argument("--rank", type=int, default=64)
     parser.add_argument("--hot-k", type=int, default=512)
+    parser.add_argument("--stage1-per-block", type=int, default=2, choices=[2, 4])
     args = parser.parse_args()
 
     if args.save_path is None:
@@ -989,6 +1122,7 @@ def main() -> None:
             shard1_path=args.shard1,
             inspection_json=args.inspection,
             c2f_path=args.save_path,
+            stage1_per_block=args.stage1_per_block,
         )
 
 
