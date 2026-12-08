@@ -765,6 +765,735 @@ extern "C" __global__ void moe_weighted_reduce_kernel(
     }
     out[d] = f32_to_bf16(acc);
 }
+
+// ============================================================================
+// 6. Wave 4 + Wave 5: d_pos Zero-Split CUDAGraph + 2-Level __dp4a Indexer
+//    + Native Group-32 INT4 Paged KV Cache (64K & 128K Context!)
+// ============================================================================
+
+__device__ __forceinline__ int dp4a_s32(int a, int b, int c) {
+    int out;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+
+__device__ __forceinline__ float fp16_bits_to_f32(unsigned short h) {
+    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
+    unsigned int exp  = (h >> 10) & 0x1Fu;
+    unsigned int mant = h & 0x03FFu;
+    unsigned int bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ unsigned short f32_to_fp16_bits(float f) {
+    unsigned int x = __float_as_uint(f);
+    unsigned int sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+    unsigned int mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (unsigned short)sign;
+        mant |= 0x00800000u;
+        int shift = 14 - exp;
+        unsigned int sub = (mant + (1u << (shift - 1))) >> shift;
+        return (unsigned short)(sign | sub);
+    }
+    if (exp >= 31) {
+        return (unsigned short)(sign | 0x7BFFu);
+    }
+    unsigned int rounded = mant + 0x00001000u;
+    if (rounded & 0x00800000u) {
+        rounded = 0u;
+        exp += 1;
+        if (exp >= 31) return (unsigned short)(sign | 0x7BFFu);
+    }
+    return (unsigned short)(sign | ((unsigned int)exp << 10) | (rounded >> 13));
+}
+
+__device__ __forceinline__ float block_reduce_sum_128(float val, float* smem4) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    val = warp_reduce_sum(val);
+    if (lane == 0) smem4[warp] = val;
+    __syncthreads();
+    float tot = (tid < 4) ? smem4[tid] : 0.0f;
+    if (warp == 0) {
+        tot += __shfl_down_sync(0xffffffffu, tot, 2);
+        tot += __shfl_down_sync(0xffffffffu, tot, 1);
+        if (tid == 0) smem4[0] = tot;
+    }
+    __syncthreads();
+    return smem4[0];
+}
+
+__device__ __forceinline__ float block_reduce_max_128(float val, float* smem4) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    val = warp_reduce_max(val);
+    if (lane == 0) smem4[warp] = val;
+    __syncthreads();
+    float m = (tid < 4) ? smem4[tid] : -1e38f;
+    if (warp == 0) {
+        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, 2));
+        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, 1));
+        if (tid == 0) smem4[0] = m;
+    }
+    __syncthreads();
+    return smem4[0];
+}
+
+// 6a. 1-thread GPU position incrementer (100% CUDAGraph-safe!)
+extern "C" __global__ void advance_d_pos_kernel(int* __restrict__ d_pos) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d_pos[0] += 1;
+    }
+}
+
+// 6b. GPU-side kpool=4 INT8 + Level-1 kpool=16 Super-Block Pool Updater (Grid: (1,), Block: (128,))
+extern "C" __global__ void qsa_indexer_update_pool_dpos_kernel(
+    const float* __restrict__ k_raw,             // [128] FP32
+    float* __restrict__ idx_k_ring,              // [4, 128] FP32
+    const float* __restrict__ k_norm_w,          // [128] FP32
+    const float* __restrict__ rope_cos_table,    // [max_ctx, rope_dim/2] FP32
+    const float* __restrict__ rope_sin_table,    // [max_ctx, rope_dim/2] FP32
+    signed char* __restrict__ k_pool_int8,       // [max_blocks, 128] INT8
+    float* __restrict__ k_pool_scale,            // [max_blocks] FP32
+    signed char* __restrict__ k_super_int8,      // [max_super, 128] INT8
+    float* __restrict__ k_super_scale,           // [max_super] FP32
+    const int* __restrict__ d_pos,               // [1] INT32
+    int rope_dim,
+    float eps
+) {
+    int d = threadIdx.x; // 0..127
+    int pos = d_pos[0];
+    int slot = pos & 3;
+    idx_k_ring[slot * 128 + d] = k_raw[d];
+    __syncthreads();
+
+    if (slot != 3) return;
+
+    __shared__ float smem4[4];
+    __shared__ float smem_vec[128];
+
+    // Mean over 4 ring slots -> RMSNorm -> Partial RoPE at block_start_pos = pos - 3
+    float km = 0.25f * (
+        idx_k_ring[0 * 128 + d] + idx_k_ring[1 * 128 + d] +
+        idx_k_ring[2 * 128 + d] + idx_k_ring[3 * 128 + d]
+    );
+    float sq = block_reduce_sum_128(km * km, smem4);
+    float inv_rms = rsqrtf(sq / 128.0f + eps);
+    smem_vec[d] = km * inv_rms * k_norm_w[d];
+    __syncthreads();
+
+    int blk_start = pos - 3;
+    int half_r = rope_dim >> 1;
+    const float* cos_p = rope_cos_table + (long long)blk_start * half_r;
+    const float* sin_p = rope_sin_table + (long long)blk_start * half_r;
+    float k_rot = smem_vec[d];
+    if (d < rope_dim) {
+        if (d < half_r) {
+            k_rot = smem_vec[d] * cos_p[d] - smem_vec[d + half_r] * sin_p[d];
+        } else {
+            int j = d - half_r;
+            k_rot = smem_vec[j] * sin_p[j] + smem_vec[d] * cos_p[j];
+        }
+    }
+
+    // Symmetric INT8 quantize -> k_pool_int8[blk]
+    float amax = block_reduce_max_128(fabsf(k_rot), smem4);
+    float sc = fmaxf(amax / 127.0f, 1e-8f);
+    int q = __float2int_rn(k_rot / sc);
+    q = max(-127, min(127, q));
+    int blk = pos >> 2;
+    k_pool_int8[(long long)blk * 128 + d] = (signed char)q;
+    if (d == 0) k_pool_scale[blk] = sc;
+    __syncthreads();
+
+    // Every 4th pool block (kpool=16 super-block): mean of 4 k_pool blocks -> k_super_int8[sblk]
+    if ((blk & 3) != 3) return;
+    int sblk = blk >> 2;
+    int b0 = sblk << 2;
+    float s_val = 0.25f * (
+        (float)k_pool_int8[(long long)(b0 + 0) * 128 + d] * k_pool_scale[b0 + 0] +
+        (float)k_pool_int8[(long long)(b0 + 1) * 128 + d] * k_pool_scale[b0 + 1] +
+        (float)k_pool_int8[(long long)(b0 + 2) * 128 + d] * k_pool_scale[b0 + 2] +
+        (float)k_pool_int8[(long long)(b0 + 3) * 128 + d] * k_pool_scale[b0 + 3]
+    );
+    float s_amax = block_reduce_max_128(fabsf(s_val), smem4);
+    float s_sc = fmaxf(s_amax / 127.0f, 1e-8f);
+    int sq_i = __float2int_rn(s_val / s_sc);
+    sq_i = max(-127, min(127, sq_i));
+    k_super_int8[(long long)sblk * 128 + d] = (signed char)sq_i;
+    if (d == 0) k_super_scale[sblk] = s_sc;
+}
+
+// 6c. Quantize q_idx [4, 128] FP32 (with optional fused RMSNorm + partial RoPE) -> INT8 for __dp4a
+// Grid: (4,), Block: (128,)
+extern "C" __global__ void qsa_idx_prep_q_int8_dpos_kernel(
+    const float* __restrict__ q_idx,             // [4, 128] FP32
+    const float* __restrict__ q_norm_w,          // [128] FP32 (optional, nullptr if already normed)
+    const float* __restrict__ rope_cos_table,    // [max_ctx, rope_dim/2] FP32 (optional)
+    const float* __restrict__ rope_sin_table,    // [max_ctx, rope_dim/2] FP32 (optional)
+    const int* __restrict__ d_pos,               // [1] INT32
+    signed char* __restrict__ q_int8_out,        // [4, 128] INT8
+    float* __restrict__ q_scale_out,             // [4] FP32
+    int do_norm_rope,
+    int rope_dim,
+    float eps
+) {
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+    __shared__ float smem4[4];
+    __shared__ float smem_vec[128];
+
+    float v = q_idx[h * 128 + d];
+    if (do_norm_rope) {
+        float sq = block_reduce_sum_128(v * v, smem4);
+        float inv_rms = rsqrtf(sq / 128.0f + eps);
+        smem_vec[d] = v * inv_rms * q_norm_w[d];
+        __syncthreads();
+        int pos = d_pos[0];
+        int half_r = rope_dim >> 1;
+        const float* cos_p = rope_cos_table + (long long)pos * half_r;
+        const float* sin_p = rope_sin_table + (long long)pos * half_r;
+        v = smem_vec[d];
+        if (d < rope_dim) {
+            if (d < half_r) {
+                v = smem_vec[d] * cos_p[d] - smem_vec[d + half_r] * sin_p[d];
+            } else {
+                int j = d - half_r;
+                v = smem_vec[j] * sin_p[j] + smem_vec[d] * cos_p[j];
+            }
+        }
+    }
+    float amax = block_reduce_max_128(fabsf(v), smem4);
+    float sc = fmaxf(amax / 127.0f, 1e-8f);
+    int q = __float2int_rn(v / sc);
+    q = max(-127, min(127, q));
+    q_int8_out[h * 128 + d] = (signed char)q;
+    if (d == 0) q_scale_out[h] = sc;
+}
+
+__device__ __forceinline__ float dp4a_mqa_score_warp(
+    const int* __restrict__ q_i32_smem,          // [4, 32] int32 (4 heads x 128 int8)
+    const float* __restrict__ q_sc_smem,         // [4] FP32
+    const signed char* __restrict__ k_row,       // [128] INT8
+    float k_sc,
+    int lane
+) {
+    int k4 = __ldg(reinterpret_cast<const int*>(k_row) + lane);
+    float tot = 0.0f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        int acc = dp4a_s32(q_i32_smem[h * 32 + lane], k4, 0);
+        // Warp-reduce integer dot product
+        acc += __shfl_down_sync(0xffffffffu, acc, 16);
+        acc += __shfl_down_sync(0xffffffffu, acc, 8);
+        acc += __shfl_down_sync(0xffffffffu, acc, 4);
+        acc += __shfl_down_sync(0xffffffffu, acc, 2);
+        acc += __shfl_down_sync(0xffffffffu, acc, 1);
+        if (lane == 0) {
+            float dot = (float)acc * q_sc_smem[h] * k_sc;
+            tot += fmaxf(dot, 0.0f);
+        }
+    }
+    return tot * 0.08838834764831845f; // 1 / sqrt(128)
+}
+
+// 6d. 2-Level Hierarchical __dp4a MQA Indexer — Stage 1 (Grid: (256,), Block: (128,))
+// - If seq_len <= 2048: fills sel_tokens_out[0..seq_len-1] = 0..seq_len-1, d_n_sel_out[0] = seq_len.
+// - If 2048 < seq_len and n_blocks <= 4096 (<= 16K): single-pass stride-256 __dp4a scan over
+//   k_pool_int8 -> Top-2 per block (512 blocks = 2048 tokens) + tail directly to sel_tokens_out!
+// - If n_blocks > 4096 (32K, 64K, 128K!): stride-256 __dp4a scan over k_super_int8 ->
+//   Top-4 per block (1024 super-blocks = 4096 pool blocks) written to top_super_out[1024]!
+extern "C" __global__ void qsa_idx_hier_stage1_kernel(
+    const signed char* __restrict__ q_int8,      // [4, 128] INT8
+    const float* __restrict__ q_scale,           // [4] FP32
+    const signed char* __restrict__ k_pool_int8, // [max_blocks, 128] INT8
+    const float* __restrict__ k_pool_scale,      // [max_blocks] FP32
+    const signed char* __restrict__ k_super_int8,// [max_super, 128] INT8
+    const float* __restrict__ k_super_scale,     // [max_super] FP32
+    const int* __restrict__ d_pos,               // [1] INT32
+    int* __restrict__ top_super_out,             // [1024] INT32
+    int* __restrict__ sel_tokens_out,            // [2064] INT32
+    int* __restrict__ d_n_sel_out                // [1] INT32
+) {
+    int blk = blockIdx.x;  // 0..255
+    int tid = threadIdx.x; // 0..127
+    int warp = tid >> 5;   // 0..3
+    int lane = tid & 31;   // 0..31
+
+    int pos = d_pos[0];
+    int seq_len = pos + 1;
+
+    // Fast dense path when seq_len <= 2048
+    if (seq_len <= 2048) {
+        int gtid = blk * blockDim.x + tid;
+        if (gtid < seq_len) sel_tokens_out[gtid] = gtid;
+        if (blk == 0 && tid == 0) d_n_sel_out[0] = seq_len;
+        return;
+    }
+
+    __shared__ int smem_q[128];     // [4, 32] int32
+    __shared__ float smem_qsc[4];
+    smem_q[tid] = reinterpret_cast<const int*>(q_int8)[tid];
+    if (tid < 4) smem_qsc[tid] = q_scale[tid];
+    __syncthreads();
+
+    int n_blocks = seq_len >> 2; // kpool = 4
+    __shared__ float smem_scores[64];
+    __shared__ int smem_ids[64];
+    __shared__ int smem_cnt;
+    if (tid == 0) smem_cnt = 0;
+    __syncthreads();
+
+    if (n_blocks <= 4096) {
+        // Single-pass stride-256 __dp4a scan over k_pool_int8 (<= 16 blocks per CTA!)
+        for (int b = blk + warp * 256; b < n_blocks; b += 256 * 4) {
+            float sc = dp4a_mqa_score_warp(smem_q, smem_qsc, k_pool_int8 + (long long)b * 128, k_pool_scale[b], lane);
+            if (lane == 0) {
+                int slot = atomicAdd(&smem_cnt, 1);
+                if (slot < 64) {
+                    smem_scores[slot] = sc;
+                    smem_ids[slot] = b;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int cnt = min(smem_cnt, 64);
+            // Pick Top-2 blocks -> 8 tokens
+            float v1 = -1e38f, v2 = -1e38f;
+            int id1 = 0, id2 = 0;
+            for (int i = 0; i < cnt; ++i) {
+                float v = smem_scores[i];
+                int id = smem_ids[i];
+                if (v > v1) { v2 = v1; id2 = id1; v1 = v; id1 = id; }
+                else if (v > v2) { v2 = v; id2 = id; }
+            }
+            int out_base = blk * 8;
+            sel_tokens_out[out_base + 0] = id1 * 4 + 0;
+            sel_tokens_out[out_base + 1] = id1 * 4 + 1;
+            sel_tokens_out[out_base + 2] = id1 * 4 + 2;
+            sel_tokens_out[out_base + 3] = id1 * 4 + 3;
+            sel_tokens_out[out_base + 4] = id2 * 4 + 0;
+            sel_tokens_out[out_base + 5] = id2 * 4 + 1;
+            sel_tokens_out[out_base + 6] = id2 * 4 + 2;
+            sel_tokens_out[out_base + 7] = id2 * 4 + 3;
+            if (blk == 0) {
+                int tail_start = n_blocks * 4;
+                int tail = seq_len - tail_start;
+                for (int t = 0; t < tail; ++t) {
+                    sel_tokens_out[2048 + t] = tail_start + t;
+                }
+                d_n_sel_out[0] = 2048 + tail;
+            }
+        }
+        return;
+    }
+
+    // 2-Level Hierarchical Path (ctx > 16K: 32K, 64K, 128K!)
+    // Stage 1: stride-256 __dp4a scan over k_super_int8 (<= 32 super-blocks per CTA at 128K!)
+    int n_super = n_blocks >> 2; // kpool = 16
+    for (int s = blk + warp * 256; s < n_super; s += 256 * 4) {
+        float sc = dp4a_mqa_score_warp(smem_q, smem_qsc, k_super_int8 + (long long)s * 128, k_super_scale[s], lane);
+        if (lane == 0) {
+            int slot = atomicAdd(&smem_cnt, 1);
+            if (slot < 64) {
+                smem_scores[slot] = sc;
+                smem_ids[slot] = s;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cnt = min(smem_cnt, 64);
+        // Pick Top-4 super-blocks for this CTA (256 * 4 = 1024 super-blocks = 4096 kpool=4 blocks!)
+        for (int pick = 0; pick < 4; ++pick) {
+            float bv = -1e38f;
+            int bi = 0;
+            for (int i = 0; i < cnt; ++i) {
+                if (smem_scores[i] > bv) { bv = smem_scores[i]; bi = i; }
+            }
+            top_super_out[blk * 4 + pick] = (cnt > 0) ? smem_ids[bi] : 0;
+            if (cnt > 0) smem_scores[bi] = -2e38f;
+        }
+    }
+}
+
+// 6e. 2-Level Hierarchical __dp4a MQA Indexer — Stage 2 (Grid: (256,), Block: (128,))
+// Only executes when n_blocks > 4096 (32K, 64K, 128K): scores the 4*4 = 16 kpool=4 blocks
+// inside each CTA's 4 top super-blocks -> picks Top-2 (512 blocks = 2048 tokens) + tail!
+extern "C" __global__ void qsa_idx_hier_stage2_kernel(
+    const signed char* __restrict__ q_int8,      // [4, 128] INT8
+    const float* __restrict__ q_scale,           // [4] FP32
+    const signed char* __restrict__ k_pool_int8, // [max_blocks, 128] INT8
+    const float* __restrict__ k_pool_scale,      // [max_blocks] FP32
+    const int* __restrict__ d_pos,               // [1] INT32
+    const int* __restrict__ top_super_in,        // [1024] INT32
+    int* __restrict__ sel_tokens_out,            // [2064] INT32
+    int* __restrict__ d_n_sel_out                // [1] INT32
+) {
+    int pos = d_pos[0];
+    int seq_len = pos + 1;
+    int n_blocks = seq_len >> 2;
+    if (n_blocks <= 4096) return;
+
+    int blk = blockIdx.x;  // 0..255
+    int tid = threadIdx.x; // 0..127
+    int warp = tid >> 5;   // 0..3 -> 1 super-block per warp!
+    int lane = tid & 31;
+
+    __shared__ int smem_q[128];
+    __shared__ float smem_qsc[4];
+    smem_q[tid] = reinterpret_cast<const int*>(q_int8)[tid];
+    if (tid < 4) smem_qsc[tid] = q_scale[tid];
+    __syncthreads();
+
+    __shared__ float smem_scores[16];
+    __shared__ int smem_ids[16];
+
+    int s_id = top_super_in[blk * 4 + warp];
+    int b0 = s_id * 4;
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        int b = b0 + sub;
+        float sc = dp4a_mqa_score_warp(smem_q, smem_qsc, k_pool_int8 + (long long)b * 128, k_pool_scale[b], lane);
+        if (lane == 0) {
+            smem_scores[warp * 4 + sub] = sc;
+            smem_ids[warp * 4 + sub] = b;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float v1 = -1e38f, v2 = -1e38f;
+        int id1 = 0, id2 = 0;
+        for (int i = 0; i < 16; ++i) {
+            float v = smem_scores[i];
+            int id = smem_ids[i];
+            if (v > v1) { v2 = v1; id2 = id1; v1 = v; id1 = id; }
+            else if (v > v2) { v2 = v; id2 = id; }
+        }
+        int out_base = blk * 8;
+        sel_tokens_out[out_base + 0] = id1 * 4 + 0;
+        sel_tokens_out[out_base + 1] = id1 * 4 + 1;
+        sel_tokens_out[out_base + 2] = id1 * 4 + 2;
+        sel_tokens_out[out_base + 3] = id1 * 4 + 3;
+        sel_tokens_out[out_base + 4] = id2 * 4 + 0;
+        sel_tokens_out[out_base + 5] = id2 * 4 + 1;
+        sel_tokens_out[out_base + 6] = id2 * 4 + 2;
+        sel_tokens_out[out_base + 7] = id2 * 4 + 3;
+        if (blk == 0) {
+            int tail_start = (n_blocks >> 2) * 16;
+            int tail = seq_len - tail_start;
+            for (int t = 0; t < tail; ++t) {
+                sel_tokens_out[2048 + t] = tail_start + t;
+            }
+            d_n_sel_out[0] = 2048 + tail;
+        }
+    }
+}
+
+// 6f. d_pos QSA Prep + Native Group-32 Symmetric INT4 KV Quantize & Store
+// Grid: (n_head_q + n_head_kv,), Block: (256,) -> 8 warps = 8 Group-32 groups!
+extern "C" __global__ void qsa_prep_kv_int4_dpos_kernel(
+    const unsigned short* __restrict__ q_in,     // [n_head_q, 256] BF16
+    const unsigned short* __restrict__ k_in,     // [n_head_kv, 256] BF16
+    const unsigned short* __restrict__ v_in,     // [n_head_kv, 256] BF16
+    const float* __restrict__ q_norm_w,          // [256] FP32
+    const float* __restrict__ k_norm_w,          // [256] FP32
+    const float* __restrict__ rope_cos_table,    // [max_ctx, rope_dim/2] FP32
+    const float* __restrict__ rope_sin_table,    // [max_ctx, rope_dim/2] FP32
+    const int* __restrict__ d_pos,               // [1] INT32
+    float* __restrict__ q_out,                   // [n_head_q, 256] FP32
+    unsigned char* __restrict__ k_int4,          // [max_seq, n_head_kv, 128] UINT8
+    unsigned char* __restrict__ v_int4,          // [max_seq, n_head_kv, 128] UINT8
+    unsigned short* __restrict__ k_scale_f16,    // [max_seq, n_head_kv, 8] FP16
+    unsigned short* __restrict__ v_scale_f16,    // [max_seq, n_head_kv, 8] FP16
+    int n_head_q,
+    int n_head_kv,
+    int rope_dim,
+    float eps
+) {
+    int blk = blockIdx.x;
+    int d = threadIdx.x; // 0..255
+    int lane = d & 31;
+    int warp = d >> 5;   // Group-32 index 0..7!
+    int pos = d_pos[0];
+    int half_r = rope_dim >> 1;
+    const float* cos_pos = rope_cos_table + (long long)pos * half_r;
+    const float* sin_pos = rope_sin_table + (long long)pos * half_r;
+
+    __shared__ float smem[8];
+    __shared__ float smem_vec[256];
+
+    if (blk < n_head_q) {
+        float x = bf16_to_f32(q_in[blk * 256 + d]);
+        float tot_sq = block_reduce_sum_256(x * x, smem);
+        float inv_rms = rsqrtf(tot_sq / 256.0f + eps);
+        smem_vec[d] = x * inv_rms * q_norm_w[d];
+        __syncthreads();
+
+        float out_v = smem_vec[d];
+        if (d < rope_dim) {
+            if (d < half_r) {
+                out_v = smem_vec[d] * cos_pos[d] - smem_vec[d + half_r] * sin_pos[d];
+            } else {
+                int j = d - half_r;
+                out_v = smem_vec[j] * sin_pos[j] + smem_vec[d] * cos_pos[j];
+            }
+        }
+        q_out[blk * 256 + d] = out_v;
+    } else {
+        int kh = blk - n_head_q;
+        float xk = bf16_to_f32(k_in[kh * 256 + d]);
+        float tot_sq = block_reduce_sum_256(xk * xk, smem);
+        float inv_rms = rsqrtf(tot_sq / 256.0f + eps);
+        smem_vec[d] = xk * inv_rms * k_norm_w[d];
+        __syncthreads();
+
+        float k_rot = smem_vec[d];
+        if (d < rope_dim) {
+            if (d < half_r) {
+                k_rot = smem_vec[d] * cos_pos[d] - smem_vec[d + half_r] * sin_pos[d];
+            } else {
+                int j = d - half_r;
+                k_rot = smem_vec[j] * sin_pos[j] + smem_vec[d] * cos_pos[j];
+            }
+        }
+
+        // Warp-level Group-32 Symmetric INT4 K Quantize ([-7..+7] stored +8 in [1..15])
+        float k_amax = warp_reduce_max(fabsf(k_rot));
+        k_amax = __shfl_sync(0xffffffffu, k_amax, 0);
+        float ks = fmaxf(k_amax / 7.0f, 1e-8f);
+        int kq = __float2int_rn(k_rot / ks);
+        kq = max(-7, min(7, kq)) + 8;
+        int kq_odd = __shfl_down_sync(0xffffffffu, kq, 1);
+
+        long long kv_slot = (long long)pos * n_head_kv + kh;
+        if ((lane & 1) == 0) {
+            k_int4[kv_slot * 128 + (d >> 1)] = (unsigned char)((kq & 0xFu) | ((kq_odd & 0xFu) << 4));
+        }
+        if (lane == 0) {
+            k_scale_f16[kv_slot * 8 + warp] = f32_to_fp16_bits(ks);
+        }
+
+        // Warp-level Group-32 Symmetric INT4 V Quantize
+        float xv = bf16_to_f32(v_in[kh * 256 + d]);
+        float v_amax = warp_reduce_max(fabsf(xv));
+        v_amax = __shfl_sync(0xffffffffu, v_amax, 0);
+        float vs = fmaxf(v_amax / 7.0f, 1e-8f);
+        int vq = __float2int_rn(xv / vs);
+        vq = max(-7, min(7, vq)) + 8;
+        int vq_odd = __shfl_down_sync(0xffffffffu, vq, 1);
+        if ((lane & 1) == 0) {
+            v_int4[kv_slot * 128 + (d >> 1)] = (unsigned char)((vq & 0xFu) | ((vq_odd & 0xFu) << 4));
+        }
+        if (lane == 0) {
+            v_scale_f16[kv_slot * 8 + warp] = f32_to_fp16_bits(vs);
+        }
+    }
+}
+
+// 6g. Split-KV Sparse Group-32 INT4 GQA Flash-Decoding reading d_n_sel on GPU!
+// Grid: (n_head_q=16, n_splits=4), Block: (256,)
+extern "C" __global__ void qsa_sparse_attn_split_int4_dpos_kernel(
+    const float* __restrict__ q_in,              // [n_head_q, 256] FP32
+    const unsigned char* __restrict__ k_int4,    // [max_seq, n_head_kv, 128] UINT8
+    const unsigned char* __restrict__ v_int4,    // [max_seq, n_head_kv, 128] UINT8
+    const unsigned short* __restrict__ k_sc_f16, // [max_seq, n_head_kv, 8] FP16
+    const unsigned short* __restrict__ v_sc_f16, // [max_seq, n_head_kv, 8] FP16
+    const int* __restrict__ sel_tokens,          // [>= n_sel] INT32
+    const int* __restrict__ d_n_sel,             // [1] INT32
+    float* __restrict__ partial_out,             // [n_head_q, n_splits, 256] FP32
+    float* __restrict__ partial_m,               // [n_head_q, n_splits] FP32
+    float* __restrict__ partial_l,               // [n_head_q, n_splits] FP32
+    int n_head_q,
+    int n_head_kv,
+    int n_splits,
+    float kq_scale
+) {
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    int d = threadIdx.x; // 0..255
+    int grp = d >> 5;    // Group-32 index 0..7
+    int byte_i = d >> 1; // Byte index 0..127
+    int nib_sh = (d & 1) << 2; // 0 or 4
+    int kv_h = h / (n_head_q / n_head_kv);
+
+    int n_sel = d_n_sel[0];
+    int chunk = (n_sel + n_splits - 1) / n_splits;
+    int t_start = sp * chunk;
+    int t_end = min(t_start + chunk, n_sel);
+
+    float qd = q_in[h * 256 + d] * kq_scale;
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc = 0.0f;
+
+    __shared__ float smem[8];
+
+    for (int idx = t_start; idx < t_end; ++idx) {
+        int tok = sel_tokens[idx];
+        long long kv_slot = (long long)tok * n_head_kv + kv_h;
+        unsigned char kb = __ldg(k_int4 + kv_slot * 128 + byte_i);
+        float ks = fp16_bits_to_f32(__ldg(k_sc_f16 + kv_slot * 8 + grp));
+        float kd = (float)((int)((kb >> nib_sh) & 0xFu) - 8) * ks;
+
+        float score = block_reduce_sum_256(qd * kd, smem);
+
+        float m_new = fmaxf(m_i, score);
+        float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        float p = expf(score - m_new);
+
+        unsigned char vb = __ldg(v_int4 + kv_slot * 128 + byte_i);
+        float vs = fp16_bits_to_f32(__ldg(v_sc_f16 + kv_slot * 8 + grp));
+        float vd = (float)((int)((vb >> nib_sh) & 0xFu) - 8) * vs;
+
+        acc = acc * alpha + p * vd;
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+
+    long long p_base = (long long)h * n_splits + sp;
+    partial_out[p_base * 256 + d] = acc;
+    if (d == 0) {
+        partial_m[p_base] = m_i;
+        partial_l[p_base] = l_i;
+    }
+}
+
+// 6h. d_pos INT8 QSA Prep & Split-KV (zero-split CUDAGraph variant for existing INT8 KV cache)
+extern "C" __global__ void qsa_prep_kv_int8_dpos_kernel(
+    const unsigned short* __restrict__ q_in,
+    const unsigned short* __restrict__ k_in,
+    const unsigned short* __restrict__ v_in,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ rope_cos_table,
+    const float* __restrict__ rope_sin_table,
+    const int* __restrict__ d_pos,
+    float* __restrict__ q_out,
+    signed char* __restrict__ k_int8,
+    signed char* __restrict__ v_int8,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    int n_head_q,
+    int n_head_kv,
+    int rope_dim,
+    float eps
+) {
+    int blk = blockIdx.x;
+    int d = threadIdx.x;
+    int pos = d_pos[0];
+    int half_r = rope_dim >> 1;
+    const float* cos_pos = rope_cos_table + (long long)pos * half_r;
+    const float* sin_pos = rope_sin_table + (long long)pos * half_r;
+    __shared__ float smem[8];
+    __shared__ float smem_vec[256];
+
+    if (blk < n_head_q) {
+        float x = bf16_to_f32(q_in[blk * 256 + d]);
+        float inv_rms = rsqrtf(block_reduce_sum_256(x * x, smem) / 256.0f + eps);
+        smem_vec[d] = x * inv_rms * q_norm_w[d];
+        __syncthreads();
+        float out_v = smem_vec[d];
+        if (d < rope_dim) {
+            if (d < half_r) out_v = smem_vec[d] * cos_pos[d] - smem_vec[d + half_r] * sin_pos[d];
+            else { int j = d - half_r; out_v = smem_vec[j] * sin_pos[j] + smem_vec[d] * cos_pos[j]; }
+        }
+        q_out[blk * 256 + d] = out_v;
+    } else {
+        int kh = blk - n_head_q;
+        float xk = bf16_to_f32(k_in[kh * 256 + d]);
+        float inv_rms = rsqrtf(block_reduce_sum_256(xk * xk, smem) / 256.0f + eps);
+        smem_vec[d] = xk * inv_rms * k_norm_w[d];
+        __syncthreads();
+        float k_rot = smem_vec[d];
+        if (d < rope_dim) {
+            if (d < half_r) k_rot = smem_vec[d] * cos_pos[d] - smem_vec[d + half_r] * sin_pos[d];
+            else { int j = d - half_r; k_rot = smem_vec[j] * sin_pos[j] + smem_vec[d] * cos_pos[j]; }
+        }
+        float ks = fmaxf(block_reduce_max_256(fabsf(k_rot), smem) / 127.0f, 1e-8f);
+        long long kv_base = ((long long)pos * n_head_kv + kh) * 256;
+        k_int8[kv_base + d] = (signed char)max(-127, min(127, __float2int_rn(k_rot / ks)));
+        if (d == 0) k_scale[(long long)pos * n_head_kv + kh] = ks;
+
+        float xv = bf16_to_f32(v_in[kh * 256 + d]);
+        float vs = fmaxf(block_reduce_max_256(fabsf(xv), smem) / 127.0f, 1e-8f);
+        v_int8[kv_base + d] = (signed char)max(-127, min(127, __float2int_rn(xv / vs)));
+        if (d == 0) v_scale[(long long)pos * n_head_kv + kh] = vs;
+    }
+}
+
+extern "C" __global__ void qsa_sparse_attn_split_int8_dpos_kernel(
+    const float* __restrict__ q_in,
+    const signed char* __restrict__ k_int8,
+    const signed char* __restrict__ v_int8,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ sel_tokens,
+    const int* __restrict__ d_n_sel,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int n_head_q,
+    int n_head_kv,
+    int n_splits,
+    float kq_scale
+) {
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    int d = threadIdx.x;
+    int kv_h = h / (n_head_q / n_head_kv);
+    int n_sel = d_n_sel[0];
+    int chunk = (n_sel + n_splits - 1) / n_splits;
+    int t_start = sp * chunk;
+    int t_end = min(t_start + chunk, n_sel);
+
+    float qd = q_in[h * 256 + d] * kq_scale;
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc = 0.0f;
+    __shared__ float smem[8];
+
+    for (int idx = t_start; idx < t_end; ++idx) {
+        int tok = sel_tokens[idx];
+        long long kv_slot = (long long)tok * n_head_kv + kv_h;
+        long long kv_off = kv_slot * 256 + d;
+        float kd = (float)k_int8[kv_off] * k_scale[kv_slot];
+        float score = block_reduce_sum_256(qd * kd, smem);
+        float m_new = fmaxf(m_i, score);
+        float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        float p = expf(score - m_new);
+        float vd = (float)v_int8[kv_off] * v_scale[kv_slot];
+        acc = acc * alpha + p * vd;
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+    long long p_base = (long long)h * n_splits + sp;
+    partial_out[p_base * 256 + d] = acc;
+    if (d == 0) {
+        partial_m[p_base] = m_i;
+        partial_l[p_base] = l_i;
+    }
+}
 """
 
 _MOD_CACHE: Optional[CudaModule] = None
@@ -1275,6 +2004,318 @@ def moe_weighted_reduce(
     return out
 
 
+# =============================================================================
+# 6. Wave 4 + Wave 5: d_pos Zero-Split CUDAGraph + 2-Level __dp4a Indexer + INT4 KV
+# =============================================================================
+
+
+def advance_d_pos(d_pos: torch.Tensor) -> torch.Tensor:
+    """Increment GPU scalar `d_pos[0] += 1` inside a CUDAGraph (1-thread kernel)."""
+    _get_module().get_kernel("advance_d_pos_kernel").launch((1,), (1,), (d_pos,))
+    return d_pos
+
+
+def qsa_indexer_update_pool_dpos(
+    k_raw: torch.Tensor,
+    idx_k_ring: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    rope_cos_table: torch.Tensor,
+    rope_sin_table: torch.Tensor,
+    k_pool_int8: torch.Tensor,
+    k_pool_scale: torch.Tensor,
+    k_super_int8: torch.Tensor,
+    k_super_scale: torch.Tensor,
+    d_pos: torch.Tensor,
+    rope_dim: int = 64,
+    eps: float = 1e-6,
+) -> None:
+    """GPU-side `kpool=4` INT8 + Level-1 `kpool=16` super-block updater (100% CUDAGraph-safe)."""
+    _get_module().get_kernel("qsa_indexer_update_pool_dpos_kernel").launch(
+        (1,),
+        (128,),
+        (
+            k_raw,
+            idx_k_ring,
+            k_norm_w,
+            rope_cos_table,
+            rope_sin_table,
+            k_pool_int8,
+            k_pool_scale,
+            k_super_int8,
+            k_super_scale,
+            d_pos,
+            rope_dim,
+            float(eps),
+        ),
+    )
+
+
+def qsa_mqa_indexer_select_dpos(
+    q_idx: torch.Tensor,
+    k_pool_int8: torch.Tensor,
+    k_pool_scale: torch.Tensor,
+    k_super_int8: torch.Tensor,
+    k_super_scale: torch.Tensor,
+    d_pos: torch.Tensor,
+    sel_tokens_out: torch.Tensor,
+    d_n_sel_out: torch.Tensor,
+    q_norm_w: Optional[torch.Tensor] = None,
+    rope_cos_table: Optional[torch.Tensor] = None,
+    rope_sin_table: Optional[torch.Tensor] = None,
+    rope_dim: int = 64,
+    eps: float = 1e-6,
+    q_int8_buf: Optional[torch.Tensor] = None,
+    q_scale_buf: Optional[torch.Tensor] = None,
+    top_super_buf: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """2-Level Hierarchical `__dp4a` MQA Indexer (100% ON GPU, 100% CUDAGraph-safe up to 128K!).
+
+    Writes selected token IDs into `sel_tokens_out[:2064]` and count into `d_n_sel_out[0]`.
+    """
+    dev = q_idx.device
+    if q_int8_buf is None:
+        q_int8_buf = torch.empty((4, 128), device=dev, dtype=torch.int8)
+    if q_scale_buf is None:
+        q_scale_buf = torch.empty((4,), device=dev, dtype=torch.float32)
+    if top_super_buf is None:
+        top_super_buf = torch.empty((1024,), device=dev, dtype=torch.int32)
+
+    do_norm_rope = 1 if (q_norm_w is not None and rope_cos_table is not None and rope_sin_table is not None) else 0
+    qn = q_norm_w if do_norm_rope else q_idx
+    rc = rope_cos_table if do_norm_rope else q_idx
+    rs = rope_sin_table if do_norm_rope else q_idx
+
+    mod = _get_module()
+    mod.get_kernel("qsa_idx_prep_q_int8_dpos_kernel").launch(
+        (4,),
+        (128,),
+        (q_idx, qn, rc, rs, d_pos, q_int8_buf, q_scale_buf, do_norm_rope, rope_dim, float(eps)),
+    )
+    mod.get_kernel("qsa_idx_hier_stage1_kernel").launch(
+        (256,),
+        (128,),
+        (
+            q_int8_buf,
+            q_scale_buf,
+            k_pool_int8,
+            k_pool_scale,
+            k_super_int8,
+            k_super_scale,
+            d_pos,
+            top_super_buf,
+            sel_tokens_out,
+            d_n_sel_out,
+        ),
+    )
+    mod.get_kernel("qsa_idx_hier_stage2_kernel").launch(
+        (256,),
+        (128,),
+        (
+            q_int8_buf,
+            q_scale_buf,
+            k_pool_int8,
+            k_pool_scale,
+            d_pos,
+            top_super_buf,
+            sel_tokens_out,
+            d_n_sel_out,
+        ),
+    )
+    return sel_tokens_out, d_n_sel_out
+
+
+def qsa_decode_step_int4_dpos(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    gate: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    rope_cos_table: torch.Tensor,
+    rope_sin_table: torch.Tensor,
+    k_int4: torch.Tensor,
+    v_int4: torch.Tensor,
+    k_scale_f16: torch.Tensor,
+    v_scale_f16: torch.Tensor,
+    d_pos: torch.Tensor,
+    sel_tokens: torch.Tensor,
+    d_n_sel: torch.Tensor,
+    rope_dim: int = 64,
+    eps: float = 1e-6,
+    kq_scale: Optional[float] = None,
+    n_splits: int = 4,
+    q_rot_buf: Optional[torch.Tensor] = None,
+    partial_out: Optional[torch.Tensor] = None,
+    partial_m: Optional[torch.Tensor] = None,
+    partial_l: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-split `d_pos` QSA decode step with native Group-32 INT4 KV cache (64K=377MB, 128K=755MB)."""
+    dev = q_in.device
+    n_head_q, head_dim = q_in.shape
+    n_head_kv = k_in.shape[0]
+    if kq_scale is None:
+        kq_scale = 1.0 / math.sqrt(float(head_dim))
+
+    if q_rot_buf is None:
+        q_rot_buf = torch.empty((n_head_q, head_dim), device=dev, dtype=torch.float32)
+    if partial_out is None:
+        partial_out = torch.empty((n_head_q, n_splits, head_dim), device=dev, dtype=torch.float32)
+    if partial_m is None:
+        partial_m = torch.empty((n_head_q, n_splits), device=dev, dtype=torch.float32)
+    if partial_l is None:
+        partial_l = torch.empty((n_head_q, n_splits), device=dev, dtype=torch.float32)
+    if out is None:
+        out = torch.empty((n_head_q, head_dim), device=dev, dtype=torch.bfloat16)
+
+    mod = _get_module()
+    mod.get_kernel("qsa_prep_kv_int4_dpos_kernel").launch(
+        (n_head_q + n_head_kv,),
+        (256,),
+        (
+            q_in,
+            k_in,
+            v_in,
+            q_norm_w,
+            k_norm_w,
+            rope_cos_table,
+            rope_sin_table,
+            d_pos,
+            q_rot_buf,
+            k_int4,
+            v_int4,
+            k_scale_f16,
+            v_scale_f16,
+            n_head_q,
+            n_head_kv,
+            rope_dim,
+            float(eps),
+        ),
+    )
+    mod.get_kernel("qsa_sparse_attn_split_int4_dpos_kernel").launch(
+        (n_head_q, n_splits),
+        (256,),
+        (
+            q_rot_buf,
+            k_int4,
+            v_int4,
+            k_scale_f16,
+            v_scale_f16,
+            sel_tokens,
+            d_n_sel,
+            partial_out,
+            partial_m,
+            partial_l,
+            n_head_q,
+            n_head_kv,
+            n_splits,
+            float(kq_scale),
+        ),
+    )
+    mod.get_kernel("qsa_sparse_attn_combine_gate_kernel").launch(
+        (n_head_q,),
+        (256,),
+        (partial_out, partial_m, partial_l, gate, out, n_splits),
+    )
+    return out
+
+
+def qsa_decode_step_int8_dpos(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    gate: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    rope_cos_table: torch.Tensor,
+    rope_sin_table: torch.Tensor,
+    k_int8: torch.Tensor,
+    v_int8: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    d_pos: torch.Tensor,
+    sel_tokens: torch.Tensor,
+    d_n_sel: torch.Tensor,
+    rope_dim: int = 64,
+    eps: float = 1e-6,
+    kq_scale: Optional[float] = None,
+    n_splits: int = 4,
+    q_rot_buf: Optional[torch.Tensor] = None,
+    partial_out: Optional[torch.Tensor] = None,
+    partial_m: Optional[torch.Tensor] = None,
+    partial_l: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-split `d_pos` QSA decode step for existing INT8 KV cache (100% CUDAGraph-safe)."""
+    dev = q_in.device
+    n_head_q, head_dim = q_in.shape
+    n_head_kv = k_in.shape[0]
+    if kq_scale is None:
+        kq_scale = 1.0 / math.sqrt(float(head_dim))
+
+    if q_rot_buf is None:
+        q_rot_buf = torch.empty((n_head_q, head_dim), device=dev, dtype=torch.float32)
+    if partial_out is None:
+        partial_out = torch.empty((n_head_q, n_splits, head_dim), device=dev, dtype=torch.float32)
+    if partial_m is None:
+        partial_m = torch.empty((n_head_q, n_splits), device=dev, dtype=torch.float32)
+    if partial_l is None:
+        partial_l = torch.empty((n_head_q, n_splits), device=dev, dtype=torch.float32)
+    if out is None:
+        out = torch.empty((n_head_q, head_dim), device=dev, dtype=torch.bfloat16)
+
+    mod = _get_module()
+    mod.get_kernel("qsa_prep_kv_int8_dpos_kernel").launch(
+        (n_head_q + n_head_kv,),
+        (256,),
+        (
+            q_in,
+            k_in,
+            v_in,
+            q_norm_w,
+            k_norm_w,
+            rope_cos_table,
+            rope_sin_table,
+            d_pos,
+            q_rot_buf,
+            k_int8,
+            v_int8,
+            k_scale,
+            v_scale,
+            n_head_q,
+            n_head_kv,
+            rope_dim,
+            float(eps),
+        ),
+    )
+    mod.get_kernel("qsa_sparse_attn_split_int8_dpos_kernel").launch(
+        (n_head_q, n_splits),
+        (256,),
+        (
+            q_rot_buf,
+            k_int8,
+            v_int8,
+            k_scale,
+            v_scale,
+            sel_tokens,
+            d_n_sel,
+            partial_out,
+            partial_m,
+            partial_l,
+            n_head_q,
+            n_head_kv,
+            n_splits,
+            float(kq_scale),
+        ),
+    )
+    mod.get_kernel("qsa_sparse_attn_combine_gate_kernel").launch(
+        (n_head_q,),
+        (256,),
+        (partial_out, partial_m, partial_l, gate, out, n_splits),
+    )
+    return out
+
+
 __all__ = [
     "hc_rms_norm",
     "hc_mix_pre",
@@ -1287,4 +2328,9 @@ __all__ = [
     "moe_router_topk",
     "moe_swiglu_fuse",
     "moe_weighted_reduce",
+    "advance_d_pos",
+    "qsa_indexer_update_pool_dpos",
+    "qsa_mqa_indexer_select_dpos",
+    "qsa_decode_step_int4_dpos",
+    "qsa_decode_step_int8_dpos",
 ]

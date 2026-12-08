@@ -1,0 +1,121 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 6.75,
+  "max_ctx": 131072,
+  "kv_mode": "int4",
+  "use_dp4a": true,
+  "compress_hc_w4": true,
+  "load_time_s": 131.1,
+  "vram_allocated_gb": 9.514,
+  "vram_reserved_gb": 9.572,
+  "pinned_ram_gb": 3.96,
+  "ssd_engram_available": true,
+  "zipf_repack_global_knapsack": {
+    "elapsed_s": 7.858307100003003,
+    "total_swaps": 2124.0,
+    "projected_hit_rate": 0.9975276898734177
+  },
+  "zero_split_capture": {
+    "capture_time_s": 1.58,
+    "n_graphs": 2,
+    "vram_delta_mb": 16.3
+  },
+  "fidelity_verification": [
+    {
+      "label": "Prose",
+      "hidden_cos_vs_fp32_eager": 0.9674852,
+      "hidden_cos_vs_dp4a_eager": 1.0,
+      "graph_max_abs": 0.0,
+      "eager_fp32_top1": 2,
+      "wave45_top1": 2,
+      "top1_match_fp32": true,
+      "graph_exact_match": true
+    },
+    {
+      "label": "Code",
+      "hidden_cos_vs_fp32_eager": 0.9788762,
+      "hidden_cos_vs_dp4a_eager": 1.0,
+      "graph_max_abs": 0.0,
+      "eager_fp32_top1": 2,
+      "wave45_top1": 2,
+      "top1_match_fp32": true,
+      "graph_exact_match": true
+    }
+  ],
+  "generations": [
+    {
+      "prompt": "Explain how a hash table handles collisions:",
+      "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Since this is inevitable (due to the pigeonhole principle), hash tables use strategies to resolve it.\n\n---\n\n## ",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 0.702,
+      "decode_s": 2.25,
+      "tok_s": 20.89,
+      "ms_tok": 47.87,
+      "vram_gb": 9.522,
+      "pinned_ram_gb": 3.96
+    },
+    {
+      "prompt": "Write a Python function to compute Fibonacci numbers:",
+      "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\n",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 0.706,
+      "decode_s": 1.388,
+      "tok_s": 33.86,
+      "ms_tok": 29.53,
+      "vram_gb": 9.522,
+      "pinned_ram_gb": 3.96
+    }
+  ],
+  "context_sweep_512_to_128k": [
+    {
+      "ctx": 512,
+      "seed_len": 512,
+      "measure_steps": 32,
+      "ms_tok": 37.75,
+      "tok_s": 26.49,
+      "vram_gb": 9.522
+    },
+    {
+      "ctx": 4096,
+      "seed_len": 4096,
+      "measure_steps": 32,
+      "ms_tok": 43.26,
+      "tok_s": 23.11,
+      "vram_gb": 9.522
+    },
+    {
+      "ctx": 16384,
+      "seed_len": 16384,
+      "measure_steps": 32,
+      "ms_tok": 40.28,
+      "tok_s": 24.82,
+      "vram_gb": 9.522
+    },
+    {
+      "ctx": 32768,
+      "seed_len": 32768,
+      "measure_steps": 32,
+      "ms_tok": 43.4,
+      "tok_s": 23.04,
+      "vram_gb": 9.522
+    },
+    {
+      "ctx": 65536,
+      "seed_len": 65536,
+      "measure_steps": 32,
+      "ms_tok": 44.8,
+      "tok_s": 22.32,
+      "vram_gb": 9.522
+    },
+    {
+      "ctx": 131072,
+      "seed_len": 131034,
+      "measure_steps": 32,
+      "ms_tok": 35.03,
+      "tok_s": 28.55,
+      "vram_gb": 9.522
+    }
+  ]
+}

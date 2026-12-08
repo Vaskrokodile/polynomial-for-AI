@@ -49,10 +49,17 @@ from gguf_loader import (  # noqa: E402
     Qwen4HybridLoader,
 )
 from ggml_gemv_kernels import (  # noqa: E402
+    DP4A_SUPPORTED_TYPES,
     gemv_gguf,
+    gemv_gguf_q8_1,
+    gemv_w4_g32_dp4a,
     moe_batched_gemv_gguf,
+    moe_batched_gemv_gguf_q8_1,
+    quantize_w4_g32,
+    quantize_x_q8_1,
 )
 from qwen4_ops_kernels import (  # noqa: E402
+    advance_d_pos,
     gdn_decode_step,
     hc_combine_post,
     hc_mix_pre,
@@ -63,7 +70,11 @@ from qwen4_ops_kernels import (  # noqa: E402
     ple_engram_step,
     ple_ngram_hash_host,
     qsa_decode_step,
+    qsa_decode_step_int4_dpos,
+    qsa_decode_step_int8_dpos,
+    qsa_indexer_update_pool_dpos,
     qsa_mqa_indexer_select,
+    qsa_mqa_indexer_select_dpos,
 )
 from c2f_lm_head import (  # noqa: E402
     DEFAULT_C2F_PATH,
@@ -94,16 +105,28 @@ class DeltaNetLayerState:
 
 @dataclass
 class QSALayerState:
-    k_int8: torch.Tensor       # INT8 [max_ctx, 2, 256]
-    v_int8: torch.Tensor       # INT8 [max_ctx, 2, 256]
-    k_scale: torch.Tensor      # FP32 [max_ctx, 2]
-    v_scale: torch.Tensor      # FP32 [max_ctx, 2]
-    k_pool: torch.Tensor       # BF16 [max_ctx // kpool, 128]
-    idx_k_ring: torch.Tensor   # FP32 [kpool, 128]
+    k_int8: Optional[torch.Tensor]          # INT8 [max_ctx, 2, 256] (kv_mode="int8")
+    v_int8: Optional[torch.Tensor]          # INT8 [max_ctx, 2, 256] (kv_mode="int8")
+    k_scale: Optional[torch.Tensor]         # FP32 [max_ctx, 2] (kv_mode="int8")
+    v_scale: Optional[torch.Tensor]         # FP32 [max_ctx, 2] (kv_mode="int8")
+    k_pool: Optional[torch.Tensor]          # BF16 [max_ctx // kpool, 128] (legacy Wave 1-2D)
+    idx_k_ring: torch.Tensor                # FP32 [kpool, 128]
+    # Wave 5 Native Group-32 INT4 KV + 2-Level Hierarchical INT8 Indexer (up to 128K!)
+    k_int4: Optional[torch.Tensor] = None         # UINT8 [max_ctx, 2, 128]
+    v_int4: Optional[torch.Tensor] = None         # UINT8 [max_ctx, 2, 128]
+    k_scale_f16: Optional[torch.Tensor] = None    # FP16  [max_ctx, 2, 8]
+    v_scale_f16: Optional[torch.Tensor] = None    # FP16  [max_ctx, 2, 8]
+    k_pool_int8: Optional[torch.Tensor] = None    # INT8  [max_ctx // 4, 128]
+    k_pool_scale: Optional[torch.Tensor] = None   # FP32  [max_ctx // 4]
+    k_super_int8: Optional[torch.Tensor] = None   # INT8  [max_ctx // 16, 128]
+    k_super_scale: Optional[torch.Tensor] = None  # FP32  [max_ctx // 16]
+
+
+_DP4A_DISPATCH_TYPES = frozenset({22, 18, 21, 12, 13, 14})  # IQ2_S, IQ3_XXS, IQ3_S, Q4_K, Q5_K, Q6_K
 
 
 class Qwen4MoEEngine:
-    """Exact native B=1 serving engine for Qwen4-35B-A3B-UD-IQ2_S (Wave 1 + Wave 2)."""
+    """Exact native B=1 serving engine for Qwen4-35B-A3B-UD-IQ2_S (Wave 1 + Wave 2 + Wave 4/5)."""
 
     def __init__(
         self,
@@ -120,6 +143,9 @@ class Qwen4MoEEngine:
         use_dma_staging: bool = False,
         use_lru_cache: bool = False,
         tau_cold: float = 0.0,
+        use_dp4a: bool = False,
+        compress_hc_w4: bool = False,
+        kv_mode: str = "int8",
         profile_expert_freqs: bool = False,
         verbose: bool = True,
     ) -> None:
@@ -131,6 +157,10 @@ class Qwen4MoEEngine:
         self.use_dma_staging = bool(use_dma_staging)
         self.use_lru_cache = bool(use_lru_cache)
         self.tau_cold = float(tau_cold)
+        self.use_dp4a = bool(use_dp4a)
+        self.compress_hc_w4 = bool(compress_hc_w4)
+        self.kv_mode = str(kv_mode).lower()
+        assert self.kv_mode in ("int8", "int4"), f"Unsupported kv_mode={kv_mode!r}, expected 'int8' or 'int4'"
         self.profile_expert_freqs = bool(profile_expert_freqs)
         self.verbose = verbose
 
@@ -390,12 +420,61 @@ class Qwen4MoEEngine:
                     pc_f32 = pc_t.data.reshape(self.hc_dim, self.ple_conv_kernel).t().float().contiguous()
                 self.ple_conv_w_f32[il] = pc_f32
 
+        # Wave 4: Optional offline compression of Q8_0 Hyper-Connection matrices -> W4_G32 (322 GB/s + frees ~86-181 MB VRAM!)
+        self.hc_w4: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.output_hc_down_w4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self.output_hc_up_w4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self.compress_hc_w4:
+            self._compress_hc_q8_to_w4()
+
+    @staticmethod
+    def _dequant_q8_0_gpu(raw_u8: torch.Tensor, M: int, K: int) -> torch.Tensor:
+        """Fast vectorized GPU dequant of GGML Q8_0 [M, K] (34 B per 32 elems) -> FP32 [M, K]."""
+        blks = raw_u8.view(M, K // 32, 34)
+        d = blks[..., :2].contiguous().view(torch.float16).float()  # [M, K//32, 1]
+        qs = blks[..., 2:].view(torch.int8).float()                 # [M, K//32, 32]
+        return (qs * d).reshape(M, K)
+
+    def _compress_hc_q8_to_w4(self) -> None:
+        """Compress Q8_0 Hyper-Connection matrices offline in-place to W4_G32 and free original Q8_0 buffers."""
+        freed_bytes = 0
+        for il in range(self.n_layers):
+            bb = self.loader.layers[il].backbone
+            for key in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+                t = bb.get(key)
+                if t is not None and t.ggml_type == "Q8_0":
+                    K, M = int(t.shape[0]), int(t.shape[1])
+                    w_f32 = self._dequant_q8_0_gpu(t.data, M, K)
+                    w_q4, w_sc = quantize_w4_g32(w_f32)
+                    self.hc_w4[(il, key)] = (w_q4, w_sc)
+                    freed_bytes += t.n_bytes - (w_q4.nbytes + w_sc.nbytes)
+                    del w_f32
+                    del bb[key]
+        for attr_name, g_key in (("output_hc_down_w4", "output_hc_down.weight"), ("output_hc_up_w4", "output_hc_up.weight")):
+            t = self.loader.globals.get(g_key)
+            if t is not None and t.ggml_type == "Q8_0":
+                K, M = int(t.shape[0]), int(t.shape[1])
+                w_f32 = self._dequant_q8_0_gpu(t.data, M, K)
+                w_q4, w_sc = quantize_w4_g32(w_f32)
+                setattr(self, attr_name, (w_q4, w_sc))
+                freed_bytes += t.n_bytes - (w_q4.nbytes + w_sc.nbytes)
+                del w_f32
+                del self.loader.globals[g_key]
+        torch.cuda.empty_cache()
+        if self.verbose:
+            print(
+                f"[Wave4 W4_G32] Compressed {len(self.hc_w4) + 2} Q8_0 HC matrices to W4_G32 "
+                f"(net VRAM saved: {freed_bytes / (1024**2):.1f} MB)",
+                flush=True,
+            )
+
     def _allocate_states(self) -> None:
         self.gdn_states: Dict[int, DeltaNetLayerState] = {}
         self.qsa_states: Dict[int, QSALayerState] = {}
         self.ple_conv_states: Dict[int, torch.Tensor] = {}
 
         max_pool_blocks = (self.max_ctx + self.kpool - 1) // self.kpool
+        max_super_blocks = (max_pool_blocks + 3) // 4
         ple_hist = (self.ple_conv_kernel - 1) * self.ple_ngram  # (4-1)*3 = 9
 
         for il in range(self.n_layers):
@@ -405,14 +484,36 @@ class Qwen4MoEEngine:
                     state_s=torch.zeros((self.ssm_num_v_heads, self.ssm_head_dim, self.ssm_head_dim), device=self.device, dtype=torch.float32),
                 )
             else:
-                self.qsa_states[il] = QSALayerState(
-                    k_int8=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim), device=self.device, dtype=torch.int8),
-                    v_int8=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim), device=self.device, dtype=torch.int8),
-                    k_scale=torch.ones((self.max_ctx, self.n_head_kv), device=self.device, dtype=torch.float32),
-                    v_scale=torch.ones((self.max_ctx, self.n_head_kv), device=self.device, dtype=torch.float32),
-                    k_pool=torch.zeros((max_pool_blocks, self.idx_dim), device=self.device, dtype=torch.bfloat16),
-                    idx_k_ring=torch.zeros((self.kpool, self.idx_dim), device=self.device, dtype=torch.float32),
-                )
+                if self.kv_mode == "int4":
+                    self.qsa_states[il] = QSALayerState(
+                        k_int8=None,
+                        v_int8=None,
+                        k_scale=None,
+                        v_scale=None,
+                        k_pool=None,
+                        idx_k_ring=torch.zeros((self.kpool, self.idx_dim), device=self.device, dtype=torch.float32),
+                        k_int4=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim // 2), device=self.device, dtype=torch.uint8),
+                        v_int4=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim // 2), device=self.device, dtype=torch.uint8),
+                        k_scale_f16=torch.ones((self.max_ctx, self.n_head_kv, self.head_dim // 32), device=self.device, dtype=torch.float16),
+                        v_scale_f16=torch.ones((self.max_ctx, self.n_head_kv, self.head_dim // 32), device=self.device, dtype=torch.float16),
+                        k_pool_int8=torch.zeros((max_pool_blocks, self.idx_dim), device=self.device, dtype=torch.int8),
+                        k_pool_scale=torch.ones((max_pool_blocks,), device=self.device, dtype=torch.float32),
+                        k_super_int8=torch.zeros((max_super_blocks, self.idx_dim), device=self.device, dtype=torch.int8),
+                        k_super_scale=torch.ones((max_super_blocks,), device=self.device, dtype=torch.float32),
+                    )
+                else:
+                    self.qsa_states[il] = QSALayerState(
+                        k_int8=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim), device=self.device, dtype=torch.int8),
+                        v_int8=torch.zeros((self.max_ctx, self.n_head_kv, self.head_dim), device=self.device, dtype=torch.int8),
+                        k_scale=torch.ones((self.max_ctx, self.n_head_kv), device=self.device, dtype=torch.float32),
+                        v_scale=torch.ones((self.max_ctx, self.n_head_kv), device=self.device, dtype=torch.float32),
+                        k_pool=torch.zeros((max_pool_blocks, self.idx_dim), device=self.device, dtype=torch.bfloat16),
+                        idx_k_ring=torch.zeros((self.kpool, self.idx_dim), device=self.device, dtype=torch.float32),
+                        k_pool_int8=torch.zeros((max_pool_blocks, self.idx_dim), device=self.device, dtype=torch.int8),
+                        k_pool_scale=torch.ones((max_pool_blocks,), device=self.device, dtype=torch.float32),
+                        k_super_int8=torch.zeros((max_super_blocks, self.idx_dim), device=self.device, dtype=torch.int8),
+                        k_super_scale=torch.ones((max_super_blocks,), device=self.device, dtype=torch.float32),
+                    )
             if il in self.ple_layers:
                 self.ple_conv_states[il] = torch.zeros((ple_hist, self.hc_dim), device=self.device, dtype=torch.float32)
 
@@ -493,12 +594,31 @@ class Qwen4MoEEngine:
         self._g_tail_exact: Optional[torch.cuda.CUDAGraph] = None
         self._g_tail_c2f: Optional[torch.cuda.CUDAGraph] = None
 
+        # Wave 4+5 Q8_1 __dp4a & Zero-Split 2-Graph CUDAGraph scratch buffers
+        self._x_q8_256 = torch.empty(((256 // 32) * 36,), device=dev, dtype=torch.uint8)
+        self._x_q8_512 = torch.empty(((512 // 32) * 36,), device=dev, dtype=torch.uint8)
+        self._x_q8_2048 = torch.empty(((2048 // 32) * 36,), device=dev, dtype=torch.uint8)
+        self._x_q8_4096 = torch.empty(((4096 // 32) * 36,), device=dev, dtype=torch.uint8)
+        self._x_q8_8192 = torch.empty(((8192 // 32) * 36,), device=dev, dtype=torch.uint8)
+        self._moe_act_q8 = torch.empty((self.top_k, (self.n_ff_exp // 32) * 36), device=dev, dtype=torch.uint8)
+        self._d_pos = torch.zeros((1,), device=dev, dtype=torch.int32)
+        self._sel_tokens_gpu = torch.empty((2064,), device=dev, dtype=torch.int32)
+        self._d_n_sel = torch.empty((1,), device=dev, dtype=torch.int32)
+        self._idx_q_i8 = torch.empty((self.n_idx_head, self.idx_dim), device=dev, dtype=torch.int8)
+        self._idx_q_sc = torch.empty((self.n_idx_head,), device=dev, dtype=torch.float32)
+        self._idx_top_super = torch.empty((1024,), device=dev, dtype=torch.int32)
+        self._zs_captured: bool = False
+        self._zs_pool = None
+        self._g_zs_layer0: Optional[torch.cuda.CUDAGraph] = None
+        self._g_zs_1_to_39: Optional[torch.cuda.CUDAGraph] = None
+        self._g_zs_1_to_39_c2f: Optional[torch.cuda.CUDAGraph] = None
+
     # -------------------------------------------------------------------------
     # State Management & Fast Multi-Context Seeding
     # -------------------------------------------------------------------------
 
     def reset_state(self) -> None:
-        """Reset all DeltaNet states, QSA KV caches, PLE conv state, and token history."""
+        """Reset all DeltaNet states, QSA KV caches, PLE conv state, GPU d_pos, and token history."""
         for st in self.gdn_states.values():
             st.conv_state.zero_()
             st.state_s.zero_()
@@ -506,6 +626,7 @@ class Qwen4MoEEngine:
             st.idx_k_ring.zero_()
         for pcs in self.ple_conv_states.values():
             pcs.zero_()
+        self._d_pos.zero_()
         self.cur_pos = 0
         self.prev_tokens.clear()
         self.reset_telemetry()
@@ -513,21 +634,35 @@ class Qwen4MoEEngine:
             self._prefetcher.clear_staging()
 
     def seed_kv_context(self, target_ctx: int) -> None:
-        """Populate realistic random INT8 KV + pooled indexer keys up to `target_ctx` in < 0.1s."""
+        """Populate realistic random INT8/INT4 KV + 2-level indexer keys up to `target_ctx` in < 0.2s."""
         assert 0 <= target_ctx < self.max_ctx, f"target_ctx={target_ctx} must be in [0, {self.max_ctx})"
         self.reset_state()
         if target_ctx == 0:
             return
         n_blocks = target_ctx // self.kpool
+        n_super = n_blocks // 4
         gen = torch.Generator(device=self.device)
         gen.manual_seed(1234)
         for st in self.qsa_states.values():
-            st.k_int8[:target_ctx].random_(-127, 128, generator=gen)
-            st.v_int8[:target_ctx].random_(-127, 128, generator=gen)
-            st.k_scale[:target_ctx].fill_(0.02)
-            st.v_scale[:target_ctx].fill_(0.02)
-            if n_blocks > 0:
-                st.k_pool[:n_blocks].normal_(0.0, 0.25, generator=gen)
+            if st.k_int4 is not None and st.v_int4 is not None:
+                st.k_int4[:target_ctx].random_(0, 256, generator=gen)
+                st.v_int4[:target_ctx].random_(0, 256, generator=gen)
+                st.k_scale_f16[:target_ctx].fill_(0.02)
+                st.v_scale_f16[:target_ctx].fill_(0.02)
+            elif st.k_int8 is not None and st.v_int8 is not None:
+                st.k_int8[:target_ctx].random_(-127, 128, generator=gen)
+                st.v_int8[:target_ctx].random_(-127, 128, generator=gen)
+                st.k_scale[:target_ctx].fill_(0.02)
+                st.v_scale[:target_ctx].fill_(0.02)
+                if st.k_pool is not None and n_blocks > 0:
+                    st.k_pool[:n_blocks].normal_(0.0, 0.25, generator=gen)
+            if st.k_pool_int8 is not None and n_blocks > 0:
+                st.k_pool_int8[:n_blocks].random_(-127, 128, generator=gen)
+                st.k_pool_scale[:n_blocks].fill_(0.02)
+            if st.k_super_int8 is not None and n_super > 0:
+                st.k_super_int8[:n_super].random_(-127, 128, generator=gen)
+                st.k_super_scale[:n_super].fill_(0.02)
+        self._d_pos.fill_(target_ctx)
         self.cur_pos = target_ctx
         self.prev_tokens = [100, 200, 300]
         torch.cuda.synchronize(self.device)
@@ -1746,6 +1881,609 @@ class Qwen4MoEEngine:
             "vram_gb": round(vram_gb, 3),
             "pinned_ram_gb": round(pinned_gb, 3),
         }
+
+    # -------------------------------------------------------------------------
+    # Wave 4 + Wave 5: __dp4a Q8_1 + W4_G32 HC + 128K INT4 KV + 2-Graph Zero-Split CUDAGraph
+    # -------------------------------------------------------------------------
+
+    def _gemv_maybe_dp4a(
+        self,
+        t: GGUFTensor,
+        x_bf16: torch.Tensor,
+        x_q8: Optional[torch.Tensor],
+        out: torch.Tensor,
+        M: int,
+        K: int,
+    ) -> None:
+        """Dispatch to __dp4a Q8_1 GEMV when `use_dp4a=True` and type is in _DP4A_DISPATCH_TYPES."""
+        if self.use_dp4a and x_q8 is not None and t.ggml_type_id in _DP4A_DISPATCH_TYPES:
+            gemv_gguf_q8_1(t.data, x_q8, out, t.ggml_type_id, M, K)
+        else:
+            gemv_gguf(t.data, x_bf16, out, t.ggml_type_id, M, K)
+
+    def _hc_pre_w45(
+        self,
+        il: int,
+        w_norm_bf16: torch.Tensor,
+        down_key: str,
+        up_key: str,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Wave 4+5 Pre-Block HC: W4_G32 __dp4a (322 GB/s) for down_inject + Q6_K __dp4a for up."""
+        bb = self.loader.layers[il].backbone
+        hc_rms_norm(self._res_hc, w_norm_bf16, eps=self.eps, out=self._hc_xn)
+        xn_flat = self._hc_xn.view(-1)
+
+        w4_entry = self.hc_w4.get((il, down_key))
+        if w4_entry is not None:
+            quantize_x_q8_1(xn_flat, self._x_q8_8192)
+            gemv_w4_g32_dp4a(w4_entry[0], w4_entry[1], self._x_q8_8192, self._hc_lo_inj, self.hc_lr + self.hc, self.hc_dim)
+        else:
+            w_dn = bb[down_key]
+            gemv_gguf(w_dn.data, xn_flat, self._hc_lo_inj, w_dn.ggml_type_id, self.hc_lr + self.hc, self.hc_dim)
+
+        self._hc_lo_inj.mul_(1.0 / float(self.hc))
+        lo_bf16 = F.silu(self._hc_lo_inj[: self.hc_lr]).to(torch.bfloat16)
+        inject_f32 = self._hc_lo_inj[self.hc_lr :]
+
+        w_up = bb[up_key]
+        if self.use_dp4a and w_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
+            quantize_x_q8_1(lo_bf16, self._x_q8_256)
+            gemv_gguf_q8_1(w_up.data, self._x_q8_256, self._hc_gate, w_up.ggml_type_id, self.hc_dim, self.hc_lr)
+        else:
+            gemv_gguf(w_up.data, lo_bf16, self._hc_gate, w_up.ggml_type_id, self.hc_dim, self.hc_lr)
+
+        hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
+        return self._cur, inject_f32
+
+    def _run_deltanet_layer_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        bb = self.loader.layers[il].backbone
+        st = self.gdn_states[il]
+
+        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if self.use_dp4a else None
+        wqkvz = bb["attn_qkv_gate.weight"]
+        self._gemv_maybe_dp4a(wqkvz, cur, x_q8, self._gdn_qkvz, wqkvz.shape[1], self.n_embd)
+        qkv_mixed = self._gdn_qkvz[: self.ssm_conv_dim]
+        z_gate = self._gdn_qkvz[self.ssm_conv_dim :].view(self.ssm_num_v_heads, self.ssm_head_dim)
+
+        wba = bb["ssm_beta_alpha.weight"]
+        gemv_gguf(wba.data, cur, self._gdn_ba, wba.ggml_type_id, 2 * self.ssm_num_v_heads, self.n_embd)
+        beta_raw = self._gdn_ba[: self.ssm_num_v_heads]
+        alpha_raw = self._gdn_ba[self.ssm_num_v_heads :]
+
+        gdn_decode_step(
+            qkv_mixed=qkv_mixed,
+            z_gate=z_gate,
+            beta_raw=beta_raw,
+            alpha_raw=alpha_raw,
+            ssm_dt=bb["ssm_dt.bias"].data,
+            ssm_a=bb["ssm_a"].data,
+            conv_state=st.conv_state,
+            conv_weight=self.ssm_conv_w_f32[il],
+            state_s=st.state_s,
+            ssm_norm=bb["ssm_norm.weight"].data,
+            eps_norm=self.eps,
+            num_k_heads=self.ssm_num_k_heads,
+            num_v_heads=self.ssm_num_v_heads,
+            head_dim=self.ssm_head_dim,
+            q_buf=self._gdn_q,
+            k_buf=self._gdn_k,
+            v_buf=self._gdn_v,
+            out=self._gdn_out,
+        )
+
+        wout = bb["ssm_out.weight"]
+        out_q8 = quantize_x_q8_1(self._gdn_out, self._x_q8_4096) if self.use_dp4a else None
+        self._gemv_maybe_dp4a(wout, self._gdn_out, out_q8, self._block_out, self.n_embd, wout.shape[0])
+        return self._block_out
+
+    def _run_qsa_layer_dpos_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        """100% CUDAGraph-safe QSA layer using GPU `d_pos`, 2-level __dp4a indexer, and INT4/INT8 KV!"""
+        bb = self.loader.layers[il].backbone
+        st = self.qsa_states[il]
+
+        # 1. Indexer K/Q projections (BF16) + Q/K/V projections (Q6_K __dp4a!)
+        wk_idx = bb["indexer.k_proj.weight"]
+        wq_idx = bb["indexer.q_proj.weight"]
+        gemv_gguf(wk_idx.data, cur, self._idx_k_raw, wk_idx.ggml_type_id, self.idx_dim, self.n_embd)
+        gemv_gguf(wq_idx.data, cur, self._idx_q, wq_idx.ggml_type_id, self.n_idx_head * self.idx_dim, self.n_embd)
+
+        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if self.use_dp4a else None
+        wq = bb["attn_q.weight"]
+        wk = bb["attn_k.weight"]
+        wv = bb["attn_v.weight"]
+        self._gemv_maybe_dp4a(wq, cur, x_q8, self._qsa_qfull, self.n_head_q * 2 * self.head_dim, self.n_embd)
+        self._gemv_maybe_dp4a(wk, cur, x_q8, self._qsa_k, self.n_head_kv * self.head_dim, self.n_embd)
+        self._gemv_maybe_dp4a(wv, cur, x_q8, self._qsa_v, self.n_head_kv * self.head_dim, self.n_embd)
+
+        q_paired = self._qsa_qfull.view(self.n_head_q, 2, self.head_dim)
+        self._qsa_q_in.copy_(q_paired[:, 0, :])
+        self._qsa_gate.copy_(q_paired[:, 1, :])
+
+        # 2. GPU-side 2-Level Hierarchical __dp4a Indexer (kpool=4 + super kpool=16, 87.8 us at 128K!)
+        assert st.k_pool_int8 is not None and st.k_super_int8 is not None
+        qsa_indexer_update_pool_dpos(
+            k_raw=self._idx_k_raw,
+            idx_k_ring=st.idx_k_ring,
+            k_norm_w=bb["indexer.k_norm.weight"].data,
+            rope_cos_table=self.rope_cos,
+            rope_sin_table=self.rope_sin,
+            k_pool_int8=st.k_pool_int8,
+            k_pool_scale=st.k_pool_scale,
+            k_super_int8=st.k_super_int8,
+            k_super_scale=st.k_super_scale,
+            d_pos=self._d_pos,
+            rope_dim=self.rope_dim,
+            eps=self.eps,
+        )
+        qsa_mqa_indexer_select_dpos(
+            q_idx=self._idx_q.view(self.n_idx_head, self.idx_dim),
+            k_pool_int8=st.k_pool_int8,
+            k_pool_scale=st.k_pool_scale,
+            k_super_int8=st.k_super_int8,
+            k_super_scale=st.k_super_scale,
+            d_pos=self._d_pos,
+            sel_tokens_out=self._sel_tokens_gpu,
+            d_n_sel_out=self._d_n_sel,
+            q_norm_w=bb["indexer.q_norm.weight"].data,
+            rope_cos_table=self.rope_cos,
+            rope_sin_table=self.rope_sin,
+            rope_dim=self.rope_dim,
+            eps=self.eps,
+            q_int8_buf=self._idx_q_i8,
+            q_scale_buf=self._idx_q_sc,
+            top_super_buf=self._idx_top_super,
+        )
+
+        # 3. GPU-side d_pos Sparse Flash-Decode (Native Group-32 INT4 or INT8 KV!)
+        if self.kv_mode == "int4":
+            assert st.k_int4 is not None and st.v_int4 is not None
+            qsa_decode_step_int4_dpos(
+                q_in=self._qsa_q_in,
+                k_in=self._qsa_k.view(self.n_head_kv, self.head_dim),
+                v_in=self._qsa_v.view(self.n_head_kv, self.head_dim),
+                gate=self._qsa_gate,
+                q_norm_w=bb["attn_q_norm.weight"].data,
+                k_norm_w=bb["attn_k_norm.weight"].data,
+                rope_cos_table=self.rope_cos,
+                rope_sin_table=self.rope_sin,
+                k_int4=st.k_int4,
+                v_int4=st.v_int4,
+                k_scale_f16=st.k_scale_f16,
+                v_scale_f16=st.v_scale_f16,
+                d_pos=self._d_pos,
+                sel_tokens=self._sel_tokens_gpu,
+                d_n_sel=self._d_n_sel,
+                rope_dim=self.rope_dim,
+                eps=self.eps,
+                n_splits=4,
+                q_rot_buf=self._qsa_qrot,
+                partial_out=self._qsa_pout,
+                partial_m=self._qsa_pm,
+                partial_l=self._qsa_pl,
+                out=self._qsa_out,
+            )
+        else:
+            assert st.k_int8 is not None and st.v_int8 is not None
+            qsa_decode_step_int8_dpos(
+                q_in=self._qsa_q_in,
+                k_in=self._qsa_k.view(self.n_head_kv, self.head_dim),
+                v_in=self._qsa_v.view(self.n_head_kv, self.head_dim),
+                gate=self._qsa_gate,
+                q_norm_w=bb["attn_q_norm.weight"].data,
+                k_norm_w=bb["attn_k_norm.weight"].data,
+                rope_cos_table=self.rope_cos,
+                rope_sin_table=self.rope_sin,
+                k_int8=st.k_int8,
+                v_int8=st.v_int8,
+                k_scale=st.k_scale,
+                v_scale=st.v_scale,
+                d_pos=self._d_pos,
+                sel_tokens=self._sel_tokens_gpu,
+                d_n_sel=self._d_n_sel,
+                rope_dim=self.rope_dim,
+                eps=self.eps,
+                n_splits=4,
+                q_rot_buf=self._qsa_qrot,
+                partial_out=self._qsa_pout,
+                partial_m=self._qsa_pm,
+                partial_l=self._qsa_pl,
+                out=self._qsa_out,
+            )
+
+        # 4. Output projection (Q6_K __dp4a!)
+        wo = bb["attn_output.weight"]
+        qsa_flat = self._qsa_out.view(-1)
+        out_q8 = quantize_x_q8_1(qsa_flat, self._x_q8_4096) if self.use_dp4a else None
+        self._gemv_maybe_dp4a(wo, qsa_flat, out_q8, self._block_out, self.n_embd, self.n_head_q * self.head_dim)
+        return self._block_out
+
+    def _run_moe_ffn_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        """100% GPU-side, zero-sync, __dp4a Q8_1 MoE FFN (quantizes `cur` ONCE for all 4 up/gate GEMVs!)."""
+        lw = self.loader.layers[il]
+        bb = lw.backbone
+        exps = lw.routed_experts
+
+        # 1. Router -> FP32 softmax + Top-8 + renorm
+        w_router = bb["ffn_gate_inp.weight"].data
+        torch.mv(w_router, cur.float(), out=self._router_logits)
+        moe_router_topk(
+            self._router_logits,
+            top_k=self.top_k,
+            renorm=True,
+            weights_scale=1.0,
+            topk_ids=self._topk_ids,
+            topk_weights=self._topk_weights,
+        )
+
+        # 2. GPU-side pointer gather (ZERO CPU sync!)
+        self._topk_ids_i64.copy_(self._topk_ids)
+        ht_gate = exps["ffn_gate_exps.weight"]
+        ht_up = exps["ffn_up_exps.weight"]
+        ht_down = exps["ffn_down_exps.weight"]
+
+        ptrs_g = self._moe_ptrs_gpu[0]
+        ptrs_u = self._moe_ptrs_gpu[1]
+        ptrs_d = self._moe_ptrs_gpu[2]
+        torch.index_select(ht_gate.ptr_table, 0, self._topk_ids_i64, out=ptrs_g)
+        torch.index_select(ht_up.ptr_table, 0, self._topk_ids_i64, out=ptrs_u)
+        torch.index_select(ht_down.ptr_table, 0, self._topk_ids_i64, out=ptrs_d)
+
+        # Quantize `cur` ONCE -> reused across gate_exps, up_exps, gate_shexp, up_shexp!
+        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if self.use_dp4a else None
+
+        if self.use_dp4a and x_q8 is not None and ht_gate.ggml_type_id in _DP4A_DISPATCH_TYPES:
+            moe_batched_gemv_gguf_q8_1(
+                None, x_q8, None, self._moe_gate, ht_gate.ggml_type_id, ht_gate.N_out, ht_gate.K, self.top_k, 0,
+                ptr_table=ptrs_g,
+            )
+        else:
+            moe_batched_gemv_gguf(
+                None, cur, None, self._moe_gate, ht_gate.ggml_type_id, ht_gate.N_out, ht_gate.K, self.top_k, 0,
+                ptr_table=ptrs_g,
+            )
+
+        if self.use_dp4a and x_q8 is not None and ht_up.ggml_type_id in _DP4A_DISPATCH_TYPES:
+            moe_batched_gemv_gguf_q8_1(
+                None, x_q8, None, self._moe_up, ht_up.ggml_type_id, ht_up.N_out, ht_up.K, self.top_k, 0,
+                ptr_table=ptrs_u,
+            )
+        else:
+            moe_batched_gemv_gguf(
+                None, cur, None, self._moe_up, ht_up.ggml_type_id, ht_up.N_out, ht_up.K, self.top_k, 0,
+                ptr_table=ptrs_u,
+            )
+
+        moe_swiglu_fuse(self._moe_gate, self._moe_up, out=self._moe_act)
+
+        if self.use_dp4a and ht_down.ggml_type_id in _DP4A_DISPATCH_TYPES:
+            quantize_x_q8_1(self._moe_act, self._moe_act_q8)
+            moe_batched_gemv_gguf_q8_1(
+                None, self._moe_act_q8, None, self._moe_down, ht_down.ggml_type_id, ht_down.N_out, ht_down.K, self.top_k, 0,
+                ptr_table=ptrs_d,
+            )
+        else:
+            moe_batched_gemv_gguf(
+                None, self._moe_act, None, self._moe_down, ht_down.ggml_type_id, ht_down.N_out, ht_down.K, self.top_k, 0,
+                ptr_table=ptrs_d,
+            )
+
+        # 3. Shared Expert (reusing `x_q8`!) + Sigmoid Gate
+        w_sh_g = bb["ffn_gate_shexp.weight"]
+        w_sh_u = bb["ffn_up_shexp.weight"]
+        w_sh_d = bb["ffn_down_shexp.weight"]
+        self._gemv_maybe_dp4a(w_sh_g, cur, x_q8, self._sh_gate, self.n_ff_shexp, self.n_embd)
+        self._gemv_maybe_dp4a(w_sh_u, cur, x_q8, self._sh_up, self.n_ff_shexp, self.n_embd)
+        moe_swiglu_fuse(self._sh_gate, self._sh_up, out=self._sh_act)
+        sh_q8 = quantize_x_q8_1(self._sh_act, self._x_q8_512) if self.use_dp4a else None
+        self._gemv_maybe_dp4a(w_sh_d, self._sh_act, sh_q8, self._sh_down, self.n_embd, self.n_ff_shexp)
+
+        w_sh_inp = bb["ffn_gate_inp_shexp.weight"].data
+        torch.mv(w_sh_inp.unsqueeze(0), cur.float(), out=self._sh_gate_scalar)
+
+        # 4. Weighted Top-8 + Shared Expert Combine
+        moe_weighted_reduce(
+            self._moe_down,
+            self._topk_weights,
+            shared_out=self._sh_down,
+            shared_gate=self._sh_gate_scalar,
+            out=self._block_out,
+        )
+        return self._block_out
+
+    def _run_layer_w45(self, il: int) -> None:
+        """Execute 1 full trunk layer (DeltaNet OR zero-split QSA + MoE FFN) 100% CUDAGraph-safe!"""
+        cur, attn_inject = self._hc_pre_w45(
+            il,
+            self.hc_attn_norm_bf16[il],
+            "hc_attn_down_inject.weight",
+            "hc_attn_up.weight",
+        )
+        if self.loader.layers[il].kind == "DeltaNet":
+            attn_out = self._run_deltanet_layer_w45(il, cur)
+        else:
+            attn_out = self._run_qsa_layer_dpos_w45(il, cur)
+        hc_combine_post(self._res_hc, attn_out, attn_inject)
+
+        cur, ffn_inject = self._hc_pre_w45(
+            il,
+            self.hc_ffn_norm_bf16[il],
+            "hc_ffn_down_inject.weight",
+            "hc_ffn_up.weight",
+        )
+        ffn_out = self._run_moe_ffn_w45(il, cur)
+        hc_combine_post(self._res_hc, ffn_out, ffn_inject)
+
+    def _run_final_hc_and_head_w45(self, use_c2f: bool) -> None:
+        """Wave 4+5 Final Output HC (W4_G32 __dp4a) + Full Q5_K __dp4a (or C2F-64) LM Head -> `_argmax_out`."""
+        hc_rms_norm(self._res_hc, self.output_hc_norm_bf16, eps=self.eps, out=self._hc_xn)
+        xn_flat = self._hc_xn.view(-1)
+        if self.output_hc_down_w4 is not None:
+            quantize_x_q8_1(xn_flat, self._x_q8_8192)
+            gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
+        else:
+            gemv_gguf(self.output_hc_down.data, xn_flat, self._hc_lo_only, self.output_hc_down.ggml_type_id, self.hc_lr, self.hc_dim)
+
+        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
+        if self.output_hc_up_w4 is not None:
+            quantize_x_q8_1(lo_bf16, self._x_q8_256)
+            gemv_w4_g32_dp4a(self.output_hc_up_w4[0], self.output_hc_up_w4[1], self._x_q8_256, self._hc_gate, self.hc_dim, self.hc_lr)
+        else:
+            gemv_gguf(self.output_hc_up.data, lo_bf16, self._hc_gate, self.output_hc_up.ggml_type_id, self.hc_dim, self.hc_lr)
+
+        hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
+
+        if use_c2f:
+            assert self._c2f_head is not None
+            top1_id, _, _ = self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id)
+            self._argmax_out.copy_(top1_id)
+        else:
+            x_q8 = quantize_x_q8_1(self._cur, self._x_q8_2048) if self.use_dp4a else None
+            self._gemv_maybe_dp4a(self._lm_head, self._cur, x_q8, self._logits, self.vocab_size, self.n_embd)
+            torch.argmax(self._logits, dim=0, keepdim=True, out=self._argmax_out)
+
+    @torch.inference_mode()
+    def capture_zero_split_cuda_graphs(self, use_c2f: bool = False) -> Dict[str, Any]:
+        """Collapse ALL 40 layers + 10 QSA layers + 128K INT4 KV + LM Head into ONLY 2 CUDAGraphs!
+
+        Graph 0:       Layer 0 (HC + DeltaNet + MoE + HC)
+        (Host copy of async-prefetched 4 KB SSD Engram `ple_emb_bf16` -> `self._ple_emb_gpu`)
+        Graph 1_to_39: Layer 1 PLE Engram + ALL Layers 1..39 (including ALL 10 QSA layers via GPU d_pos!)
+                       + advance_d_pos(d_pos) + Final HC + Full Q5_K __dp4a LM Head + argmax!
+        """
+        t0 = time.perf_counter()
+        if use_c2f and self._c2f_head is None:
+            self.use_c2f_lm_head = True
+            self._init_wave2_components()
+
+        vram_before = torch.cuda.memory_allocated(self.device)
+        self.reset_state()
+        self._ple_emb_gpu.zero_()
+        emb = self._embed_token_bf16(100)
+        self._res_hc.copy_(emb.unsqueeze(0).expand(self.hc, self.n_embd))
+
+        def _seg_0() -> None:
+            self._run_layer_w45(0)
+
+        def _seg_1_to_39(c2f_flag: bool) -> None:
+            if 1 in self.ple_layers:
+                self._run_ple_engram_from_static_gpu(1)
+            for il in range(1, self.n_layers):
+                self._run_layer_w45(il)
+            advance_d_pos(self._d_pos)
+            self._run_final_hc_and_head_w45(use_c2f=c2f_flag)
+
+        # 1. Warmup 2 full passes on side stream
+        cap_stream = torch.cuda.Stream(device=self.device)
+        cap_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(cap_stream):
+            for _ in range(2):
+                _seg_0()
+                _seg_1_to_39(False)
+                if use_c2f and self._c2f_head is not None:
+                    self._d_pos.zero_()
+                    _seg_1_to_39(True)
+        torch.cuda.current_stream(self.device).wait_stream(cap_stream)
+        torch.cuda.synchronize(self.device)
+
+        # 2. Capture ONLY 2 CUDAGraphs sharing ONE pool!
+        self._zs_pool = torch.cuda.graph_pool_handle()
+
+        g0 = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(cap_stream):
+            with torch.cuda.graph(g0, pool=self._zs_pool):
+                _seg_0()
+        self._g_zs_layer0 = g0
+
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(cap_stream):
+            with torch.cuda.graph(g1, pool=self._zs_pool):
+                _seg_1_to_39(False)
+        self._g_zs_1_to_39 = g1
+
+        if use_c2f and self._c2f_head is not None:
+            g1_c2f = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(cap_stream):
+                with torch.cuda.graph(g1_c2f, pool=self._zs_pool):
+                    _seg_1_to_39(True)
+            self._g_zs_1_to_39_c2f = g1_c2f
+        else:
+            self._g_zs_1_to_39_c2f = None
+
+        torch.cuda.synchronize(self.device)
+        self._zs_captured = True
+        self.reset_state()
+
+        vram_delta_mb = (torch.cuda.memory_allocated(self.device) - vram_before) / (1024 ** 2)
+        elapsed_s = time.perf_counter() - t0
+        n_graphs = 2 + (1 if self._g_zs_1_to_39_c2f is not None else 0)
+        if self.verbose:
+            print(
+                f"[Wave45 Zero-Split CUDAGraph] Captured {n_graphs} graphs in {elapsed_s:.2f}s | "
+                f"Pool VRAM delta={vram_delta_mb:.1f} MB | dp4a={self.use_dp4a} | w4_hc={self.compress_hc_w4} | kv={self.kv_mode}",
+                flush=True,
+            )
+        return {
+            "capture_time_s": round(elapsed_s, 2),
+            "n_graphs": n_graphs,
+            "vram_delta_mb": round(vram_delta_mb, 1),
+        }
+
+    @torch.inference_mode()
+    def decode_step_zero_split(self, token_id: int, use_c2f: bool = False) -> int:
+        """Ultra-fast 2-Graph Zero-Split CUDAGraph decode step (ONLY 2 cuGraphLaunches/token!)."""
+        assert self._zs_captured, "Call capture_zero_split_cuda_graphs() first!"
+        if self.cur_pos >= self.max_ctx:
+            raise ValueError(f"Position {self.cur_pos} exceeds max_ctx={self.max_ctx}")
+
+        # 0. Prefetch Layer-1 SSD Engram rows asynchronously while Graph 0 replays!
+        ple_future: Optional[Future] = None
+        if self.ple_layers and self.loader.engram.available and self.ple_head_vocab_sizes:
+            row_ids = ple_ngram_hash_host(
+                token_id,
+                self.prev_tokens,
+                self.ple_ngram,
+                self.ple_heads_per_ngram,
+                self.ple_eos_token_id,
+                self.ple_multipliers,
+                self.ple_head_vocab_sizes,
+                self.ple_head_offsets,
+            )
+            ple_future = self._ple_executor.submit(self.loader.engram.gather_ple_rows, row_ids)
+
+        # 1. Embed 1 token -> static `self._res_hc`
+        emb = self._embed_token_bf16(token_id)
+        self._res_hc.copy_(emb.unsqueeze(0).expand(self.hc, self.n_embd))
+
+        # 2. Launch Graph 0 (Layer 0)
+        assert self._g_zs_layer0 is not None
+        self._g_zs_layer0.replay()
+
+        # 3. Copy async-prefetched 4 KB SSD Engram row into static GPU buffer
+        if ple_future is not None:
+            ple_rows_f32 = ple_future.result()
+            self._ple_emb_gpu.copy_(ple_rows_f32.reshape(self.n_embd).to(dtype=torch.bfloat16), non_blocking=True)
+        else:
+            self._ple_emb_gpu.zero_()
+
+        # 4. Launch Graph 1 (Layers 1..39 + ALL 10 QSA + advance_d_pos + Final HC + LM Head + argmax!)
+        if use_c2f:
+            assert self._g_zs_1_to_39_c2f is not None
+            self._g_zs_1_to_39_c2f.replay()
+        else:
+            assert self._g_zs_1_to_39 is not None
+            self._g_zs_1_to_39.replay()
+
+        # 5. Update host-side token history & read 1 int64 scalar!
+        self.prev_tokens.append(int(token_id))
+        if len(self.prev_tokens) > self.ple_ngram:
+            self.prev_tokens = self.prev_tokens[-self.ple_ngram :]
+        self.cur_pos += 1
+        return int(self._argmax_out.item())
+
+    @torch.inference_mode()
+    def generate_zero_split(
+        self,
+        prompt_text: str,
+        max_new_tokens: int = 64,
+        use_c2f: bool = False,
+        use_chat_template: bool = True,
+    ) -> Dict[str, Any]:
+        """Greedy prefill + decode using 2-Graph Zero-Split CUDAGraph replay."""
+        assert self._zs_captured, "Call capture_zero_split_cuda_graphs() first!"
+        self.reset_state()
+        tok = self.loader.tokenizer
+        if use_chat_template and "<|im_start|>" not in prompt_text:
+            formatted = (
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                f"<|im_start|>user\n{prompt_text}<|im_end|>\n"
+                "<|im_start|>assistant\n<think></think>"
+            )
+        else:
+            formatted = prompt_text
+
+        prompt_ids = tok.encode(formatted)
+        if not prompt_ids:
+            prompt_ids = [tok.eos_token_id]
+
+        t_prefill_0 = time.perf_counter()
+        next_id = prompt_ids[-1]
+        for tid in prompt_ids:
+            next_id = self.decode_step_zero_split(tid, use_c2f=use_c2f)
+        torch.cuda.synchronize(self.device)
+        prefill_s = time.perf_counter() - t_prefill_0
+
+        gen_ids: List[int] = [next_id]
+        t_dec_0 = time.perf_counter()
+        if next_id != tok.eos_token_id:
+            for _ in range(1, max_new_tokens):
+                next_id = self.decode_step_zero_split(gen_ids[-1], use_c2f=use_c2f)
+                gen_ids.append(next_id)
+                if next_id == tok.eos_token_id:
+                    break
+        torch.cuda.synchronize(self.device)
+        decode_s = time.perf_counter() - t_dec_0
+
+        n_dec_steps = max(1, len(gen_ids) - 1)
+        tok_s = n_dec_steps / max(decode_s, 1e-9)
+        ms_tok = (decode_s * 1000.0) / n_dec_steps
+
+        out_text = tok.decode(gen_ids, skip_special_tokens=True)
+        vram_gb = torch.cuda.memory_allocated(self.device) / (1024 ** 3)
+        pinned_gb = self.loader.stats["total_pinned_ram_mb"] / 1024.0
+
+        return {
+            "prompt": prompt_text,
+            "generated_text": out_text,
+            "generated_ids": gen_ids,
+            "prompt_tokens": len(prompt_ids),
+            "generated_tokens": len(gen_ids),
+            "prefill_s": round(prefill_s, 3),
+            "decode_s": round(decode_s, 3),
+            "tok_s": round(tok_s, 2),
+            "ms_tok": round(ms_tok, 2),
+            "vram_gb": round(vram_gb, 3),
+            "pinned_ram_gb": round(pinned_gb, 3),
+        }
+
+    @torch.inference_mode()
+    def decode_step_w45_eager(self, token_id: int, use_dp4a_override: Optional[bool] = None) -> int:
+        """Eager Wave 4+5 step (supports `use_dp4a_override=False` for exact cosine verification vs CUDAGraph)."""
+        prev_dp4a = self.use_dp4a
+        if use_dp4a_override is not None:
+            self.use_dp4a = bool(use_dp4a_override)
+        try:
+            ple_future: Optional[Future] = None
+            if self.ple_layers and self.loader.engram.available and self.ple_head_vocab_sizes:
+                row_ids = ple_ngram_hash_host(
+                    token_id, self.prev_tokens, self.ple_ngram, self.ple_heads_per_ngram,
+                    self.ple_eos_token_id, self.ple_multipliers, self.ple_head_vocab_sizes, self.ple_head_offsets,
+                )
+                ple_future = self._ple_executor.submit(self.loader.engram.gather_ple_rows, row_ids)
+
+            emb = self._embed_token_bf16(token_id)
+            self._res_hc.copy_(emb.unsqueeze(0).expand(self.hc, self.n_embd))
+            self._run_layer_w45(0)
+
+            if ple_future is not None:
+                ple_rows_f32 = ple_future.result()
+                self._ple_emb_gpu.copy_(ple_rows_f32.reshape(self.n_embd).to(dtype=torch.bfloat16), non_blocking=True)
+            else:
+                self._ple_emb_gpu.zero_()
+
+            if 1 in self.ple_layers:
+                self._run_ple_engram_from_static_gpu(1)
+            for il in range(1, self.n_layers):
+                self._run_layer_w45(il)
+            advance_d_pos(self._d_pos)
+            self._run_final_hc_and_head_w45(use_c2f=False)
+
+            self.prev_tokens.append(int(token_id))
+            if len(self.prev_tokens) > self.ple_ngram:
+                self.prev_tokens = self.prev_tokens[-self.ple_ngram :]
+            self.cur_pos += 1
+            return int(self._argmax_out.item())
+        finally:
+            self.use_dp4a = prev_dp4a
 
     def close(self) -> None:
         self._ple_executor.shutdown(wait=False)

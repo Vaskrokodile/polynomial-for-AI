@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from qwen4_ops_kernels import (
+    advance_d_pos,
     gdn_decode_step,
     hc_combine_post,
     hc_mix_pre,
@@ -17,7 +18,11 @@ from qwen4_ops_kernels import (
     ple_engram_step,
     ple_ngram_hash_host,
     qsa_decode_step,
+    qsa_decode_step_int4_dpos,
+    qsa_decode_step_int8_dpos,
+    qsa_indexer_update_pool_dpos,
     qsa_mqa_indexer_select,
+    qsa_mqa_indexer_select_dpos,
 )
 
 
@@ -498,6 +503,322 @@ def test_cudagraph_safety(device: torch.device) -> None:
     print("  [PASS] 100% CUDAGraph capture & bit-exact replay verified.")
 
 
+# =============================================================================
+# 7. Wave 4+5: Native INT4 Paged KV (K4V4 g32) + 2-Level __dp4a Indexer (512..128K)
+# =============================================================================
+
+
+def _unpack_int4_kv_ref(
+    kv_int4: torch.Tensor, kv_scale_f16: torch.Tensor
+) -> torch.Tensor:
+    """Reference unpack of [..., 128] uint8 + [..., 8] fp16 -> [..., 256] fp32."""
+    lo = (kv_int4.to(torch.int32) & 0xF) - 8
+    hi = ((kv_int4.to(torch.int32) >> 4) & 0xF) - 8
+    paired = torch.stack([lo, hi], dim=-1).reshape(*kv_int4.shape[:-1], 8, 32).float()
+    return (paired * kv_scale_f16.float().unsqueeze(-1)).reshape(*kv_int4.shape[:-1], 256)
+
+
+def test_wave45_int4_kv_and_hier_indexer_128k(device: torch.device) -> None:
+    print("\n=== 7. Wave 4+5: Native INT4 KV (K4V4 g32) + 2-Level __dp4a Indexer (512..128K) ===")
+    torch.manual_seed(77)
+    n_hq, n_hkv, d, rope_dim = 16, 2, 256, 64
+    max_ctx = 131072  # 128K!
+    eps = 1e-6
+    kq_scale = 1.0 / math.sqrt(d)
+
+    # Allocate 1-layer 128K INT4 KV cache + 2-level INT8 indexer pool
+    k_int4 = torch.randint(1, 256, (max_ctx, n_hkv, 128), device=device, dtype=torch.uint8)
+    v_int4 = torch.randint(1, 256, (max_ctx, n_hkv, 128), device=device, dtype=torch.uint8)
+    # Mask nibbles to [1..15] (signed [-7..+7] + 8)
+    k_int4 = ((k_int4 & 0x0F).clamp(1, 15) | (((k_int4 >> 4) & 0x0F).clamp(1, 15) << 4)).to(torch.uint8)
+    v_int4 = ((v_int4 & 0x0F).clamp(1, 15) | (((v_int4 >> 4) & 0x0F).clamp(1, 15) << 4)).to(torch.uint8)
+    k_sc_f16 = (torch.rand(max_ctx, n_hkv, 8, device=device, dtype=torch.float16) * 0.12 + 0.04).contiguous()
+    v_sc_f16 = (torch.rand(max_ctx, n_hkv, 8, device=device, dtype=torch.float16) * 0.12 + 0.04).contiguous()
+
+    k_pool_int8 = torch.randint(-90, 90, (max_ctx // 4, 128), device=device, dtype=torch.int8)
+    k_pool_scale = (torch.rand(max_ctx // 4, device=device, dtype=torch.float32) * 0.02 + 0.005).contiguous()
+    k_super_int8 = torch.randint(-90, 90, (max_ctx // 16, 128), device=device, dtype=torch.int8)
+    k_super_scale = (torch.rand(max_ctx // 16, device=device, dtype=torch.float32) * 0.02 + 0.005).contiguous()
+
+    # Exact 10-layer VRAM footprint for 64K and 128K (K4V4 g32)
+    bytes_per_tok_10L = 10 * n_hkv * (2 * 128 + 2 * 8 * 2)  # 10 * 2 * 288 = 5760 B/tok
+    vram_64k_mb = (65536 * bytes_per_tok_10L) / (1024 ** 2)
+    vram_128k_mb = (131072 * bytes_per_tok_10L) / (1024 ** 2)
+    idx_128k_10L_mb = 10 * ((131072 // 4) * (128 + 4) + (131072 // 16) * (128 + 4)) / (1024 ** 2)
+    print(
+        f"  10-layer K4V4 g32 KV VRAM: 64K = {vram_64k_mb:.1f} MiB ({65536*bytes_per_tok_10L/1e6:.1f} MB) | "
+        f"128K = {vram_128k_mb:.1f} MiB ({131072*bytes_per_tok_10L/1e6:.1f} MB) | "
+        f"10L 128K 2-lvl INT8 Indexer = {idx_128k_10L_mb:.1f} MiB"
+    )
+
+    # RoPE tables [max_ctx, 32]
+    inv_freq = 1.0 / (10000000.0 ** (torch.arange(0, rope_dim, 2, device=device, dtype=torch.float32) / rope_dim))
+    pos_ar = torch.arange(max_ctx, device=device, dtype=torch.float32)
+    freqs = torch.outer(pos_ar, inv_freq)
+    rope_cos = torch.cos(freqs).contiguous()
+    rope_sin = torch.sin(freqs).contiguous()
+
+    q_in = torch.randn(n_hq, d, device=device, dtype=torch.bfloat16)
+    k_in = torch.randn(n_hkv, d, device=device, dtype=torch.bfloat16)
+    v_in = torch.randn(n_hkv, d, device=device, dtype=torch.bfloat16)
+    gate = torch.randn(n_hq, d, device=device, dtype=torch.bfloat16)
+    q_norm_w = torch.randn(d, device=device, dtype=torch.float32) * 0.2 + 1.0
+    k_norm_w = torch.randn(d, device=device, dtype=torch.float32) * 0.2 + 1.0
+    q_idx = torch.randn(4, 128, device=device, dtype=torch.float32) * 0.5
+
+    d_pos = torch.zeros((1,), device=device, dtype=torch.int32)
+    sel_tokens = torch.empty((2064,), device=device, dtype=torch.int32)
+    d_n_sel = torch.empty((1,), device=device, dtype=torch.int32)
+    q_int8_buf = torch.empty((4, 128), device=device, dtype=torch.int8)
+    q_scale_buf = torch.empty((4,), device=device, dtype=torch.float32)
+    top_super_buf = torch.empty((1024,), device=device, dtype=torch.int32)
+
+    q_rot_buf = torch.empty((n_hq, d), device=device, dtype=torch.float32)
+    n_splits = 4
+    partial_out = torch.empty((n_hq, n_splits, d), device=device, dtype=torch.float32)
+    partial_m = torch.empty((n_hq, n_splits), device=device, dtype=torch.float32)
+    partial_l = torch.empty((n_hq, n_splits), device=device, dtype=torch.float32)
+    out_cu = torch.empty((n_hq, d), device=device, dtype=torch.bfloat16)
+
+    for ctx_len in (512, 4096, 16384, 32768, 65536, 131072):
+        pos = ctx_len - 1
+        d_pos.fill_(pos)
+
+        qsa_mqa_indexer_select_dpos(
+            q_idx, k_pool_int8, k_pool_scale, k_super_int8, k_super_scale,
+            d_pos, sel_tokens, d_n_sel,
+            q_int8_buf=q_int8_buf, q_scale_buf=q_scale_buf, top_super_buf=top_super_buf,
+        )
+        qsa_decode_step_int4_dpos(
+            q_in, k_in, v_in, gate, q_norm_w, k_norm_w, rope_cos, rope_sin,
+            k_int4, v_int4, k_sc_f16, v_sc_f16, d_pos, sel_tokens, d_n_sel,
+            rope_dim=rope_dim, eps=eps, kq_scale=kq_scale, n_splits=n_splits,
+            q_rot_buf=q_rot_buf, partial_out=partial_out, partial_m=partial_m,
+            partial_l=partial_l, out=out_cu,
+        )
+
+        # Pure-PyTorch FP32 reference over selected tokens (with unquantized new K/V at `pos`)
+        n_sel_val = int(d_n_sel.item())
+        sel_long = sel_tokens[:n_sel_val].long()
+        assert (sel_long >= 0).all() and (sel_long <= pos).all(), f"Out-of-bounds token at ctx={ctx_len}"
+
+        q_f = q_in.float()
+        q_f = q_f * torch.rsqrt(q_f.pow(2).mean(dim=-1, keepdim=True) + eps) * q_norm_w
+        q_f = _apply_partial_rope_ref(q_f, rope_cos[pos], rope_sin[pos])
+
+        k_f = k_in.float()
+        k_f = k_f * torch.rsqrt(k_f.pow(2).mean(dim=-1, keepdim=True) + eps) * k_norm_w
+        k_f = _apply_partial_rope_ref(k_f, rope_cos[pos], rope_sin[pos])
+        v_f = v_in.float()
+
+        k_sel = _unpack_int4_kv_ref(k_int4[sel_long], k_sc_f16[sel_long])
+        v_sel = _unpack_int4_kv_ref(v_int4[sel_long], v_sc_f16[sel_long])
+        pos_mask = sel_long == pos
+        if pos_mask.any():
+            k_sel[pos_mask] = k_f
+            v_sel[pos_mask] = v_f
+
+        k_rep = k_sel.repeat_interleave(n_hq // n_hkv, dim=1).transpose(0, 1)
+        v_rep = v_sel.repeat_interleave(n_hq // n_hkv, dim=1).transpose(0, 1)
+        scores = torch.bmm(q_f.unsqueeze(1) * kq_scale, k_rep.transpose(1, 2)).squeeze(1)
+        probs = F.softmax(scores, dim=-1)
+        attn_out = torch.bmm(probs.unsqueeze(1), v_rep).squeeze(1)
+        out_ref = attn_out * torch.sigmoid(gate.float())
+
+        cos_int4 = _cos(out_cu, out_ref)
+
+        us_idx = _bench_us(
+            lambda: qsa_mqa_indexer_select_dpos(
+                q_idx, k_pool_int8, k_pool_scale, k_super_int8, k_super_scale,
+                d_pos, sel_tokens, d_n_sel,
+                q_int8_buf=q_int8_buf, q_scale_buf=q_scale_buf, top_super_buf=top_super_buf,
+            ),
+            warmup=10,
+            iters=100,
+        )
+        us_qsa = _bench_us(
+            lambda: qsa_decode_step_int4_dpos(
+                q_in, k_in, v_in, gate, q_norm_w, k_norm_w, rope_cos, rope_sin,
+                k_int4, v_int4, k_sc_f16, v_sc_f16, d_pos, sel_tokens, d_n_sel,
+                rope_dim=rope_dim, eps=eps, kq_scale=kq_scale, n_splits=n_splits,
+                q_rot_buf=q_rot_buf, partial_out=partial_out, partial_m=partial_m,
+                partial_l=partial_l, out=out_cu,
+            ),
+            warmup=10,
+            iters=100,
+        )
+        print(
+            f"  ctx={ctx_len:6d} (n_sel={n_sel_val:4d}): "
+            f"INT4 cos={cos_int4:.6f} (>= 0.995) | hier_idx={us_idx:6.2f} us | qsa_int4={us_qsa:6.2f} us"
+        )
+        assert cos_int4 >= 0.995, f"INT4 QSA cos too low at ctx={ctx_len}: {cos_int4}"
+    print("  [PASS] Native INT4 KV + 2-Level __dp4a Indexer verified across 512..128K context.")
+
+
+# =============================================================================
+# 8. Wave 4+5: Zero-Split CUDAGraph Multi-Step Replay with GPU `d_pos` Increment
+# =============================================================================
+
+
+def test_wave45_dpos_cudagraph_8steps(device: torch.device) -> None:
+    print("\n=== 8. Wave 4+5: Single-CUDAGraph 8-Step Replay with GPU `d_pos` ===")
+    torch.manual_seed(88)
+    n_hq, n_hkv, d, rope_dim = 16, 2, 256, 64
+    max_ctx = 4096
+    start_pos = 12  # crosses kpool=4 at pos=15,19 AND kpool=16 super-block at pos=15!
+
+    inv_freq = 1.0 / (10000000.0 ** (torch.arange(0, rope_dim, 2, device=device, dtype=torch.float32) / rope_dim))
+    freqs = torch.outer(torch.arange(max_ctx, device=device, dtype=torch.float32), inv_freq)
+    rope_cos = torch.cos(freqs).contiguous()
+    rope_sin = torch.sin(freqs).contiguous()
+
+    k_norm_idx = torch.randn(128, device=device, dtype=torch.float32) * 0.2 + 1.0
+    q_norm_idx = torch.randn(128, device=device, dtype=torch.float32) * 0.2 + 1.0
+    q_norm_w = torch.randn(d, device=device, dtype=torch.float32) * 0.2 + 1.0
+    k_norm_w = torch.randn(d, device=device, dtype=torch.float32) * 0.2 + 1.0
+
+    # Generate 8 distinct input steps
+    steps_inputs = [
+        (
+            torch.randn(128, device=device, dtype=torch.float32) * 0.5,
+            torch.randn(4, 128, device=device, dtype=torch.float32) * 0.5,
+            torch.randn(n_hq, d, device=device, dtype=torch.bfloat16),
+            torch.randn(n_hkv, d, device=device, dtype=torch.bfloat16),
+            torch.randn(n_hkv, d, device=device, dtype=torch.bfloat16),
+            torch.randn(n_hq, d, device=device, dtype=torch.bfloat16),
+        )
+        for _ in range(8)
+    ]
+
+    def _make_state():
+        return {
+            "d_pos": torch.tensor([start_pos], device=device, dtype=torch.int32),
+            "idx_k_ring": torch.zeros((4, 128), device=device, dtype=torch.float32),
+            "k_pool_int8": torch.zeros((max_ctx // 4, 128), device=device, dtype=torch.int8),
+            "k_pool_scale": torch.ones((max_ctx // 4,), device=device, dtype=torch.float32),
+            "k_super_int8": torch.zeros((max_ctx // 16, 128), device=device, dtype=torch.int8),
+            "k_super_scale": torch.ones((max_ctx // 16,), device=device, dtype=torch.float32),
+            "k_int4": torch.full((max_ctx, n_hkv, 128), 0x88, device=device, dtype=torch.uint8),
+            "v_int4": torch.full((max_ctx, n_hkv, 128), 0x88, device=device, dtype=torch.uint8),
+            "k_sc_f16": torch.ones((max_ctx, n_hkv, 8), device=device, dtype=torch.float16) * 0.05,
+            "v_sc_f16": torch.ones((max_ctx, n_hkv, 8), device=device, dtype=torch.float16) * 0.05,
+            "sel_tokens": torch.empty((2064,), device=device, dtype=torch.int32),
+            "d_n_sel": torch.empty((1,), device=device, dtype=torch.int32),
+            "q_int8_buf": torch.empty((4, 128), device=device, dtype=torch.int8),
+            "q_scale_buf": torch.empty((4,), device=device, dtype=torch.float32),
+            "top_super_buf": torch.empty((1024,), device=device, dtype=torch.int32),
+            "q_rot_buf": torch.empty((n_hq, d), device=device, dtype=torch.float32),
+            "partial_out": torch.empty((n_hq, 4, d), device=device, dtype=torch.float32),
+            "partial_m": torch.empty((n_hq, 4), device=device, dtype=torch.float32),
+            "partial_l": torch.empty((n_hq, 4), device=device, dtype=torch.float32),
+            "out": torch.empty((n_hq, d), device=device, dtype=torch.bfloat16),
+            "k_raw": torch.empty((128,), device=device, dtype=torch.float32),
+            "q_idx": torch.empty((4, 128), device=device, dtype=torch.float32),
+            "q_in": torch.empty((n_hq, d), device=device, dtype=torch.bfloat16),
+            "k_in": torch.empty((n_hkv, d), device=device, dtype=torch.bfloat16),
+            "v_in": torch.empty((n_hkv, d), device=device, dtype=torch.bfloat16),
+            "gate": torch.empty((n_hq, d), device=device, dtype=torch.bfloat16),
+        }
+
+    def _run_pipeline(st):
+        qsa_indexer_update_pool_dpos(
+            st["k_raw"], st["idx_k_ring"], k_norm_idx, rope_cos, rope_sin,
+            st["k_pool_int8"], st["k_pool_scale"], st["k_super_int8"], st["k_super_scale"],
+            st["d_pos"], rope_dim=rope_dim, eps=1e-6,
+        )
+        qsa_mqa_indexer_select_dpos(
+            st["q_idx"], st["k_pool_int8"], st["k_pool_scale"], st["k_super_int8"], st["k_super_scale"],
+            st["d_pos"], st["sel_tokens"], st["d_n_sel"],
+            q_norm_w=q_norm_idx, rope_cos_table=rope_cos, rope_sin_table=rope_sin,
+            rope_dim=rope_dim, eps=1e-6,
+            q_int8_buf=st["q_int8_buf"], q_scale_buf=st["q_scale_buf"], top_super_buf=st["top_super_buf"],
+        )
+        qsa_decode_step_int4_dpos(
+            st["q_in"], st["k_in"], st["v_in"], st["gate"], q_norm_w, k_norm_w, rope_cos, rope_sin,
+            st["k_int4"], st["v_int4"], st["k_sc_f16"], st["v_sc_f16"],
+            st["d_pos"], st["sel_tokens"], st["d_n_sel"],
+            rope_dim=rope_dim, eps=1e-6, n_splits=4,
+            q_rot_buf=st["q_rot_buf"], partial_out=st["partial_out"],
+            partial_m=st["partial_m"], partial_l=st["partial_l"], out=st["out"],
+        )
+        advance_d_pos(st["d_pos"])
+
+    # Eager run over 8 steps
+    st_eager = _make_state()
+    eager_outs = []
+    for k_raw, q_idx, q_in, k_in, v_in, gate in steps_inputs:
+        st_eager["k_raw"].copy_(k_raw)
+        st_eager["q_idx"].copy_(q_idx)
+        st_eager["q_in"].copy_(q_in)
+        st_eager["k_in"].copy_(k_in)
+        st_eager["v_in"].copy_(v_in)
+        st_eager["gate"].copy_(gate)
+        _run_pipeline(st_eager)
+        eager_outs.append(st_eager["out"].clone())
+
+    # Capture ONE CUDAGraph and replay 8 times!
+    st_cg = _make_state()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _run_pipeline(st_cg)
+    torch.cuda.current_stream().wait_stream(s)
+
+    # Reset state to exact start_pos before graph capture
+    st_cg["d_pos"].fill_(start_pos)
+    st_cg["idx_k_ring"].zero_()
+    st_cg["k_pool_int8"].zero_()
+    st_cg["k_pool_scale"].fill_(1.0)
+    st_cg["k_super_int8"].zero_()
+    st_cg["k_super_scale"].fill_(1.0)
+    st_cg["k_int4"].fill_(0x88)
+    st_cg["v_int4"].fill_(0x88)
+    st_cg["k_sc_f16"].fill_(0.05)
+    st_cg["v_sc_f16"].fill_(0.05)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _run_pipeline(st_cg)
+
+    # Reset state again so replay 0 starts cleanly at start_pos
+    st_cg["d_pos"].fill_(start_pos)
+    st_cg["idx_k_ring"].zero_()
+    st_cg["k_pool_int8"].zero_()
+    st_cg["k_pool_scale"].fill_(1.0)
+    st_cg["k_super_int8"].zero_()
+    st_cg["k_super_scale"].fill_(1.0)
+    st_cg["k_int4"].fill_(0x88)
+    st_cg["v_int4"].fill_(0x88)
+    st_cg["k_sc_f16"].fill_(0.05)
+    st_cg["v_sc_f16"].fill_(0.05)
+
+    cg_outs = []
+    for k_raw, q_idx, q_in, k_in, v_in, gate in steps_inputs:
+        st_cg["k_raw"].copy_(k_raw)
+        st_cg["q_idx"].copy_(q_idx)
+        st_cg["q_in"].copy_(q_in)
+        st_cg["k_in"].copy_(k_in)
+        st_cg["v_in"].copy_(v_in)
+        st_cg["gate"].copy_(gate)
+        g.replay()
+        cg_outs.append(st_cg["out"].clone())
+    torch.cuda.synchronize()
+
+    assert int(st_cg["d_pos"].item()) == start_pos + 8
+    assert int(st_eager["d_pos"].item()) == start_pos + 8
+    for step_i in range(8):
+        assert torch.equal(cg_outs[step_i], eager_outs[step_i]), f"CUDAGraph mismatch at step {step_i}!"
+    assert torch.equal(st_cg["k_pool_int8"], st_eager["k_pool_int8"])
+    assert torch.equal(st_cg["k_super_int8"], st_eager["k_super_int8"])
+    assert torch.equal(st_cg["k_int4"], st_eager["k_int4"])
+    assert torch.equal(st_cg["v_int4"], st_eager["v_int4"])
+    print(
+        f"  8-step single-CUDAGraph replay (pos {start_pos}->{start_pos+8}, crossing kpool=4 & kpool=16): "
+        f"100% BIT-EXACT (outputs + k_pool + k_super + k_int4 + v_int4 + d_pos)!"
+    )
+    print("  [PASS] Zero-Split d_pos CUDAGraph multi-step replay verified.")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required"
     device = torch.device("cuda")
@@ -508,6 +829,8 @@ def main() -> None:
     test_ple_engram(device)
     test_moe_ops(device)
     test_cudagraph_safety(device)
+    test_wave45_int4_kv_and_hier_indexer_128k(device)
+    test_wave45_dpos_cudagraph_8steps(device)
     print("\nALL QWEN4-35B-A3B OPS TESTS PASSED SUCCESSFULLY.")
 
 

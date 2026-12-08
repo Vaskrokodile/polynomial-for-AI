@@ -18,7 +18,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ggml_gemv_kernels import (
     GGML_BLOCK_INFO,
     gemv_gguf,
+    gemv_gguf_q8_1,
+    gemv_w4_g32_dp4a,
     moe_batched_gemv_gguf,
+    moe_batched_gemv_gguf_q8_1,
+    quantize_w4_g32,
+    quantize_x_q8_1,
     row_bytes_for_type,
 )
 
@@ -242,7 +247,158 @@ def main() -> None:
         )
         del w_exps_gpu, ref_w8, pinned_slots
 
-    print("\nALL 15 GGUF QUANT TYPES + TOP-8 MOE (VRAM & PINNED-RAM) + CUDAGRAPH TESTS PASSED!")
+    # ========================================================================
+    # 3. WAVE 4: 1-Cycle Hardware __dp4a Q8_1 vs OLD FP32 Scalar ([2048, 2048] T=1 & T=4 + W4_G32)
+    # ========================================================================
+    print("\n=== 3. WAVE 4: Hardware __dp4a Q8_1 vs OLD Scalar ([2048, 2048] B=1 & T=4 + W4_G32) ===")
+    x1_q8 = quantize_x_q8_1(x1_f32)
+    x4_q8 = quantize_x_q8_1(x4_f32)
+    t_q8_us = bench_graph_us(lambda: quantize_x_q8_1(x1_bf16, x1_q8))
+    print(f"  [BENCH] quantize_x_q8_1 (K=2048 BF16 -> Q8_1): {t_q8_us:.2f} us")
+    print(
+        f"  {'Type':<8s} | {'cos (T=1)':>9s} | {'cos (T=4)':>9s} | {'OLD us':>8s} | {'NEW us':>8s} | "
+        f"{'Speedup':>8s} | {'OLD GB/s':>9s} | {'NEW GB/s':>9s}"
+    )
+    print("  " + "-" * 88)
+
+    dp4a_types = [
+        QType.IQ2_S,
+        QType.IQ3_XXS,
+        QType.IQ3_S,
+        QType.Q4_K,
+        QType.Q5_K,
+        QType.Q6_K,
+        QType.Q8_0,
+    ]
+    for qt in dp4a_types:
+        raw_2k = make_valid_gguf_blocks(qt, 2048, 2048, rng)
+        w_ref_2k = torch.from_numpy(ref_dequant_f32(raw_2k, qt)).to(dev)
+        w_gpu_2k = torch.from_numpy(raw_2k).to(dev).contiguous()
+
+        out_old = torch.empty((2048,), device=dev, dtype=torch.float32)
+        out_new = torch.empty((2048,), device=dev, dtype=torch.float32)
+        out_new_bf = torch.empty((2048,), device=dev, dtype=torch.bfloat16)
+        out4_new = torch.empty((4, 2048), device=dev, dtype=torch.float32)
+
+        # Verify pre-quantized gemv_gguf_q8_1 (T=1 FP32, T=1 BF16, T=4 FP32) + use_dp4a=True wrapper
+        gemv_gguf_q8_1(w_gpu_2k, x1_q8, out_new, qt, 2048, 2048)
+        ref1 = w_ref_2k @ x1_f32
+        _, cos_t1 = check_accuracy(f"dp4a {qt.name} [2048,2048] T=1", out_new, ref1, max_abs_tol=1e9, min_cos=0.9995)
+
+        gemv_gguf(w_gpu_2k, x1_bf16, out_new_bf, qt, 2048, 2048, use_dp4a=True)
+        check_accuracy(f"dp4a {qt.name} [2048,2048] T=1 BF16", out_new_bf, ref1, max_abs_tol=1e9, min_cos=0.9995)
+
+        gemv_gguf_q8_1(w_gpu_2k, x4_q8, out4_new, qt, 2048, 2048)
+        ref4 = x4_f32 @ w_ref_2k.t()
+        _, cos_t4 = check_accuracy(f"dp4a {qt.name} [2048,2048] T=4", out4_new, ref4, max_abs_tol=1e9, min_cos=0.9995)
+
+        t_old_us = bench_graph_us(lambda: gemv_gguf(w_gpu_2k, x1_f32, out_old, qt, 2048, 2048, use_dp4a=False))
+        t_new_us = bench_graph_us(lambda: gemv_gguf_q8_1(w_gpu_2k, x1_q8, out_new, qt, 2048, 2048))
+        nbytes_old = w_gpu_2k.numel() + x1_f32.numel() * 4 + out_old.numel() * 4
+        nbytes_new = w_gpu_2k.numel() + x1_q8.numel() + out_new.numel() * 4
+        gb_old = (nbytes_old / 1e9) / (t_old_us / 1e6)
+        gb_new = (nbytes_new / 1e9) / (t_new_us / 1e6)
+        spd = t_old_us / t_new_us
+        print(
+            f"  {qt.name:<8s} | {cos_t1:>9.6f} | {cos_t4:>9.6f} | {t_old_us:>8.2f} | {t_new_us:>8.2f} | "
+            f"{spd:>7.2f}x | {gb_old:>9.1f} | {gb_new:>9.1f}"
+        )
+        del w_ref_2k, w_gpu_2k
+
+    # BONUS: W4_G32 Symmetric INT4 Group-32 __dp4a
+    w_hc_f32 = torch.randn((2048, 2048), device=dev, dtype=torch.float32) * 0.05
+    w4_q4, w4_sc = quantize_w4_g32(w_hc_f32)
+    # Exact dequantized W4_G32 reference
+    lo = (w4_q4 & 0x0F).to(torch.float32) - 8.0
+    hi = ((w4_q4 >> 4) & 0x0F).to(torch.float32) - 8.0
+    w4_deq = (torch.cat([lo.view(2048, 64, 16), hi.view(2048, 64, 16)], dim=-1) * w4_sc.float().unsqueeze(-1)).reshape(2048, 2048)
+
+    out_w4_1 = torch.empty((2048,), device=dev, dtype=torch.float32)
+    out_w4_4 = torch.empty((4, 2048), device=dev, dtype=torch.float32)
+    gemv_w4_g32_dp4a(w4_q4, w4_sc, x1_q8, out_w4_1, 2048, 2048)
+    gemv_w4_g32_dp4a(w4_q4, w4_sc, x4_q8, out_w4_4, 2048, 2048)
+    _, cos_w4_1 = check_accuracy("W4_G32 dp4a [2048,2048] T=1", out_w4_1, w4_deq @ x1_f32, max_abs_tol=1e9, min_cos=0.9995)
+    _, cos_w4_4 = check_accuracy("W4_G32 dp4a [2048,2048] T=4", out_w4_4, x4_f32 @ w4_deq.t(), max_abs_tol=1e9, min_cos=0.9995)
+    t_w4_us = bench_graph_us(lambda: gemv_w4_g32_dp4a(w4_q4, w4_sc, x1_q8, out_w4_1, 2048, 2048))
+    w4_bytes = w4_q4.numel() + w4_sc.numel() * 2 + x1_q8.numel() + out_w4_1.numel() * 4
+    w4_gbs = (w4_bytes / 1e9) / (t_w4_us / 1e6)
+    print(
+        f"  {'W4_G32':<8s} | {cos_w4_1:>9.6f} | {cos_w4_4:>9.6f} | {'--':>8s} | {t_w4_us:>8.2f} | "
+        f"{'--':>8s} | {'--':>9s} | {w4_gbs:>9.1f}"
+    )
+    del w_hc_f32, w4_q4, w4_sc, w4_deq
+
+    # ========================================================================
+    # 4. WAVE 4: Top-8 Batched MoE __dp4a Q8_1 (3D VRAM + Mixed ptr_table + T=4 + CUDAGraph)
+    # ========================================================================
+    print("\n=== 4. WAVE 4: Top-8 Batched MoE __dp4a Q8_1 (N_out=512, K=2048, VRAM + Mixed ptr_table) ===")
+    print(
+        f"  {'Type':<8s} | {'VRAM cos':>9s} | {'MixPtr cos':>10s} | {'T=4 cos':>9s} | "
+        f"{'OLD us':>8s} | {'NEW us':>8s} | {'Speedup':>8s} | {'NEW GB/s':>9s}"
+    )
+    print("  " + "-" * 90)
+    x_per_exp = torch.randn((top_k, K_moe), device=dev, dtype=torch.float32)
+    x_per_q8 = quantize_x_q8_1(x_per_exp)
+    x_t4_per = torch.randn((4, top_k, K_moe), device=dev, dtype=torch.float32)
+    x_t4_per_q8 = quantize_x_q8_1(x_t4_per)
+
+    for qt in dp4a_types:
+        rb = row_bytes_for_type(qt, K_moe)
+        stride = N_out * rb
+        raw_exps = make_valid_gguf_blocks(qt, n_experts * N_out, K_moe, rng).reshape(n_experts, N_out, rb)
+        w_exps_gpu = torch.from_numpy(raw_exps).to(dev).contiguous()
+        ref_w8 = torch.stack(
+            [torch.from_numpy(ref_dequant_f32(raw_exps[e], qt)).to(dev) for e in expert_ids_cpu],
+            dim=0,
+        )
+
+        # 4A. Broadcast T=1
+        out_v = torch.empty((top_k, N_out), device=dev, dtype=torch.float32)
+        moe_batched_gemv_gguf_q8_1(w_exps_gpu, x1_q8, expert_ids_gpu, out_v, qt, N_out, K_moe, top_k, stride)
+        ref_b1 = torch.einsum("enk,k->en", ref_w8, x1_f32)
+        _, cos_v = check_accuracy(f"MoE dp4a {qt.name} VRAM", out_v, ref_b1, max_abs_tol=1e9, min_cos=0.9995)
+
+        # 4B. Per-expert T=1 (down_proj pattern!)
+        out_p1 = torch.empty((top_k, N_out), device=dev, dtype=torch.float32)
+        moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_per_q8, expert_ids_gpu, out_p1, qt, N_out, K_moe, top_k, stride)
+        check_accuracy(f"MoE dp4a {qt.name} per-exp", out_p1, torch.einsum("enk,ek->en", ref_w8, x_per_exp), max_abs_tol=1e9, min_cos=0.9995)
+
+        # 4C. Per-expert T=4 (MTP!)
+        out_t4 = torch.empty((4, top_k, N_out), device=dev, dtype=torch.float32)
+        moe_batched_gemv_gguf_q8_1(w_exps_gpu, x_t4_per_q8, expert_ids_gpu, out_t4, qt, N_out, K_moe, top_k, stride)
+        _, cos_t4 = check_accuracy(f"MoE dp4a {qt.name} T=4", out_t4, torch.einsum("enk,tek->ten", ref_w8, x_t4_per), max_abs_tol=1e9, min_cos=0.9995)
+
+        # 4D. Mixed 4 VRAM + 4 PinnedRAM ptr_table
+        pinned_slots = []
+        ptrs = []
+        for s_idx, e_id in enumerate(expert_ids_cpu):
+            if s_idx < 4:
+                ptrs.append(w_exps_gpu[int(e_id)].data_ptr())
+            else:
+                p_buf = torch.from_numpy(raw_exps[int(e_id)].copy()).pin_memory()
+                pinned_slots.append(p_buf)
+                ptrs.append(p_buf.data_ptr())
+        ptr_table_gpu = torch.tensor(ptrs, device=dev, dtype=torch.int64)
+        out_mix = torch.empty((top_k, N_out), device=dev, dtype=torch.float32)
+        moe_batched_gemv_gguf(None, x1_f32, None, out_mix, qt, N_out, K_moe, top_k, 0, ptr_table=ptr_table_gpu, use_dp4a=True)
+        _, cos_m = check_accuracy(f"MoE dp4a {qt.name} MixPtr", out_mix, ref_b1, max_abs_tol=1e9, min_cos=0.9995)
+
+        # 4E. CUDAGraph OLD vs NEW benchmark
+        t_old_m = bench_graph_us(
+            lambda: moe_batched_gemv_gguf(w_exps_gpu, x1_f32, expert_ids_gpu, out_v, qt, N_out, K_moe, top_k, stride, use_dp4a=False)
+        )
+        t_new_m = bench_graph_us(
+            lambda: moe_batched_gemv_gguf_q8_1(w_exps_gpu, x1_q8, expert_ids_gpu, out_v, qt, N_out, K_moe, top_k, stride)
+        )
+        moe_bytes = top_k * stride + x1_q8.numel() + top_k * N_out * 4
+        moe_gbs = (moe_bytes / 1e9) / (t_new_m / 1e6)
+        print(
+            f"  {qt.name:<8s} | {cos_v:>9.6f} | {cos_m:>10.6f} | {cos_t4:>9.6f} | "
+            f"{t_old_m:>8.2f} | {t_new_m:>8.2f} | {t_old_m/t_new_m:>7.2f}x | {moe_gbs:>9.1f}"
+        )
+        del w_exps_gpu, ref_w8, pinned_slots
+
+    print("\nALL 15 GGUF QUANT TYPES + WAVE 4 __DP4A Q8_1 + W4_G32 + TOP-8 MOE + CUDAGRAPH TESTS PASSED!")
 
 
 if __name__ == "__main__":
