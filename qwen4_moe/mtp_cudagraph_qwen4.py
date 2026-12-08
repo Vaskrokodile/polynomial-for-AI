@@ -691,9 +691,10 @@ class Qwen4MTPCUDAGraphEngine:
         M = self.M
 
         # 1-Read T=4 backbone projections!
-        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if eng.use_dp4a else None
-        wqkvz = bb["attn_qkv_gate.weight"]
-        eng._gemv_maybe_dp4a(wqkvz, cur_m4, x_q8, self._gdn_qkvz_m4, wqkvz.shape[1], eng.n_embd)
+        need_q8 = eng.use_dp4a or eng.compress_backbone_w4
+        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if need_q8 else None
+        qkvz_m = eng.ssm_conv_dim + eng.ssm_num_v_heads * eng.ssm_head_dim
+        eng._gemv_backbone_w45(il, "attn_qkv_gate.weight", cur_m4, x_q8, self._gdn_qkvz_m4, qkvz_m, eng.n_embd)
         wba = bb["ssm_beta_alpha.weight"]
         gemv_gguf(wba.data, cur_m4, self._gdn_ba_m4, wba.ggml_type_id, 2 * eng.ssm_num_v_heads, eng.n_embd)
 
@@ -728,9 +729,8 @@ class Qwen4MTPCUDAGraphEngine:
                 self._gdn_s_ckpts[il][m].copy_(st.state_s)
 
         # 1-Read T=4 output projection!
-        wout = bb["ssm_out.weight"]
-        out_q8 = quantize_x_q8_1(self._gdn_out_m4, self._x_q8_m4_4096) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(wout, self._gdn_out_m4, out_q8, self._block_out_m4, eng.n_embd, wout.shape[0])
+        out_q8 = quantize_x_q8_1(self._gdn_out_m4, self._x_q8_m4_4096) if need_q8 else None
+        eng._gemv_backbone_w45(il, "ssm_out.weight", self._gdn_out_m4, out_q8, self._block_out_m4, eng.n_embd, eng.ssm_num_v_heads * eng.ssm_head_dim)
         return self._block_out_m4
 
     def _run_qsa_m4(self, il: int, cur_m4: torch.Tensor) -> torch.Tensor:
@@ -740,13 +740,13 @@ class Qwen4MTPCUDAGraphEngine:
         M = self.M
 
         # 1-Read T=4 Indexer + Q/K/V projections!
-        gemv_gguf(bb["indexer.k_proj.weight"].data, cur_m4, self._idx_k_raw_m4, bb["indexer.k_proj.weight"].ggml_type_id, eng.idx_dim, eng.n_embd)
-        gemv_gguf(bb["indexer.q_proj.weight"].data, cur_m4, self._idx_q_m4, bb["indexer.q_proj.weight"].ggml_type_id, eng.n_idx_head * eng.idx_dim, eng.n_embd)
-
-        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(bb["attn_q.weight"], cur_m4, x_q8, self._qsa_qfull_m4, eng.n_head_q * 2 * eng.head_dim, eng.n_embd)
-        eng._gemv_maybe_dp4a(bb["attn_k.weight"], cur_m4, x_q8, self._qsa_k_m4, eng.n_head_kv * eng.head_dim, eng.n_embd)
-        eng._gemv_maybe_dp4a(bb["attn_v.weight"], cur_m4, x_q8, self._qsa_v_m4, eng.n_head_kv * eng.head_dim, eng.n_embd)
+        need_q8 = eng.use_dp4a or eng.compress_backbone_w4
+        x_q8 = quantize_x_q8_1(cur_m4, self._x_q8_m4_2048) if need_q8 else None
+        eng._gemv_backbone_w45(il, "indexer.k_proj.weight", cur_m4, x_q8, self._idx_k_raw_m4, eng.idx_dim, eng.n_embd)
+        eng._gemv_backbone_w45(il, "indexer.q_proj.weight", cur_m4, x_q8, self._idx_q_m4, eng.n_idx_head * eng.idx_dim, eng.n_embd)
+        eng._gemv_backbone_w45(il, "attn_q.weight", cur_m4, x_q8, self._qsa_qfull_m4, eng.n_head_q * 2 * eng.head_dim, eng.n_embd)
+        eng._gemv_backbone_w45(il, "attn_k.weight", cur_m4, x_q8, self._qsa_k_m4, eng.n_head_kv * eng.head_dim, eng.n_embd)
+        eng._gemv_backbone_w45(il, "attn_v.weight", cur_m4, x_q8, self._qsa_v_m4, eng.n_head_kv * eng.head_dim, eng.n_embd)
 
         assert st.k_pool_int8 is not None and st.k_super_int8 is not None
         for m in range(M):
@@ -848,8 +848,8 @@ class Qwen4MTPCUDAGraphEngine:
 
         # 1-Read T=4 output projection!
         qsa_flat = self._qsa_out_m4.view(M, eng.n_head_q * eng.head_dim)
-        out_q8 = quantize_x_q8_1(qsa_flat, self._x_q8_m4_4096) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(bb["attn_output.weight"], qsa_flat, out_q8, self._block_out_m4, eng.n_embd, eng.n_head_q * eng.head_dim)
+        out_q8 = quantize_x_q8_1(qsa_flat, self._x_q8_m4_4096) if need_q8 else None
+        eng._gemv_backbone_w45(il, "attn_output.weight", qsa_flat, out_q8, self._block_out_m4, eng.n_embd, eng.n_head_q * eng.head_dim)
         return self._block_out_m4
 
     def _run_moe_m4_coalesced(self, il: int, cur_m4: torch.Tensor) -> torch.Tensor:
@@ -903,11 +903,12 @@ class Qwen4MTPCUDAGraphEngine:
         )
 
         # 4. 1-Read T=4 Shared Expert + Sigmoid Gate
-        eng._gemv_maybe_dp4a(bb["ffn_gate_shexp.weight"], cur_m4, self._x_q8_m4_2048, self._sh_gate_m4, eng.n_ff_shexp, eng.n_embd)
-        eng._gemv_maybe_dp4a(bb["ffn_up_shexp.weight"], cur_m4, self._x_q8_m4_2048, self._sh_up_m4, eng.n_ff_shexp, eng.n_embd)
+        need_q8 = eng.use_dp4a or eng.compress_backbone_w4
+        eng._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_gate_m4, eng.n_ff_shexp, eng.n_embd)
+        eng._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur_m4, self._x_q8_m4_2048, self._sh_up_m4, eng.n_ff_shexp, eng.n_embd)
         moe_swiglu_fuse(self._sh_gate_m4, self._sh_up_m4, out=self._sh_act_m4)
-        sh_q8 = quantize_x_q8_1(self._sh_act_m4, self._x_q8_m4_512) if eng.use_dp4a else None
-        eng._gemv_maybe_dp4a(bb["ffn_down_shexp.weight"], self._sh_act_m4, sh_q8, self._sh_down_m4, eng.n_embd, eng.n_ff_shexp)
+        sh_q8 = quantize_x_q8_1(self._sh_act_m4, self._x_q8_m4_512) if need_q8 else None
+        eng._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act_m4, sh_q8, self._sh_down_m4, eng.n_embd, eng.n_ff_shexp)
 
         torch.mv(cur_m4.float(), bb["ffn_gate_inp_shexp.weight"].data, out=self._sh_gate_scalar_m4)
         for m in range(M):

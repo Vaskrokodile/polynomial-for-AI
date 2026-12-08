@@ -99,6 +99,62 @@ __device__ __forceinline__ float ld_x(const void* x_ptr, int idx, int x_is_bf16)
     return __ldg(reinterpret_cast<const float*>(x_ptr) + idx);
 }
 
+struct __align__(4) BlockQ8_1 {
+    unsigned short d_f16;
+    unsigned short s_f16;
+    int qs[8];
+};
+
+__device__ __forceinline__ int dp4a(int a, int b, int c) {
+    int out;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+
+__device__ __forceinline__ unsigned short f32_to_fp16(float f) {
+    unsigned short out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(f));
+    return out;
+}
+
+__device__ __forceinline__ float warp_reduce_max_all_c2f(float val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+    }
+    return val;
+}
+
+__device__ __forceinline__ int warp_reduce_sum_int_all_c2f(int val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, off);
+    }
+    return val;
+}
+
+__device__ __forceinline__ void warp_quantize_q8_1_c2f(float v, int lane, BlockQ8_1* dst) {
+    float amax = warp_reduce_max_all_c2f(fabsf(v));
+    float d_sc = amax * (1.0f / 127.0f);
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    int q_sum = warp_reduce_sum_int_all_c2f(q);
+
+    unsigned int b0 = (unsigned int)(q & 0xFF);
+    unsigned int b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+    unsigned int b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+    unsigned int b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+    if ((lane & 3) == 0) {
+        dst->qs[lane >> 2] = (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (lane == 0) {
+        dst->d_f16 = f32_to_fp16(d_sc);
+        dst->s_f16 = f32_to_fp16(d_sc * (float)q_sum);
+    }
+}
+
 // ============================================================================
 // Chunked Q5_K Row Dequantizer (for fast offline SVD build)
 // Grid: (n_rows,), Block: (256,) -> 1 block per row, 32 threads per 256-elem block
@@ -154,27 +210,36 @@ extern "C" __global__ void dequant_q5_k_rows_kernel(
 }
 
 // ============================================================================
-// Stage 1a: z[r] = dot(V_64[r, 0..K-1], x[0..K-1])  (Grid: (64,), Block: (128,))
+// Stage 1a: z[r] = dot(V_r[r, 0..K-1], x) + Fused x -> BlockQ8_1 (ZERO extra launch!)
+// Grid: (max(rank, K/32),), Block: (128,)
 // ============================================================================
-extern "C" __global__ void c2f_project_z_kernel(
+extern "C" __global__ void c2f_project_z_q8_kernel(
     const unsigned short* __restrict__ V_fp16,  // [rank, K] FP16
     const void* __restrict__ x_ptr,             // [K] FP32 or BF16
     float* __restrict__ z_out,                  // [rank] FP32
+    BlockQ8_1* __restrict__ x_q8_out,           // [K / 32] BlockQ8_1
     int rank,
     int K,
     int x_is_bf16
 ) {
     int r = blockIdx.x;
-    if (r >= rank) return;
     int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    // Fused Q8_1 quantization of x[r*32 .. r*32+31] by warp 0 for r < K/32
+    if (warp == 0 && r < (K >> 5)) {
+        float xv = ld_x(x_ptr, (r << 5) + lane, x_is_bf16);
+        warp_quantize_q8_1_c2f(xv, lane, x_q8_out + r);
+    }
+
+    if (r >= rank) return;
     const unsigned short* v_row = V_fp16 + (long long)r * K;
 
     float acc = 0.0f;
     for (int k = tid; k < K; k += blockDim.x) {
         acc += fp16_to_f32(__ldg(v_row + k)) * ld_x(x_ptr, k, x_is_bf16);
     }
-    int lane = tid & 31;
-    int warp = tid >> 5;
     acc = warp_reduce_sum(acc);
     __shared__ float smem[4];
     if (lane == 0) smem[warp] = acc;
@@ -228,19 +293,25 @@ extern "C" __global__ void c2f_stage1_int4_top512_kernel(
     int r1 = row_start, r2 = row_start;
 
     for (int row = row_start + tid; row < row_end; row += blockDim.x) {
-        const int* qw = U_qweight + (long long)row * n_words;
+        const uint4* qw4 = reinterpret_cast<const uint4*>(U_qweight + (long long)row * n_words);
+        int n_vec4 = n_words >> 2;
         float dot = 0.0f;
-        for (int w = 0; w < n_words; ++w) {
-            unsigned int packed = (unsigned int)__ldg(qw + w);
-            int base = w * 8;
-            dot += (float)(packed & 0xFu) * smem_z[base + 0];
-            dot += (float)((packed >> 4) & 0xFu) * smem_z[base + 1];
-            dot += (float)((packed >> 8) & 0xFu) * smem_z[base + 2];
-            dot += (float)((packed >> 12) & 0xFu) * smem_z[base + 3];
-            dot += (float)((packed >> 16) & 0xFu) * smem_z[base + 4];
-            dot += (float)((packed >> 20) & 0xFu) * smem_z[base + 5];
-            dot += (float)((packed >> 24) & 0xFu) * smem_z[base + 6];
-            dot += (float)((packed >> 28) & 0xFu) * smem_z[base + 7];
+        for (int v = 0; v < n_vec4; ++v) {
+            uint4 pk4 = __ldg(qw4 + v);
+            unsigned int words[4] = {pk4.x, pk4.y, pk4.z, pk4.w};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                unsigned int packed = words[u];
+                int base = ((v << 2) + u) * 8;
+                dot += (float)(packed & 0xFu) * smem_z[base + 0];
+                dot += (float)((packed >> 4) & 0xFu) * smem_z[base + 1];
+                dot += (float)((packed >> 8) & 0xFu) * smem_z[base + 2];
+                dot += (float)((packed >> 12) & 0xFu) * smem_z[base + 3];
+                dot += (float)((packed >> 16) & 0xFu) * smem_z[base + 4];
+                dot += (float)((packed >> 20) & 0xFu) * smem_z[base + 5];
+                dot += (float)((packed >> 24) & 0xFu) * smem_z[base + 6];
+                dot += (float)((packed >> 28) & 0xFu) * smem_z[base + 7];
+            }
         }
         float sc = fp16_to_f32(__ldg(U_scales + row));
         float zr = fp16_to_f32(__ldg(U_zeros + row));
@@ -305,20 +376,19 @@ extern "C" __global__ void c2f_stage1_int4_top512_kernel(
 }
 
 // ============================================================================
-// Stage 2: Exact Q5_K Dot Product on (256 Stage-1 cands + 512 Hot tokens = 768)
-// Grid: ((n_total + 3) / 4,), Block: (128,) -> 4 warps/block, 1 warp per candidate
+// Stage 2: Exact __dp4a Q8_1 x Q5_K Dot Product on (512 Stage-1 + n_hot Hot)
+// Grid: ((n_total + 3) / 4,), Block: (128,) -> 4 warps/block, 1 warp/candidate
 // ============================================================================
-extern "C" __global__ void c2f_stage2_q5_k_kernel(
+extern "C" __global__ void c2f_stage2_q5_k_dp4a_kernel(
     const unsigned char* __restrict__ W_bytes,  // [V, (K/256)*176] Q5_K
-    const void* __restrict__ x_ptr,             // [K] FP32 or BF16
+    const BlockQ8_1* __restrict__ x_q8,         // [K / 32] BlockQ8_1
     const int* __restrict__ cand_ids,           // [n_cand] int32
     const int* __restrict__ hot_ids,            // [n_hot] int32
     int* __restrict__ out_tok_ids,              // [n_cand + n_hot] int32
     float* __restrict__ out_logits,             // [n_cand + n_hot] FP32
     int K,
     int n_cand,
-    int n_hot,
-    int x_is_bf16
+    int n_hot
 ) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -330,39 +400,45 @@ extern "C" __global__ void c2f_stage2_q5_k_kernel(
     int n_blocks = K >> 8;
     const unsigned char* row_ptr = W_bytes + (long long)tok_id * (long long)n_blocks * 176;
 
-    int il = lane >> 3;
-    int ir = lane & 7;
-    int is = 2 * il;
-    int ql_off = 32 * il + 4 * ir;
-    int qh_off = 4 * ir;
-    unsigned char hm1 = (unsigned char)(1u << (2 * il));
-    unsigned char hm2 = (unsigned char)(1u << (2 * il + 1));
+    int sb = lane >> 4;
+    int j = (lane >> 2) & 3;
+    int sub = lane & 3;
 
     float acc = 0.0f;
-    for (int b = 0; b < n_blocks; ++b) {
+    for (int b = sb; b < n_blocks; b += 2) {
         const unsigned char* blk = row_ptr + (long long)b * 176;
-        float dall = ld_f16(blk);
+        float d = ld_f16(blk);
         float dmin = ld_f16(blk + 2);
-        const unsigned char* sc_ptr = blk + 4;
-        const unsigned char* qh = blk + 16 + qh_off;
-        const unsigned char* ql = blk + 48 + ql_off;
-
         unsigned char sc0, m0, sc1, m1;
-        get_scale_min_k4(is + 0, sc_ptr, sc0, m0);
-        get_scale_min_k4(is + 1, sc_ptr, sc1, m1);
-        float d1 = dall * (float)sc0, mv1 = dmin * (float)m0;
-        float d2 = dall * (float)sc1, mv2 = dmin * (float)m1;
+        get_scale_min_k4(2 * j,     blk + 4, sc0, m0);
+        get_scale_min_k4(2 * j + 1, blk + 4, sc1, m1);
 
-        int k0 = (b << 8) + 64 * il + 4 * ir;
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            unsigned char qv = __ldg(ql + l);
-            unsigned char hv = __ldg(qh + l);
-            float w0 = d1 * (float)((qv & 0xFu) + ((hv & hm1) ? 16u : 0u)) - mv1;
-            float w1 = d2 * (float)((qv >> 4)   + ((hv & hm2) ? 16u : 0u)) - mv2;
-            acc += w0 * ld_x(x_ptr, k0 + l, x_is_bf16);
-            acc += w1 * ld_x(x_ptr, k0 + 32 + l, x_is_bf16);
+        int2 vl = __ldg((const int2*)(blk + 48 + 32 * j + 8 * sub));
+        int2 vh = __ldg((const int2*)(blk + 16 + 8 * sub));
+        int vh0 = vh.x >> (2 * j);
+        int vh1 = vh.y >> (2 * j);
+
+        int w0 = (vl.x & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+        int w1 = (vl.y & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+        int w2 = ((vl.x >> 4) & 0x0F0F0F0F) | ((vh0 << 3) & 0x10101010);
+        int w3 = ((vl.y >> 4) & 0x0F0F0F0F) | ((vh1 << 3) & 0x10101010);
+
+        float d_sc0 = d * (float)sc0;
+        float d_sc1 = d * (float)sc1;
+        float dm_m0 = dmin * (float)m0;
+        float dm_m1 = dmin * (float)m1;
+
+        const BlockQ8_1* bq0 = x_q8 + (b << 3) + 2 * j;
+        const BlockQ8_1* bq1 = bq0 + 1;
+        int dot0 = dp4a(w1, __ldg(&bq0->qs[2 * sub + 1]), dp4a(w0, __ldg(&bq0->qs[2 * sub]), 0));
+        int dot1 = dp4a(w3, __ldg(&bq1->qs[2 * sub + 1]), dp4a(w2, __ldg(&bq1->qs[2 * sub]), 0));
+        float c = d_sc0 * fp16_to_f32(__ldg(&bq0->d_f16)) * (float)dot0
+                + d_sc1 * fp16_to_f32(__ldg(&bq1->d_f16)) * (float)dot1;
+        if (sub == 0) {
+            c -= dm_m0 * fp16_to_f32(__ldg(&bq0->s_f16))
+               + dm_m1 * fp16_to_f32(__ldg(&bq1->s_f16));
         }
+        acc += c;
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -647,6 +723,7 @@ class C2FLMHeadQwen4:
 
         # Pre-allocated scratch buffers (100% CUDAGraph-safe, zero runtime allocations)
         self._z_buf = torch.empty((self.rank,), device=dev, dtype=torch.float32)
+        self._x_q8_buf = torch.empty(((self.K // 32) * 36,), device=dev, dtype=torch.uint8)
         self._cand_ids = torch.empty((self.n_cand,), device=dev, dtype=torch.int32)
         self._stage2_tok_ids = torch.empty((self.n_total,), device=dev, dtype=torch.int32)
         self._stage2_logits = torch.empty((self.n_total,), device=dev, dtype=torch.float32)
@@ -693,11 +770,13 @@ class C2FLMHeadQwen4:
         x_is_bf16 = 1 if x_flat.dtype == torch.bfloat16 else 0
 
         mod = _get_c2f_module()
-        # Stage 1a: z = V_64 @ x
-        mod.get_kernel("c2f_project_z_kernel").launch(
-            (self.rank,), (128,), (self.V_64, x_flat, self._z_buf, self.rank, self.K, x_is_bf16)
+        # Stage 1a: z = V_r @ x + Fused x -> BlockQ8_1 (ZERO extra launch!)
+        mod.get_kernel("c2f_project_z_q8_kernel").launch(
+            (max(self.rank, self.K // 32),),
+            (128,),
+            (self.V_64, x_flat, self._z_buf, self._x_q8_buf, self.rank, self.K, x_is_bf16),
         )
-        # Stage 1b: INT4 U_r_perm @ z -> 512 candidates (Top-2 per stride-256 block)
+        # Stage 1b: Coalesced uint4 INT4 U_r_perm @ z -> 512 candidates (Top-2 per stride-256 block)
         mod.get_kernel("c2f_stage1_int4_top512_kernel").launch(
             (256,),
             (256,),
@@ -712,13 +791,13 @@ class C2FLMHeadQwen4:
                 self.rank,
             ),
         )
-        # Stage 2: Exact Q5_K dot product on 256 Stage-1 + 512 Hot tokens
-        mod.get_kernel("c2f_stage2_q5_k_kernel").launch(
+        # Stage 2: Exact __dp4a Q8_1 x Q5_K dot product on 512 Stage-1 + n_hot Hot tokens
+        mod.get_kernel("c2f_stage2_q5_k_dp4a_kernel").launch(
             ((self.n_total + 3) // 4,),
             (128,),
             (
                 W_lm_bytes,
-                x_flat,
+                self._x_q8_buf,
                 self._cand_ids,
                 self.hot_ids,
                 self._stage2_tok_ids,
@@ -726,7 +805,6 @@ class C2FLMHeadQwen4:
                 self.K,
                 self.n_cand,
                 self.n_hot,
-                x_is_bf16,
             ),
         )
         # Stage 2 Argmax
@@ -750,6 +828,31 @@ def _bench_us(fn, warmup: int = 20, iters: int = 100) -> float:
     e1.record()
     torch.cuda.synchronize()
     return e0.elapsed_time(e1) * 1000.0 / iters
+
+
+def _bench_graph_us(fn, warmup: int = 10, iters: int = 100) -> float:
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(warmup):
+            fn()
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for _ in range(iters):
+            fn()
+    torch.cuda.synchronize()
+    g.replay()
+    torch.cuda.synchronize()
+    e0 = torch.cuda.Event(enable_timing=True)
+    e1 = torch.cuda.Event(enable_timing=True)
+    e0.record()
+    for _ in range(5):
+        g.replay()
+    e1.record()
+    torch.cuda.synchronize()
+    return e0.elapsed_time(e1) * 1000.0 / (5 * iters)
 
 
 @torch.no_grad()
@@ -831,20 +934,22 @@ def run_verification(
             hits_by_cat[cat] += 1
             total_hits += 1
 
-    # Microbenchmarks
+    # Microbenchmarks (Eager + CUDAGraph)
     h0 = queries[0]
     us_c2f = _bench_us(lambda: c2f.forward(h0, W_lm_gpu, ggml_type_name), warmup=20, iters=100)
+    us_c2f_graph = _bench_graph_us(lambda: c2f.forward(h0, W_lm_gpu, ggml_type_name), warmup=10, iters=100)
     us_full = _bench_us(lambda: gemv_gguf(W_lm_gpu, h0, full_out, ggml_type_name, V, K), warmup=10, iters=50)
-    speedup = us_full / us_c2f
+    speedup = us_full / us_c2f_graph
 
     acc_all = 100.0 * total_hits / len(queries)
-    print("\n=== C2F-64 LM Head Verification Results (Qwen4-35B-A3B, V=248320, Q5_K) ===")
+    print(f"\n=== C2F-{c2f.rank} + Hot-{c2f.n_hot} LM Head Verification Results (Qwen4-35B-A3B, V=248320, Q5_K __dp4a) ===")
     for cat in ("realistic_peaked", "hot_bpe", "gaussian_manifold"):
         print(f"  {cat:18s}: {hits_by_cat[cat]:3d}/{tot_by_cat[cat]:3d} ({100.0*hits_by_cat[cat]/tot_by_cat[cat]:.1f}%)")
     print(f"  OVERALL Top-1 Exact Match: {total_hits}/{len(queries)} ({acc_all:.2f}%)")
-    print(f"  C2F-64 (Stage-1 + Stage-2): {us_c2f:7.2f} us")
+    print(f"  C2F-{c2f.rank} Eager (S1+S2):      {us_c2f:7.2f} us")
+    print(f"  C2F-{c2f.rank} CUDAGraph (S1+S2):  {us_c2f_graph:7.2f} us")
     print(f"  Full Q5_K output.weight:    {us_full:7.2f} us")
-    print(f"  Speedup:                    {speedup:7.2f}x")
+    print(f"  Speedup (vs Full Q5_K):     {speedup:7.2f}x")
     print(
         f"  VRAM Footprint:             {c2f.vram_bytes / (1000*1000):.2f} MB "
         f"(vs {n_bytes / (1000*1000):.2f} MB full Q5_K = {n_bytes / c2f.vram_bytes:.1f}x smaller)"

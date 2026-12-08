@@ -89,6 +89,20 @@ from expert_cache import (  # noqa: E402
     ensure_expert_location_meta,
     _StagedExpertEntry,
 )
+from qsa_fast_int4_kernels import (  # noqa: E402
+    QSAFastInt4Scratch,
+    qsa_decode_step_int4_fast_dpos,
+)
+from fused_moe_w4_kernels import (  # noqa: E402
+    moe_fused_gate_up_swiglu_q8_1,
+    w4_g32_dual_gate_up_swiglu_q8_1,
+)
+from fused_arch_kernels import (  # noqa: E402
+    gdn_decode_step_bf16_fused,
+    hc_combine_and_rmsnorm_q8_1,
+    hc_w4_up_and_mix_pre,
+    moe_router_topk_vram_aware,
+)
 
 
 # GGML IQ4_NL 16-entry non-linear LUT (matches ggml_gemv_kernels.py)
@@ -147,9 +161,14 @@ class Qwen4MoEEngine:
         tau_cold: float = 0.0,
         use_dp4a: bool = False,
         compress_hc_w4: bool = False,
+        compress_backbone_w4: bool = False,
+        token_embd_on_cpu: bool = False,
         kv_mode: str = "int8",
         adaptive_topk_tau: float = 1.0,
         adaptive_topk_min_k: int = 4,
+        use_wave8_ultra: bool = False,
+        vram_router_mode: str = "exact",
+        qsa_top_k: int = 2048,
         profile_expert_freqs: bool = False,
         verbose: bool = True,
     ) -> None:
@@ -163,10 +182,16 @@ class Qwen4MoEEngine:
         self.tau_cold = float(tau_cold)
         self.use_dp4a = bool(use_dp4a)
         self.compress_hc_w4 = bool(compress_hc_w4)
+        self.compress_backbone_w4 = bool(compress_backbone_w4)
+        self.token_embd_on_cpu = bool(token_embd_on_cpu)
         self.kv_mode = str(kv_mode).lower()
         assert self.kv_mode in ("int8", "int4"), f"Unsupported kv_mode={kv_mode!r}, expected 'int8' or 'int4'"
         self.adaptive_topk_tau = float(adaptive_topk_tau)
         self.adaptive_topk_min_k = int(adaptive_topk_min_k)
+        self.use_wave8_ultra = bool(use_wave8_ultra)
+        self.vram_router_mode = str(vram_router_mode).lower()
+        assert self.vram_router_mode in ("exact", "vram_tail", "vram_only"), f"Invalid vram_router_mode={vram_router_mode!r}"
+        self.qsa_top_k = int(qsa_top_k)
         self.profile_expert_freqs = bool(profile_expert_freqs)
         self.verbose = verbose
 
@@ -177,6 +202,7 @@ class Qwen4MoEEngine:
                 vram_expert_budget_gb=vram_expert_budget_gb,
                 load_mtp=load_mtp,
                 mtp_on_vram=mtp_on_vram,
+                token_embd_on_cpu=self.token_embd_on_cpu,
                 device=device,
                 verbose=verbose,
             )
@@ -241,8 +267,9 @@ class Qwen4MoEEngine:
         self.rope_cos = torch.cos(freqs).contiguous()
         self.rope_sin = torch.sin(freqs).contiguous()
 
-        # IQ4_NL LUT on GPU for fast 1-row token embedding lookup
+        # IQ4_NL LUT on GPU & CPU for fast 1-row token embedding lookup (supports token_embd_on_cpu=True!)
         self._iq4_lut = torch.tensor(_IQ4_NL_LUT, device=self.device, dtype=torch.float32)
+        self._iq4_lut_cpu = torch.tensor(_IQ4_NL_LUT, dtype=torch.float32)
         self._tok_embd = self.loader.globals["token_embd.weight"]
         self._tok_row_bytes = self._tok_embd.n_bytes // self.vocab_size  # 1152 for IQ4_NL K=2048
         self._lm_head = self.loader.globals["output.weight"]
@@ -365,7 +392,16 @@ class Qwen4MoEEngine:
         if self._prefetcher is not None:
             self._prefetcher.clear_staging()
             self._prefetcher.reset_stats()
+        self._refresh_vram_masks()
         return res
+
+    def _refresh_vram_masks(self) -> None:
+        """Build/refresh per-layer `[256] uint8` VRAM masks for `moe_router_topk_vram_aware`."""
+        self._is_vram_u8: Dict[int, torch.Tensor] = {}
+        for il in range(self.n_layers):
+            ht = self.loader.layers[il].routed_experts["ffn_gate_exps.weight"]
+            ensure_expert_location_meta(ht)
+            self._is_vram_u8[il] = ht.is_vram_gpu.to(torch.uint8).contiguous()
 
     def reset_telemetry(self) -> None:
         self.total_expert_calls = 0
@@ -429,12 +465,18 @@ class Qwen4MoEEngine:
                     pc_f32 = pc_t.data.reshape(self.hc_dim, self.ple_conv_kernel).t().float().contiguous()
                 self.ple_conv_w_f32[il] = pc_f32
 
-        # Wave 4: Optional offline compression of Q8_0 Hyper-Connection matrices -> W4_G32 (322 GB/s + frees ~86-181 MB VRAM!)
+        # Wave 4: Optional offline compression of Q8_0 (and Q6_K up when Wave 8) HC matrices -> W4_G32
         self.hc_w4: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
         self.output_hc_down_w4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self.output_hc_up_w4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        if self.compress_hc_w4:
+        if self.compress_hc_w4 or self.use_wave8_ultra:
             self._compress_hc_q8_to_w4()
+
+        # Phase 1C: Optional offline compression of large backbone matrices -> W4_G32 (322 GB/s + frees ~310 MB VRAM!)
+        self._w4_backbone: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._w4_backbone_shapes: Dict[Tuple[int, str], Tuple[int, int]] = {}
+        if self.compress_backbone_w4:
+            self._compress_backbone_to_w4()
 
     @staticmethod
     def _dequant_q8_0_gpu(raw_u8: torch.Tensor, M: int, K: int) -> torch.Tensor:
@@ -477,6 +519,98 @@ class Qwen4MoEEngine:
                 flush=True,
             )
 
+    def _compress_backbone_to_w4(self) -> None:
+        """Compress large trunk backbone matrices chunk-by-chunk (peak extra VRAM < 16 MB) to W4_G32 (322 GB/s!).
+
+        Compresses:
+          - DeltaNet (30L): attn_qkv_gate.weight, ssm_out.weight
+          - SparseAttn (10L): attn_q/k/v/output.weight, indexer.q_proj/k_proj.weight
+          - Shared Experts (40L): ffn_gate_shexp/up_shexp/down_shexp.weight
+        Keeps `output.weight` untouched so C2F-128 + Hot-1024 Stage-2 exact Q5_K works seamlessly!
+        """
+        import gguf
+        import gguf.quants as gq
+
+        deltanet_keys = ("attn_qkv_gate.weight", "ssm_out.weight")
+        qsa_keys = (
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+            "indexer.q_proj.weight",
+            "indexer.k_proj.weight",
+        )
+        shexp_keys = ("ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight")
+
+        freed_bytes = 0
+        compressed_count = 0
+        chunk_rows = 512
+
+        for il in range(self.n_layers):
+            lw = self.loader.layers[il]
+            bb = lw.backbone
+            target_keys = (deltanet_keys if lw.kind == "DeltaNet" else qsa_keys) + shexp_keys
+            for key in target_keys:
+                t = bb.get(key)
+                if t is None:
+                    continue
+                K, M = int(t.shape[0]), int(t.shape[1])
+                if K % 32 != 0:
+                    continue
+                row_bytes = int(t.n_bytes) // M
+                w_q4 = torch.empty((M, K // 2), device=self.device, dtype=torch.uint8)
+                w_sc = torch.empty((M, K // 32), device=self.device, dtype=torch.float16)
+
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(r0 + chunk_rows, M)
+                    nr = r1 - r0
+                    raw_slice = t.data[r0 * row_bytes : r1 * row_bytes]
+                    if t.ggml_type == "BF16":
+                        w_chunk = raw_slice.view(torch.bfloat16).reshape(nr, K)
+                    elif t.ggml_type == "F16":
+                        w_chunk = raw_slice.view(torch.float16).reshape(nr, K).to(torch.bfloat16)
+                    elif t.ggml_type == "Q8_0":
+                        w_chunk = self._dequant_q8_0_gpu(raw_slice, nr, K)
+                    else:
+                        raw_cpu = raw_slice.cpu().numpy().reshape(nr, row_bytes)
+                        w_np = gq.dequantize(raw_cpu, gguf.GGMLQuantizationType(t.ggml_type_id))
+                        w_chunk = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32)).to(self.device)
+                    q4_c, sc_c = quantize_w4_g32(w_chunk)
+                    w_q4[r0:r1].copy_(q4_c)
+                    w_sc[r0:r1].copy_(sc_c)
+                    del w_chunk, q4_c, sc_c
+
+                self._w4_backbone[(il, key)] = (w_q4, w_sc)
+                self._w4_backbone_shapes[(il, key)] = (K, M)
+                freed_bytes += int(t.n_bytes) - (w_q4.nbytes + w_sc.nbytes)
+                compressed_count += 1
+                del bb[key]
+
+            # Wave 8 Ultra: also compress Q6_K hc_attn_up & hc_ffn_up -> W4_G32 for hc_w4_up_and_mix_pre (9.75 us!)
+            if self.use_wave8_ultra:
+                for up_key in ("hc_attn_up.weight", "hc_ffn_up.weight"):
+                    t_up = bb.get(up_key)
+                    if t_up is None or (il, up_key) in self.hc_w4:
+                        continue
+                    K, M = int(t_up.shape[0]), int(t_up.shape[1])
+                    row_bytes = int(t_up.n_bytes) // M
+                    raw_cpu = t_up.data.cpu().numpy().reshape(M, row_bytes)
+                    w_np = gq.dequantize(raw_cpu, gguf.GGMLQuantizationType(t_up.ggml_type_id))
+                    w_gpu = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32)).to(self.device)
+                    w_q4, w_sc = quantize_w4_g32(w_gpu)
+                    self.hc_w4[(il, up_key)] = (w_q4, w_sc)
+                    freed_bytes += int(t_up.n_bytes) - (w_q4.nbytes + w_sc.nbytes)
+                    compressed_count += 1
+                    del w_gpu, bb[up_key]
+
+        torch.cuda.empty_cache()
+        if self.verbose:
+            print(
+                f"[Phase1C W4_G32 Backbone] Compressed {compressed_count} trunk backbone matrices to W4_G32 "
+                f"(net VRAM saved: {freed_bytes / (1024**2):.1f} MB)",
+                flush=True,
+            )
+
     def _allocate_states(self) -> None:
         self.gdn_states: Dict[int, DeltaNetLayerState] = {}
         self.qsa_states: Dict[int, QSALayerState] = {}
@@ -488,9 +622,10 @@ class Qwen4MoEEngine:
 
         for il in range(self.n_layers):
             if self.loader.layers[il].kind == "DeltaNet":
+                s_dtype = torch.bfloat16 if self.use_wave8_ultra else torch.float32
                 self.gdn_states[il] = DeltaNetLayerState(
                     conv_state=torch.zeros((self.ssm_conv_kernel - 1, self.ssm_conv_dim), device=self.device, dtype=torch.float32),
-                    state_s=torch.zeros((self.ssm_num_v_heads, self.ssm_head_dim, self.ssm_head_dim), device=self.device, dtype=torch.float32),
+                    state_s=torch.zeros((self.ssm_num_v_heads, self.ssm_head_dim, self.ssm_head_dim), device=self.device, dtype=s_dtype),
                 )
             else:
                 if self.kv_mode == "int4":
@@ -621,6 +756,8 @@ class Qwen4MoEEngine:
         self._g_zs_layer0: Optional[torch.cuda.CUDAGraph] = None
         self._g_zs_1_to_39: Optional[torch.cuda.CUDAGraph] = None
         self._g_zs_1_to_39_c2f: Optional[torch.cuda.CUDAGraph] = None
+        self._qsa_fast_scratch = QSAFastInt4Scratch(dev, self.n_head_q, self.head_dim, n_splits=16)
+        self._refresh_vram_masks()
 
     # -------------------------------------------------------------------------
     # State Management & Fast Multi-Context Seeding
@@ -681,22 +818,31 @@ class Qwen4MoEEngine:
     # -------------------------------------------------------------------------
 
     def _embed_token_bf16(self, token_id: int) -> torch.Tensor:
-        """Dequantize 1 row of `token_embd.weight` (IQ4_NL, [2048, 248320]) -> [2048] BF16."""
+        """Dequantize 1 row of `token_embd.weight` (IQ4_NL, [2048, 248320]) -> [2048] BF16 on GPU.
+
+        Supports both GPU-resident and CPU-resident (`token_embd_on_cpu=True`, 0 MB VRAM!) tables.
+        """
         tid = int(token_id) % self.vocab_size
         off = tid * self._tok_row_bytes
         raw = self._tok_embd.data[off : off + self._tok_row_bytes]
+        is_cpu = (raw.device.type == "cpu")
+        lut = self._iq4_lut_cpu if is_cpu else self._iq4_lut
+
         if self._tok_embd.ggml_type == "IQ4_NL":
             blks = raw.view(-1, 18)  # [64, 18]
             d = blks[:, :2].contiguous().view(torch.float16).float()  # [64, 1]
             qs = blks[:, 2:]  # [64, 16]
-            lo = self._iq4_lut[(qs & 0x0F).long()]
-            hi = self._iq4_lut[(qs >> 4).long()]
-            return (torch.cat([lo, hi], dim=1) * d).reshape(self.n_embd).to(torch.bfloat16)
-        if self._tok_embd.ggml_type == "BF16":
-            return raw.view(torch.bfloat16).reshape(self.n_embd)
-        if self._tok_embd.ggml_type == "F16":
-            return raw.view(torch.float16).reshape(self.n_embd).to(torch.bfloat16)
-        return raw.view(torch.float32).reshape(self.n_embd).to(torch.bfloat16)
+            lo = lut[(qs & 0x0F).long()]
+            hi = lut[(qs >> 4).long()]
+            out = (torch.cat([lo, hi], dim=1) * d).reshape(self.n_embd).to(torch.bfloat16)
+        elif self._tok_embd.ggml_type == "BF16":
+            out = raw.view(torch.bfloat16).reshape(self.n_embd)
+        elif self._tok_embd.ggml_type == "F16":
+            out = raw.view(torch.float16).reshape(self.n_embd).to(torch.bfloat16)
+        else:
+            out = raw.view(torch.float32).reshape(self.n_embd).to(torch.bfloat16)
+
+        return out.to(self.device, non_blocking=True) if is_cpu else out
 
     @staticmethod
     def _rms_norm_f32(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -1944,13 +2090,33 @@ class Qwen4MoEEngine:
         hc_mix_pre(self._hc_xn, self._hc_gate.view(self.hc, self.n_embd), out=self._cur)
         return self._cur, inject_f32
 
+    def _gemv_backbone_w45(
+        self,
+        il: int,
+        key: str,
+        x_bf16: torch.Tensor,
+        x_q8: Optional[torch.Tensor],
+        out: torch.Tensor,
+        M: int,
+        K: int,
+    ) -> None:
+        """Dispatch backbone GEMV to `gemv_w4_g32_dp4a` (322 GB/s) when compressed, else `_gemv_maybe_dp4a`."""
+        w4 = self._w4_backbone.get((il, key))
+        if w4 is not None:
+            assert x_q8 is not None, f"x_q8 must be quantized when compress_backbone_w4=True ({key})"
+            gemv_w4_g32_dp4a(w4[0], w4[1], x_q8, out, M, K)
+        else:
+            t = self.loader.layers[il].backbone[key]
+            self._gemv_maybe_dp4a(t, x_bf16, x_q8, out, M, K)
+
     def _run_deltanet_layer_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
         bb = self.loader.layers[il].backbone
         st = self.gdn_states[il]
 
-        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if self.use_dp4a else None
-        wqkvz = bb["attn_qkv_gate.weight"]
-        self._gemv_maybe_dp4a(wqkvz, cur, x_q8, self._gdn_qkvz, wqkvz.shape[1], self.n_embd)
+        need_q8 = self.use_dp4a or self.compress_backbone_w4
+        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if need_q8 else None
+        qkvz_m = self.ssm_conv_dim + self.ssm_num_v_heads * self.ssm_head_dim
+        self._gemv_backbone_w45(il, "attn_qkv_gate.weight", cur, x_q8, self._gdn_qkvz, qkvz_m, self.n_embd)
         qkv_mixed = self._gdn_qkvz[: self.ssm_conv_dim]
         z_gate = self._gdn_qkvz[self.ssm_conv_dim :].view(self.ssm_num_v_heads, self.ssm_head_dim)
 
@@ -1980,9 +2146,11 @@ class Qwen4MoEEngine:
             out=self._gdn_out,
         )
 
-        wout = bb["ssm_out.weight"]
-        out_q8 = quantize_x_q8_1(self._gdn_out, self._x_q8_4096) if self.use_dp4a else None
-        self._gemv_maybe_dp4a(wout, self._gdn_out, out_q8, self._block_out, self.n_embd, wout.shape[0])
+        out_q8 = quantize_x_q8_1(self._gdn_out, self._x_q8_4096) if need_q8 else None
+        self._gemv_backbone_w45(
+            il, "ssm_out.weight", self._gdn_out, out_q8, self._block_out,
+            self.n_embd, self.ssm_num_v_heads * self.ssm_head_dim,
+        )
         return self._block_out
 
     def _run_qsa_layer_dpos_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
@@ -1990,19 +2158,14 @@ class Qwen4MoEEngine:
         bb = self.loader.layers[il].backbone
         st = self.qsa_states[il]
 
-        # 1. Indexer K/Q projections (BF16) + Q/K/V projections (Q6_K __dp4a!)
-        wk_idx = bb["indexer.k_proj.weight"]
-        wq_idx = bb["indexer.q_proj.weight"]
-        gemv_gguf(wk_idx.data, cur, self._idx_k_raw, wk_idx.ggml_type_id, self.idx_dim, self.n_embd)
-        gemv_gguf(wq_idx.data, cur, self._idx_q, wq_idx.ggml_type_id, self.n_idx_head * self.idx_dim, self.n_embd)
-
-        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if self.use_dp4a else None
-        wq = bb["attn_q.weight"]
-        wk = bb["attn_k.weight"]
-        wv = bb["attn_v.weight"]
-        self._gemv_maybe_dp4a(wq, cur, x_q8, self._qsa_qfull, self.n_head_q * 2 * self.head_dim, self.n_embd)
-        self._gemv_maybe_dp4a(wk, cur, x_q8, self._qsa_k, self.n_head_kv * self.head_dim, self.n_embd)
-        self._gemv_maybe_dp4a(wv, cur, x_q8, self._qsa_v, self.n_head_kv * self.head_dim, self.n_embd)
+        # 1. Indexer K/Q + Q/K/V projections (all 5 reuse ONE `x_q8` when W4_G32 compressed!)
+        need_q8 = self.use_dp4a or self.compress_backbone_w4
+        x_q8 = quantize_x_q8_1(cur, self._x_q8_2048) if need_q8 else None
+        self._gemv_backbone_w45(il, "indexer.k_proj.weight", cur, x_q8, self._idx_k_raw, self.idx_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "indexer.q_proj.weight", cur, x_q8, self._idx_q, self.n_idx_head * self.idx_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_q.weight", cur, x_q8, self._qsa_qfull, self.n_head_q * 2 * self.head_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_k.weight", cur, x_q8, self._qsa_k, self.n_head_kv * self.head_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_v.weight", cur, x_q8, self._qsa_v, self.n_head_kv * self.head_dim, self.n_embd)
 
         q_paired = self._qsa_qfull.view(self.n_head_q, 2, self.head_dim)
         self._qsa_q_in.copy_(q_paired[:, 0, :])
@@ -2099,11 +2262,10 @@ class Qwen4MoEEngine:
                 out=self._qsa_out,
             )
 
-        # 4. Output projection (Q6_K __dp4a!)
-        wo = bb["attn_output.weight"]
+        # 4. Output projection (W4_G32 322 GB/s or Q6_K __dp4a!)
         qsa_flat = self._qsa_out.view(-1)
-        out_q8 = quantize_x_q8_1(qsa_flat, self._x_q8_4096) if self.use_dp4a else None
-        self._gemv_maybe_dp4a(wo, qsa_flat, out_q8, self._block_out, self.n_embd, self.n_head_q * self.head_dim)
+        out_q8 = quantize_x_q8_1(qsa_flat, self._x_q8_4096) if (self.use_dp4a or self.compress_backbone_w4) else None
+        self._gemv_backbone_w45(il, "attn_output.weight", qsa_flat, out_q8, self._block_out, self.n_embd, self.n_head_q * self.head_dim)
         return self._block_out
 
     def _run_moe_ffn_w45(self, il: int, cur: torch.Tensor) -> torch.Tensor:
@@ -2196,14 +2358,14 @@ class Qwen4MoEEngine:
             )
 
         # 3. Shared Expert (reusing `x_q8`!) + Sigmoid Gate
-        w_sh_g = bb["ffn_gate_shexp.weight"]
-        w_sh_u = bb["ffn_up_shexp.weight"]
-        w_sh_d = bb["ffn_down_shexp.weight"]
-        self._gemv_maybe_dp4a(w_sh_g, cur, x_q8, self._sh_gate, self.n_ff_shexp, self.n_embd)
-        self._gemv_maybe_dp4a(w_sh_u, cur, x_q8, self._sh_up, self.n_ff_shexp, self.n_embd)
+        need_q8 = self.use_dp4a or self.compress_backbone_w4
+        if x_q8 is None and need_q8:
+            x_q8 = quantize_x_q8_1(cur, self._x_q8_2048)
+        self._gemv_backbone_w45(il, "ffn_gate_shexp.weight", cur, x_q8, self._sh_gate, self.n_ff_shexp, self.n_embd)
+        self._gemv_backbone_w45(il, "ffn_up_shexp.weight", cur, x_q8, self._sh_up, self.n_ff_shexp, self.n_embd)
         moe_swiglu_fuse(self._sh_gate, self._sh_up, out=self._sh_act)
-        sh_q8 = quantize_x_q8_1(self._sh_act, self._x_q8_512) if self.use_dp4a else None
-        self._gemv_maybe_dp4a(w_sh_d, self._sh_act, sh_q8, self._sh_down, self.n_embd, self.n_ff_shexp)
+        sh_q8 = quantize_x_q8_1(self._sh_act, self._x_q8_512) if need_q8 else None
+        self._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act, sh_q8, self._sh_down, self.n_embd, self.n_ff_shexp)
 
         w_sh_inp = bb["ffn_gate_inp_shexp.weight"].data
         torch.mv(w_sh_inp.unsqueeze(0), cur.float(), out=self._sh_gate_scalar)
@@ -2269,6 +2431,393 @@ class Qwen4MoEEngine:
             self._gemv_maybe_dp4a(self._lm_head, self._cur, x_q8, self._logits, self.vocab_size, self.n_embd)
             torch.argmax(self._logits, dim=0, keepdim=True, out=self._argmax_out)
 
+    # -------------------------------------------------------------------------
+    # Wave 8 Ultra: Zero-Launch Fused HC + BF16 GDN + 53us INT4 QSA + Fused MoE + C2F-128
+    # -------------------------------------------------------------------------
+
+    def _hc_pre_from_xn_q8_wave8(
+        self,
+        il: int,
+        down_key: str,
+        up_key: str,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Assumes `self._hc_xn` [4, 2048] BF16 and `self._x_q8_8192` are ALREADY computed!
+        Outputs `self._cur` [2048] BF16 AND `self._x_q8_2048` Q8_1 in ONE `hc_w4_up_and_mix_pre`!
+        """
+        w4_dn = self.hc_w4[(il, down_key)]
+        gemv_w4_g32_dp4a(w4_dn[0], w4_dn[1], self._x_q8_8192, self._hc_lo_inj, self.hc_lr + self.hc, self.hc_dim)
+        self._hc_lo_inj.mul_(1.0 / float(self.hc))
+        lo_bf16 = F.silu(self._hc_lo_inj[: self.hc_lr]).to(torch.bfloat16)
+        inject_f32 = self._hc_lo_inj[self.hc_lr :]
+        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+
+        w4_up = self.hc_w4[(il, up_key)]
+        hc_w4_up_and_mix_pre(
+            w4_up[0], w4_up[1], self._x_q8_256, self._hc_xn,
+            out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
+        )
+        return self._cur, inject_f32
+
+    def _run_deltanet_layer_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        """Wave 8 Ultra DeltaNet: W4_G32 QKVZ (322 GB/s) + BF16 Fused GDN (8.54 us!) + W4_G32 ssm_out."""
+        bb = self.loader.layers[il].backbone
+        st = self.gdn_states[il]
+
+        qkvz_m = self.ssm_conv_dim + self.ssm_num_v_heads * self.ssm_head_dim
+        self._gemv_backbone_w45(il, "attn_qkv_gate.weight", cur, self._x_q8_2048, self._gdn_qkvz, qkvz_m, self.n_embd)
+        qkv_mixed = self._gdn_qkvz[: self.ssm_conv_dim]
+        z_gate = self._gdn_qkvz[self.ssm_conv_dim :].view(self.ssm_num_v_heads, self.ssm_head_dim)
+
+        wba = bb["ssm_beta_alpha.weight"]
+        gemv_gguf(wba.data, cur, self._gdn_ba, wba.ggml_type_id, 2 * self.ssm_num_v_heads, self.n_embd)
+        beta_raw = self._gdn_ba[: self.ssm_num_v_heads]
+        alpha_raw = self._gdn_ba[self.ssm_num_v_heads :]
+
+        gdn_decode_step_bf16_fused(
+            qkv_mixed=qkv_mixed,
+            z_gate=z_gate,
+            beta_raw=beta_raw,
+            alpha_raw=alpha_raw,
+            ssm_dt=bb["ssm_dt.bias"].data,
+            ssm_a=bb["ssm_a"].data,
+            conv_state=st.conv_state,
+            conv_weight=self.ssm_conv_w_f32[il],
+            state_s_bf16=st.state_s,
+            ssm_norm=bb["ssm_norm.weight"].data,
+            eps_norm=self.eps,
+            num_k_heads=self.ssm_num_k_heads,
+            num_v_heads=self.ssm_num_v_heads,
+            out=self._gdn_out,
+        )
+
+        quantize_x_q8_1(self._gdn_out, self._x_q8_4096)
+        self._gemv_backbone_w45(
+            il, "ssm_out.weight", self._gdn_out, self._x_q8_4096, self._block_out,
+            self.n_embd, self.ssm_num_v_heads * self.ssm_head_dim,
+        )
+        return self._block_out
+
+    def _run_qsa_layer_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        """Wave 8 Ultra QSA: W4_G32 projections + 2-level __dp4a indexer + 52.96 us Fast INT4 QSA!"""
+        bb = self.loader.layers[il].backbone
+        st = self.qsa_states[il]
+
+        # All 5 input projections reuse `self._x_q8_2048` already produced by `hc_w4_up_and_mix_pre`!
+        self._gemv_backbone_w45(il, "indexer.k_proj.weight", cur, self._x_q8_2048, self._idx_k_raw, self.idx_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "indexer.q_proj.weight", cur, self._x_q8_2048, self._idx_q, self.n_idx_head * self.idx_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_q.weight", cur, self._x_q8_2048, self._qsa_qfull, self.n_head_q * 2 * self.head_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_k.weight", cur, self._x_q8_2048, self._qsa_k, self.n_head_kv * self.head_dim, self.n_embd)
+        self._gemv_backbone_w45(il, "attn_v.weight", cur, self._x_q8_2048, self._qsa_v, self.n_head_kv * self.head_dim, self.n_embd)
+
+        q_paired = self._qsa_qfull.view(self.n_head_q, 2, self.head_dim)
+        self._qsa_q_in.copy_(q_paired[:, 0, :])
+        self._qsa_gate.copy_(q_paired[:, 1, :])
+
+        assert st.k_pool_int8 is not None and st.k_super_int8 is not None
+        qsa_indexer_update_pool_dpos(
+            k_raw=self._idx_k_raw,
+            idx_k_ring=st.idx_k_ring,
+            k_norm_w=bb["indexer.k_norm.weight"].data,
+            rope_cos_table=self.rope_cos,
+            rope_sin_table=self.rope_sin,
+            k_pool_int8=st.k_pool_int8,
+            k_pool_scale=st.k_pool_scale,
+            k_super_int8=st.k_super_int8,
+            k_super_scale=st.k_super_scale,
+            d_pos=self._d_pos,
+            rope_dim=self.rope_dim,
+            eps=self.eps,
+        )
+        qsa_mqa_indexer_select_dpos(
+            q_idx=self._idx_q.view(self.n_idx_head, self.idx_dim),
+            k_pool_int8=st.k_pool_int8,
+            k_pool_scale=st.k_pool_scale,
+            k_super_int8=st.k_super_int8,
+            k_super_scale=st.k_super_scale,
+            d_pos=self._d_pos,
+            sel_tokens_out=self._sel_tokens_gpu,
+            d_n_sel_out=self._d_n_sel,
+            q_norm_w=bb["indexer.q_norm.weight"].data,
+            rope_cos_table=self.rope_cos,
+            rope_sin_table=self.rope_sin,
+            rope_dim=self.rope_dim,
+            eps=self.eps,
+            q_int8_buf=self._idx_q_i8,
+            q_scale_buf=self._idx_q_sc,
+            top_super_buf=self._idx_top_super,
+        )
+        if self.qsa_top_k < 2048:
+            self._d_n_sel.clamp_(max=self.qsa_top_k)
+
+        assert st.k_int4 is not None and st.v_int4 is not None
+        qsa_decode_step_int4_fast_dpos(
+            q_in=self._qsa_q_in,
+            k_in=self._qsa_k.view(self.n_head_kv, self.head_dim),
+            v_in=self._qsa_v.view(self.n_head_kv, self.head_dim),
+            gate=self._qsa_gate,
+            q_norm_w=bb["attn_q_norm.weight"].data,
+            k_norm_w=bb["attn_k_norm.weight"].data,
+            rope_cos_table=self.rope_cos,
+            rope_sin_table=self.rope_sin,
+            k_int4=st.k_int4,
+            v_int4=st.v_int4,
+            k_scale_f16=st.k_scale_f16,
+            v_scale_f16=st.v_scale_f16,
+            d_pos=self._d_pos,
+            sel_tokens=self._sel_tokens_gpu,
+            d_n_sel=self._d_n_sel,
+            rope_dim=self.rope_dim,
+            eps=self.eps,
+            n_splits=16,
+            scratch=self._qsa_fast_scratch,
+            out=self._qsa_out,
+        )
+
+        qsa_flat = self._qsa_out.view(-1)
+        quantize_x_q8_1(qsa_flat, self._x_q8_4096)
+        self._gemv_backbone_w45(il, "attn_output.weight", qsa_flat, self._x_q8_4096, self._block_out, self.n_embd, self.n_head_q * self.head_dim)
+        return self._block_out
+
+    def _run_moe_ffn_wave8(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+        """Wave 8 Ultra MoE: VRAM-aware router + Fused Gate+Up+SwiGLU+Q8_1 + Dual W4 Shared Expert!"""
+        lw = self.loader.layers[il]
+        bb = lw.backbone
+        exps = lw.routed_experts
+
+        # 1. Router (exact / vram_tail / vram_only + adaptive K_dyn in [min_k..k_max])
+        k_max = self.top_k
+        topk_ids = self._topk_ids[:k_max]
+        topk_weights = self._topk_weights[:k_max]
+        torch.mv(bb["ffn_gate_inp.weight"].data, cur.float(), out=self._router_logits)
+        if self.vram_router_mode == "exact" and self.adaptive_topk_tau >= 1.0:
+            moe_router_topk(
+                self._router_logits,
+                top_k=k_max,
+                renorm=True,
+                weights_scale=1.0,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+            dk_arg: Optional[torch.Tensor] = None
+        else:
+            vram_only_tail = (self.vram_router_mode in ("vram_tail", "vram_only"))
+            keep_top1_exact = (self.vram_router_mode != "vram_only")
+            moe_router_topk_vram_aware(
+                self._router_logits,
+                is_vram_mask=self._is_vram_u8[il],
+                top_k=k_max,
+                min_k=self.adaptive_topk_min_k,
+                tau_cum=self.adaptive_topk_tau,
+                vram_only_tail=vram_only_tail,
+                keep_top1_exact=keep_top1_exact,
+                vram_bonus=0.0,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                d_k_active=self._d_k_active,
+                d_k_accum=self._d_k_accum,
+            )
+            dk_arg = self._d_k_active
+
+        # 2. GPU-side pointer gather (ZERO CPU sync!)
+        ids_i64 = self._topk_ids_i64[:k_max]
+        ids_i64.copy_(topk_ids)
+        ht_gate = exps["ffn_gate_exps.weight"]
+        ht_up = exps["ffn_up_exps.weight"]
+        ht_down = exps["ffn_down_exps.weight"]
+        ptrs_g = self._moe_ptrs_gpu[0, :k_max]
+        ptrs_u = self._moe_ptrs_gpu[1, :k_max]
+        ptrs_d = self._moe_ptrs_gpu[2, :k_max]
+        torch.index_select(ht_gate.ptr_table, 0, ids_i64, out=ptrs_g)
+        torch.index_select(ht_up.ptr_table, 0, ids_i64, out=ptrs_u)
+        torch.index_select(ht_down.ptr_table, 0, ids_i64, out=ptrs_d)
+
+        # 3. Fused Gate+Up+SwiGLU+Q8_1 (1 kernel instead of 4!) + Down projection!
+        moe_act_q8 = self._moe_act_q8[:k_max]
+        moe_down = self._moe_down[:k_max]
+        moe_fused_gate_up_swiglu_q8_1(
+            ptrs_g, ptrs_u, self._x_q8_2048, moe_act_q8,
+            ht_gate.ggml_type_id, N_out=ht_gate.N_out, K=ht_gate.K, top_k=k_max,
+            d_k_active=dk_arg,
+        )
+        moe_batched_gemv_gguf_q8_1(
+            None, moe_act_q8, None, moe_down,
+            ht_down.ggml_type_id, ht_down.N_out, ht_down.K, k_max, 0,
+            ptr_table=ptrs_d, d_k_active=dk_arg,
+        )
+
+        # 4. Fused W4_G32 Dual Gate+Up+SwiGLU+Q8_1 Shared Expert (7.88 us!) + W4 Down!
+        wg_sh = self._w4_backbone[(il, "ffn_gate_shexp.weight")]
+        wu_sh = self._w4_backbone[(il, "ffn_up_shexp.weight")]
+        w4_g32_dual_gate_up_swiglu_q8_1(
+            wg_sh[0], wg_sh[1], wu_sh[0], wu_sh[1],
+            self._x_q8_2048, self._x_q8_512, N_out=self.n_ff_shexp, K=self.n_embd,
+        )
+        self._gemv_backbone_w45(il, "ffn_down_shexp.weight", self._sh_act, self._x_q8_512, self._sh_down, self.n_embd, self.n_ff_shexp)
+
+        torch.mv(bb["ffn_gate_inp_shexp.weight"].data.unsqueeze(0), cur.float(), out=self._sh_gate_scalar)
+        moe_weighted_reduce(
+            moe_down,
+            topk_weights,
+            shared_out=self._sh_down,
+            shared_gate=self._sh_gate_scalar,
+            out=self._block_out,
+        )
+        return self._block_out
+
+    def _run_wave8_ultra_layer0(self) -> None:
+        """Graph 0 in Wave 8 Ultra: Layer 0 with fused HC + BF16 GDN + Fused MoE."""
+        hc_rms_norm(self._res_hc, self.hc_attn_norm_bf16[0], eps=self.eps, out=self._hc_xn)
+        quantize_x_q8_1(self._hc_xn.view(-1), self._x_q8_8192)
+        cur, attn_inj = self._hc_pre_from_xn_q8_wave8(0, "hc_attn_down_inject.weight", "hc_attn_up.weight")
+        attn_out = self._run_deltanet_layer_wave8(0, cur)
+        hc_combine_and_rmsnorm_q8_1(
+            self._res_hc, attn_out, attn_inj, self.hc_ffn_norm_bf16[0],
+            out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+        )
+        cur, ffn_inj = self._hc_pre_from_xn_q8_wave8(0, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
+        ffn_out = self._run_moe_ffn_wave8(0, cur)
+        # Plain combine (Layer 1 PLE modifies _res_hc before Layer 1 Pre-Attn HC!)
+        hc_combine_post(self._res_hc, ffn_out, ffn_inj)
+
+    def _run_wave8_ultra_1_to_39(self, use_c2f: bool) -> None:
+        """Graph 1 in Wave 8 Ultra: PLE + ALL Layers 1..39 + advance_d_pos + Final HC + C2F-128/Q5_K LM Head."""
+        if 1 in self.ple_layers:
+            self._run_ple_engram_from_static_gpu(1)
+
+        hc_rms_norm(self._res_hc, self.hc_attn_norm_bf16[1], eps=self.eps, out=self._hc_xn)
+        quantize_x_q8_1(self._hc_xn.view(-1), self._x_q8_8192)
+
+        for il in range(1, self.n_layers):
+            cur, attn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_attn_down_inject.weight", "hc_attn_up.weight")
+            if self.loader.layers[il].kind == "DeltaNet":
+                attn_out = self._run_deltanet_layer_wave8(il, cur)
+            else:
+                attn_out = self._run_qsa_layer_wave8(il, cur)
+
+            hc_combine_and_rmsnorm_q8_1(
+                self._res_hc, attn_out, attn_inj, self.hc_ffn_norm_bf16[il],
+                out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+            )
+            cur, ffn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
+            ffn_out = self._run_moe_ffn_wave8(il, cur)
+
+            next_norm = self.hc_attn_norm_bf16[il + 1] if (il + 1 < self.n_layers) else self.output_hc_norm_bf16
+            hc_combine_and_rmsnorm_q8_1(
+                self._res_hc, ffn_out, ffn_inj, next_norm,
+                out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+            )
+
+        advance_d_pos(self._d_pos)
+
+        # Final Output HC (already has `_hc_xn` and `_x_q8_8192` from Layer 39 post-combine!)
+        assert self.output_hc_down_w4 is not None and self.output_hc_up_w4 is not None
+        gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
+        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
+        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+        hc_w4_up_and_mix_pre(
+            self.output_hc_up_w4[0], self.output_hc_up_w4[1], self._x_q8_256, self._hc_xn,
+            out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
+        )
+
+        if use_c2f:
+            assert self._c2f_head is not None
+            top1_id, _, _ = self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id)
+            self._argmax_out.copy_(top1_id)
+        else:
+            self._gemv_maybe_dp4a(self._lm_head, self._cur, self._x_q8_2048, self._logits, self.vocab_size, self.n_embd)
+            torch.argmax(self._logits, dim=0, keepdim=True, out=self._argmax_out)
+
+    @torch.inference_mode()
+    def profile_wave8_ultra_1step(self, token_id: int = 100) -> Dict[str, float]:
+        """Measure per-component GPU time (ms) on 1 Wave 8 Ultra token at current `d_pos`."""
+        def _ev() -> torch.cuda.Event:
+            return torch.cuda.Event(enable_timing=True)
+
+        totals = {"hc_80x": 0.0, "gdn_30L": 0.0, "qsa_10L": 0.0, "moe_40L": 0.0, "ple_1L": 0.0, "lm_head": 0.0}
+        emb = self._embed_token_bf16(token_id)
+        self._res_hc.copy_(emb.unsqueeze(0).expand(self.hc, self.n_embd))
+        self._ple_emb_gpu.zero_()
+        torch.cuda.synchronize(self.device)
+
+        e0, e1 = _ev(), _ev()
+        for il in range(self.n_layers):
+            if il == 1 and 1 in self.ple_layers:
+                e0.record()
+                self._run_ple_engram_from_static_gpu(1)
+                e1.record(); torch.cuda.synchronize(self.device)
+                totals["ple_1L"] += e0.elapsed_time(e1)
+
+            if il in (0, 1):
+                e0.record()
+                hc_rms_norm(self._res_hc, self.hc_attn_norm_bf16[il], eps=self.eps, out=self._hc_xn)
+                quantize_x_q8_1(self._hc_xn.view(-1), self._x_q8_8192)
+                cur, attn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_attn_down_inject.weight", "hc_attn_up.weight")
+                e1.record(); torch.cuda.synchronize(self.device)
+                totals["hc_80x"] += e0.elapsed_time(e1)
+            else:
+                e0.record()
+                cur, attn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_attn_down_inject.weight", "hc_attn_up.weight")
+                e1.record(); torch.cuda.synchronize(self.device)
+                totals["hc_80x"] += e0.elapsed_time(e1)
+
+            e0.record()
+            if self.loader.layers[il].kind == "DeltaNet":
+                attn_out = self._run_deltanet_layer_wave8(il, cur)
+                e1.record(); torch.cuda.synchronize(self.device)
+                totals["gdn_30L"] += e0.elapsed_time(e1)
+            else:
+                attn_out = self._run_qsa_layer_wave8(il, cur)
+                e1.record(); torch.cuda.synchronize(self.device)
+                totals["qsa_10L"] += e0.elapsed_time(e1)
+
+            e0.record()
+            hc_combine_and_rmsnorm_q8_1(
+                self._res_hc, attn_out, attn_inj, self.hc_ffn_norm_bf16[il],
+                out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+            )
+            cur, ffn_inj = self._hc_pre_from_xn_q8_wave8(il, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
+            e1.record(); torch.cuda.synchronize(self.device)
+            totals["hc_80x"] += e0.elapsed_time(e1)
+
+            e0.record()
+            ffn_out = self._run_moe_ffn_wave8(il, cur)
+            e1.record(); torch.cuda.synchronize(self.device)
+            totals["moe_40L"] += e0.elapsed_time(e1)
+
+            e0.record()
+            if il == 0:
+                hc_combine_post(self._res_hc, ffn_out, ffn_inj)
+            else:
+                next_norm = self.hc_attn_norm_bf16[il + 1] if (il + 1 < self.n_layers) else self.output_hc_norm_bf16
+                hc_combine_and_rmsnorm_q8_1(
+                    self._res_hc, ffn_out, ffn_inj, next_norm,
+                    out_xn=self._hc_xn, out_xn_q8_1=self._x_q8_8192, eps=self.eps,
+                )
+            e1.record(); torch.cuda.synchronize(self.device)
+            totals["hc_80x"] += e0.elapsed_time(e1)
+
+        e0.record()
+        assert self.output_hc_down_w4 is not None and self.output_hc_up_w4 is not None
+        gemv_w4_g32_dp4a(self.output_hc_down_w4[0], self.output_hc_down_w4[1], self._x_q8_8192, self._hc_lo_only, self.hc_lr, self.hc_dim)
+        lo_bf16 = F.silu(self._hc_lo_only * (1.0 / float(self.hc))).to(torch.bfloat16)
+        quantize_x_q8_1(lo_bf16, self._x_q8_256)
+        hc_w4_up_and_mix_pre(
+            self.output_hc_up_w4[0], self.output_hc_up_w4[1], self._x_q8_256, self._hc_xn,
+            out_cur=self._cur, out_cur_q8_1=self._x_q8_2048,
+        )
+        e1.record(); torch.cuda.synchronize(self.device)
+        totals["hc_80x"] += e0.elapsed_time(e1)
+
+        e0.record()
+        if self.use_c2f_lm_head and self._c2f_head is not None:
+            self._c2f_head.forward(self._cur, self._lm_head.data, self._lm_head.ggml_type_id)
+        else:
+            self._gemv_maybe_dp4a(self._lm_head, self._cur, self._x_q8_2048, self._logits, self.vocab_size, self.n_embd)
+        e1.record(); torch.cuda.synchronize(self.device)
+        totals["lm_head"] += e0.elapsed_time(e1)
+        totals["sum_ms"] = sum(totals.values())
+        return {k: round(v, 3) for k, v in totals.items()}
+
     @torch.inference_mode()
     def capture_zero_split_cuda_graphs(self, use_c2f: bool = False) -> Dict[str, Any]:
         """Collapse ALL 40 layers + 10 QSA layers + 128K INT4 KV + LM Head into ONLY 2 CUDAGraphs!
@@ -2276,7 +2825,7 @@ class Qwen4MoEEngine:
         Graph 0:       Layer 0 (HC + DeltaNet + MoE + HC)
         (Host copy of async-prefetched 4 KB SSD Engram `ple_emb_bf16` -> `self._ple_emb_gpu`)
         Graph 1_to_39: Layer 1 PLE Engram + ALL Layers 1..39 (including ALL 10 QSA layers via GPU d_pos!)
-                       + advance_d_pos(d_pos) + Final HC + Full Q5_K __dp4a LM Head + argmax!
+                       + advance_d_pos(d_pos) + Final HC + LM Head + argmax!
         """
         t0 = time.perf_counter()
         if use_c2f and self._c2f_head is None:
@@ -2289,16 +2838,23 @@ class Qwen4MoEEngine:
         emb = self._embed_token_bf16(100)
         self._res_hc.copy_(emb.unsqueeze(0).expand(self.hc, self.n_embd))
 
-        def _seg_0() -> None:
-            self._run_layer_w45(0)
+        if self.use_wave8_ultra:
+            def _seg_0() -> None:
+                self._run_wave8_ultra_layer0()
 
-        def _seg_1_to_39(c2f_flag: bool) -> None:
-            if 1 in self.ple_layers:
-                self._run_ple_engram_from_static_gpu(1)
-            for il in range(1, self.n_layers):
-                self._run_layer_w45(il)
-            advance_d_pos(self._d_pos)
-            self._run_final_hc_and_head_w45(use_c2f=c2f_flag)
+            def _seg_1_to_39(c2f_flag: bool) -> None:
+                self._run_wave8_ultra_1_to_39(use_c2f=c2f_flag)
+        else:
+            def _seg_0() -> None:
+                self._run_layer_w45(0)
+
+            def _seg_1_to_39(c2f_flag: bool) -> None:
+                if 1 in self.ple_layers:
+                    self._run_ple_engram_from_static_gpu(1)
+                for il in range(1, self.n_layers):
+                    self._run_layer_w45(il)
+                advance_d_pos(self._d_pos)
+                self._run_final_hc_and_head_w45(use_c2f=c2f_flag)
 
         # 1. Warmup 2 full passes on side stream
         cap_stream = torch.cuda.Stream(device=self.device)
@@ -2313,7 +2869,12 @@ class Qwen4MoEEngine:
         torch.cuda.current_stream(self.device).wait_stream(cap_stream)
         torch.cuda.synchronize(self.device)
 
-        # 2. Capture ONLY 2 CUDAGraphs sharing ONE pool!
+        # 2. Release any previous graphs and capture ONLY 2 CUDAGraphs sharing ONE pool!
+        self._g_zs_layer0 = None
+        self._g_zs_1_to_39 = None
+        self._g_zs_1_to_39_c2f = None
+        self._zs_pool = None
+        torch.cuda.empty_cache()
         self._zs_pool = torch.cuda.graph_pool_handle()
 
         g0 = torch.cuda.CUDAGraph()

@@ -44,7 +44,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 
 ---
 
-## Track 3: `Qwen4-35B-A3B` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) on RTX 3060 12 GB (**`36.67 tok/s` Real Code, `31.38 tok/s` Prose, Flat `28.55 tok/s` @ `131,072` (`128K`) Context!**)
+## Track 3: `Qwen4-35B-A3B` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) on RTX 3060 12 GB (**`62.81–66.92 tok/s` FLAT AT `131,072` (`128K`) CONTEXT, `51.37 tok/s` Real Prose, `50.27 tok/s` Real Code!**)
 
 Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` RAM** (`E:\llama.cpp\llama-cli.exe` cannot load `qwen4exp`: `unknown model architecture: 'qwen4exp'`).
 
@@ -54,11 +54,10 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` 
 | **Wave 2A** (Eager Zipf + Bulk `stream_dma`, Full `Q5_K`) | `4.39` | `4.46` | `3.57` | `3.87` | *(OOM)* | *(OOM)* | `8.98 / 4.09 GB` | `EXACT=True` (`cos=1.0000`, `99.6%` VRAM) |
 | **Wave 2D Exact** (23-Graph `CUDAGraph` + `Q5_K`, `INT8` KV) | `24.25` | `3.58` | `23.87` | `21.34` | *(OOM)* | *(OOM)* | `9.00 / 4.09 GB` | **`EXACT=True` (`0.00e+00`)** |
 | **Wave 3** (Eager Native `blk.40` MTP `K=3`, Coalesced `M=4`) | `4.33` | `4.65` | `3.92` | `3.61` | *(OOM)* | *(OOM)* | `9.54 / 4.30 GB` | **`EXACT=True`** (`α=0.65–0.68`, `τ=2.82`) |
-| **Wave 6B** (2-Graph `__dp4a` + `C2F-128` + Adaptive `K ∈ [4..8]`) | **`30.08`** | `30.12` | `8.92`* | `8.66`* | `6.11`* | `8.66`* | `9.54 / 3.96 GB` | **`200/200` `C2F-128`** + `14.3%` TOPs saved (`avg_k=6.86`) |
+| **Wave 4+5** (2-Graph `d_pos` `__dp4a` + `W4` HC + `128K` `INT4` KV) | `31.38` | `36.67` | `26.49` | `23.04` | `22.32` | `28.55` | `9.52 / 3.96 GB` | `cos=1.0000` vs eager `dp4a`, Full `Q5_K` |
 | **Wave 7** (4-Graph `CUDAGraph` `blk.40` VRAM MTP + Coalesced `M=4`) | `23.35` | `30.30` | `15.72` | `14.16` | `14.65` | — | `9.66 / 4.09 GB` | `τ=2.62–2.91`, `6.5×` vs Wave 3 Eager MTP |
-| **Wave 4+5 (2-Graph `d_pos` `CUDAGraph` + `__dp4a` + `W4` HC + `128K` `INT4` KV)** | **`31.38`** | **`36.67`** | **`26.49`** | **`23.04`** | **`22.32`** | **`28.55`** | **`9.52 / 3.96 GB`** | **`cos=1.0000` vs eager `dp4a`**, **`215.7×`** vs Wave 1, **Flat `128K`!** |
-
-*\*Wave 6B context sweep used random synthetic KV (stress-testing cold Pinned-RAM experts, where Adaptive `K` beat fixed `K=8` by `+12% to +40.6%`).*
+| **Wave 8B Ultra (`9.97×` QSA `53 µs` + Fused BF16 GDN/HC/MoE + `W4` Backbone + `C2F-128` + Adaptive `K4..8` `VRAMTail`, `QSA 2048`)** | **`47.23`** | **`47.25`** | **`63.19`** | **`64.38`** | **`61.39`** | **`62.81`** (`15.9 ms`) | **`9.63 / 3.38 GB`** | **`cos = 0.898`, `top1=2/2`, Coherent, `175/256` VRAM!** |
+| **Wave 8C Ultra (`K4..6`, `VRAMOnly`, `QSA 1024`, `C2F-128`)** | **`51.37`** | **`50.27`** | **`66.35`** | **`66.48`** | **`66.60`** | **`66.92`** (`14.9 ms`) | **`9.65 / 3.38 GB`** | **`393×` vs Wave 1, Coherent English & Python!** |
 
 ---
 
@@ -94,5 +93,6 @@ python -u inference/train_lfm3_eagle.py
 - [Qwen4 Exp 04: Hardware `__dp4a` `Q8_1` (`4.6×–5.3×` MoE) + `W4_G32` HC + 2-Graph `d_pos` `CUDAGraph` + **`128K` `INT4` KV (`36.67 tok/s` Code, `28.55 tok/s` @ `128K`)**](experiments/qwen4_exp04_dp4a_2graph_w4hc_128k_int4kv.md)
 - [Qwen4 Exp 05: `C2F-128 + Hot-1024` (`200/200` `100%`) + Dynamic Adaptive Top-K MoE (`30.1 tok/s`, `14.3%` TOPs saved)](experiments/qwen4_exp05_low_tops_sparse_moe_c2f128.md)
 - [Qwen4 Exp 06: 4-Graph `CUDAGraph` Native `blk.40` VRAM MTP + GPU-Coalesced `M=4` MoE (`30.30 tok/s`, `τ=2.91`, `6.5×` vs Eager MTP)](experiments/qwen4_exp06_cudagraph_mtp_m4_coalesced.md)
+- [Qwen4 Exp 07: **Wave 8 Ultra — `62.81–66.92 tok/s` AT `131,072` (`128K`) Context (`9.97×` QSA + Fused BF16 GDN/HC/MoE + `W4` Backbone + `C2F-128` `140 µs`)**](experiments/qwen4_exp07_62tps_128k_ultra_megakernels.md)
 - [Inference Moonshot Roadmap](inference/MOONSHOT_ROADMAP.md)
 - [Training Documentation & Verified Benchmarks](training/README.md)

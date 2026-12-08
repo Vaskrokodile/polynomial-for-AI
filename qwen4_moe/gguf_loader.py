@@ -476,6 +476,7 @@ class Qwen4HybridLoader:
         vram_expert_budget_gb: float = 7.5,
         load_mtp: bool = False,
         mtp_on_vram: bool = False,
+        token_embd_on_cpu: bool = False,
         device: str = "cuda",
         verbose: bool = True,
     ) -> None:
@@ -485,6 +486,7 @@ class Qwen4HybridLoader:
         self.vram_expert_budget_gb = float(vram_expert_budget_gb)
         self.load_mtp = bool(load_mtp)
         self.mtp_on_vram = bool(mtp_on_vram)
+        self.token_embd_on_cpu = bool(token_embd_on_cpu)
         self.device = torch.device(device)
         self.verbose = verbose
 
@@ -563,8 +565,12 @@ class Qwen4HybridLoader:
         with open(self.shard1_path, "rb") as f:
             mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             try:
-                # 4a. Load 100% of backbone tensors into GPU VRAM
+                # 4a. Load 100% of backbone tensors into GPU VRAM (except optional CPU token_embd)
                 for t in backbone_tensors:
+                    if self.token_embd_on_cpu and t.name == "token_embd.weight":
+                        gt = self._load_cpu_tensor(mm, t)
+                        self.globals[t.name] = gt
+                        continue
                     gt = self._load_backbone_tensor(mm, data_base, t)
                     self._backbone_vram_bytes += gt.n_bytes
                     self._vram_bytes += gt.n_bytes
@@ -694,6 +700,30 @@ class Qwen4HybridLoader:
             gpu_buf[pos : pos + sz].copy_(self._staging[:sz], non_blocking=False)
             pos += sz
         return gpu_buf
+
+    def _load_cpu_tensor(self, mm: mmap.mmap, t: Any) -> GGUFTensor:
+        """Load tensor into regular unpinned CPU uint8 memory (0 MB VRAM, 0 MB Pinned RAM)."""
+        shape = tuple(int(x) for x in t.shape)
+        ttype = t.tensor_type.name
+        ttype_id = int(t.tensor_type)
+        n_bytes = int(t.n_bytes)
+        file_off = int(t.data_offset)
+        cpu_buf = torch.empty((n_bytes,), dtype=torch.uint8)
+        dst_np = cpu_buf.numpy()
+        chunk_sz = 32 * 1024 * 1024
+        pos = 0
+        while pos < n_bytes:
+            sz = min(chunk_sz, n_bytes - pos)
+            dst_np[pos : pos + sz] = np.frombuffer(mm, dtype=np.uint8, count=sz, offset=file_off + pos)
+            pos += sz
+        return GGUFTensor(
+            name=t.name,
+            data=cpu_buf,
+            shape=shape,
+            ggml_type=ttype,
+            ggml_type_id=ttype_id,
+            n_bytes=n_bytes,
+        )
 
     def _load_backbone_tensor(self, mm: mmap.mmap, data_base: int, t: Any) -> GGUFTensor:
         shape = tuple(int(x) for x in t.shape)
