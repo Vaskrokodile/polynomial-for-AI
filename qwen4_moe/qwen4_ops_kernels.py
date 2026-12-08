@@ -766,6 +766,112 @@ extern "C" __global__ void moe_weighted_reduce_kernel(
     out[d] = f32_to_bf16(acc);
 }
 
+// 5b. Dynamic Entropy-Adaptive Top-K MoE Router (100% CUDAGraph-safe, ZERO CPU sync!)
+// Computes exact Top-K softmax + renorm, finds smallest k_act in [min_k..top_k] whose
+// cumulative mass >= tau_cum, zeros weights[k >= k_act], renormalizes 0..k_act-1 to
+// weights_scale, writes d_k_active[b] = k_act, and optionally atomicAdds k_act to d_k_accum[0].
+extern "C" __global__ void moe_router_topk_adaptive_kernel(
+    const float* __restrict__ logits,            // [B, n_experts] FP32
+    int* __restrict__ topk_ids,                  // [B, top_k] INT32
+    float* __restrict__ topk_weights,            // [B, top_k] FP32
+    int* __restrict__ d_k_active,                // [B] INT32
+    int* __restrict__ d_k_accum,                 // [1] INT32 (optional, nullptr if unused)
+    int n_experts,
+    int top_k,
+    int min_k,
+    float tau_cum,
+    float weights_scale
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* row = logits + (long long)b * n_experts;
+
+    __shared__ float smem_red[8];
+    __shared__ float smem_probs[1024];
+
+    float local_max = -1e38f;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        local_max = fmaxf(local_max, row[e]);
+    }
+    float max_v = block_reduce_max_256(local_max, smem_red);
+
+    float local_sum = 0.0f;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        float p = expf(row[e] - max_v);
+        smem_probs[e] = p;
+        local_sum += p;
+    }
+    float inv_sum = 1.0f / block_reduce_sum_256(local_sum, smem_red);
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        smem_probs[e] *= inv_sum;
+    }
+    __syncthreads();
+
+    __shared__ int smem_best_idx[8];
+    __shared__ float smem_best_val[8];
+    float w_sum = 0.0f;
+
+    for (int k = 0; k < top_k; ++k) {
+        float b_val = -1.0f;
+        int b_idx = -1;
+        for (int e = tid; e < n_experts; e += blockDim.x) {
+            float v = smem_probs[e];
+            if (v > b_val) { b_val = v; b_idx = e; }
+        }
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, b_val, offset);
+            int oi = __shfl_down_sync(0xffffffffu, b_idx, offset);
+            if (ov > b_val || (ov == b_val && oi < b_idx)) { b_val = ov; b_idx = oi; }
+        }
+        if (lane == 0) { smem_best_val[warp] = b_val; smem_best_idx[warp] = b_idx; }
+        __syncthreads();
+        if (tid == 0) {
+            float g_val = smem_best_val[0];
+            int g_idx = smem_best_idx[0];
+            for (int w = 1; w < 8; ++w) {
+                if (smem_best_val[w] > g_val || (smem_best_val[w] == g_val && smem_best_idx[w] < g_idx)) {
+                    g_val = smem_best_val[w];
+                    g_idx = smem_best_idx[w];
+                }
+            }
+            topk_ids[(long long)b * top_k + k] = g_idx;
+            topk_weights[(long long)b * top_k + k] = g_val;
+            w_sum += g_val;
+            smem_probs[g_idx] = -2.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        long long base = (long long)b * top_k;
+        float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        float cum = 0.0f;
+        int k_act = top_k;
+        for (int k = 0; k < top_k; ++k) {
+            float wn = topk_weights[base + k] * inv_w;
+            topk_weights[base + k] = wn;
+            cum += wn;
+            if ((k + 1) >= min_k && cum >= tau_cum) {
+                k_act = k + 1;
+                break;
+            }
+        }
+        float act_sum = 0.0f;
+        for (int k = 0; k < k_act; ++k) act_sum += topk_weights[base + k];
+        float renorm_sc = weights_scale * ((act_sum > 0.0f) ? (1.0f / act_sum) : 1.0f);
+        for (int k = 0; k < top_k; ++k) {
+            topk_weights[base + k] = (k < k_act) ? (topk_weights[base + k] * renorm_sc) : 0.0f;
+        }
+        d_k_active[b] = k_act;
+        if (d_k_accum != nullptr) {
+            atomicAdd(d_k_accum, k_act);
+        }
+    }
+}
+
 // ============================================================================
 // 6. Wave 4 + Wave 5: d_pos Zero-Split CUDAGraph + 2-Level __dp4a Indexer
 //    + Native Group-32 INT4 Paged KV Cache (64K & 128K Context!)
@@ -1961,6 +2067,58 @@ def moe_router_topk(
     return topk_ids, topk_weights
 
 
+def moe_router_topk_adaptive(
+    logits: torch.Tensor,
+    top_k: int = 8,
+    min_k: int = 4,
+    tau_cum: float = 0.88,
+    weights_scale: float = 1.0,
+    topk_ids: Optional[torch.Tensor] = None,
+    topk_weights: Optional[torch.Tensor] = None,
+    d_k_active: Optional[torch.Tensor] = None,
+    d_k_accum: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dynamic Entropy-Adaptive Top-K MoE Router (100% CUDAGraph-safe, ZERO CPU sync!)."""
+    import ctypes
+    logits_f32 = logits if logits.dtype == torch.float32 else logits.float()
+    if logits_f32.ndim == 1:
+        logits_2d = logits_f32.unsqueeze(0)
+        squeeze_out = True
+    else:
+        logits_2d = logits_f32
+        squeeze_out = False
+
+    B, n_experts = logits_2d.shape
+    dev = logits_2d.device
+    if topk_ids is None:
+        topk_ids = torch.empty((B, top_k), device=dev, dtype=torch.int32)
+    if topk_weights is None:
+        topk_weights = torch.empty((B, top_k), device=dev, dtype=torch.float32)
+    if d_k_active is None:
+        d_k_active = torch.empty((B,), device=dev, dtype=torch.int32)
+
+    accum_arg = d_k_accum if d_k_accum is not None else ctypes.c_uint64(0)
+    _get_module().get_kernel("moe_router_topk_adaptive_kernel").launch(
+        (B,),
+        (256,),
+        (
+            logits_2d.contiguous(),
+            topk_ids,
+            topk_weights,
+            d_k_active,
+            accum_arg,
+            n_experts,
+            top_k,
+            min_k,
+            float(tau_cum),
+            float(weights_scale),
+        ),
+    )
+    if squeeze_out:
+        return topk_ids.squeeze(0), topk_weights.squeeze(0), d_k_active
+    return topk_ids, topk_weights, d_k_active
+
+
 def moe_swiglu_fuse(
     gate: torch.Tensor,
     up: torch.Tensor,
@@ -2326,6 +2484,7 @@ __all__ = [
     "ple_ngram_hash_host",
     "ple_engram_step",
     "moe_router_topk",
+    "moe_router_topk_adaptive",
     "moe_swiglu_fuse",
     "moe_weighted_reduce",
     "advance_d_pos",

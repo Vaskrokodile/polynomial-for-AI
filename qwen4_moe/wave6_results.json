@@ -1,0 +1,176 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 6.75,
+  "max_ctx": 131072,
+  "c2f_path": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\c2f_lm_head_r128.pt",
+  "tau_cum": 0.88,
+  "min_k": 4,
+  "wave45_ref": {
+    "prompts": {
+      "prose": {
+        "tok_s": 26.39,
+        "ms_tok": 37.89,
+        "generated_tokens": 48,
+        "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Since this is inevitable (due to the pigeonhole principle), hash tables use strategies to resolve it.\n\n---\n\n## "
+      },
+      "code": {
+        "tok_s": 31.83,
+        "ms_tok": 31.42,
+        "generated_tokens": 48,
+        "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\n"
+      }
+    }
+  },
+  "wave6a_c2f128_k8": {
+    "capture": {
+      "capture_time_s": 8.03,
+      "n_graphs": 3,
+      "vram_delta_mb": 16.3
+    },
+    "prompts": {
+      "prose": {
+        "tok_s": 24.66,
+        "ms_tok": 40.56,
+        "hidden_cos_vs_ref": 1.0,
+        "first_token_match": true,
+        "seq_token_match": "1/48",
+        "generated_text": "# Hash Table Collisions\n\n## The Core Idea\n\nA hash function maps a key to an index in a bounded set of \"slots\" (an array). Collisions are *inevitable* (pseudohash function) when"
+      },
+      "code": {
+        "tok_s": 29.06,
+        "ms_tok": 34.41,
+        "hidden_cos_vs_ref": 1.0,
+        "first_token_match": true,
+        "seq_token_match": "1/48",
+        "generated_text": "# Fibonacci Number Generator\n\n## Iterative & Recursive (Memoized)\n\nA comprehensive solution with **iterative** (default) and a bonus *dynamic programming* version:\n\n## Code\n\n*   The function uses an **iterative"
+      }
+    },
+    "context_sweep": {
+      "ctx_512": {
+        "ctx": 512,
+        "tok_s": 6.77,
+        "ms_tok": 147.63,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      },
+      "ctx_4096": {
+        "ctx": 4096,
+        "tok_s": 6.14,
+        "ms_tok": 162.96,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      },
+      "ctx_16384": {
+        "ctx": 16384,
+        "tok_s": 7.68,
+        "ms_tok": 130.2,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      },
+      "ctx_32768": {
+        "ctx": 32768,
+        "tok_s": 7.47,
+        "ms_tok": 133.83,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      },
+      "ctx_65536": {
+        "ctx": 65536,
+        "tok_s": 7.79,
+        "ms_tok": 128.35,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      },
+      "ctx_131072": {
+        "ctx": 131072,
+        "tok_s": 7.69,
+        "ms_tok": 130.1,
+        "avg_k_active": 8.0,
+        "expert_tops_saved_pct": 0.0,
+        "vram_gb": 9.532
+      }
+    }
+  },
+  "wave6b_c2f128_adaptive_k": {
+    "capture": {
+      "capture_time_s": 1.06,
+      "n_graphs": 3,
+      "vram_delta_mb": 8.1
+    },
+    "prompts": {
+      "prose": {
+        "tok_s": 30.08,
+        "ms_tok": 33.25,
+        "hidden_cos_vs_ref": 0.907411,
+        "first_token_match": true,
+        "avg_k_active": 6.864,
+        "expert_tops_saved_pct": 14.2,
+        "generated_text": "# Hash Table Collusion\n\n## The Core Idea\n\nA hash function maps a key to an index in a **hash array** (bucket array). Collisions are *inevitable* \u2014 by the **Pidgeonhole** ("
+      },
+      "code": {
+        "tok_s": 30.12,
+        "ms_tok": 33.2,
+        "hidden_cos_vs_ref": 0.951402,
+        "first_token_match": true,
+        "avg_k_active": 6.856,
+        "expert_tops_saved_pct": 14.3,
+        "generated_text": "# Fibonacci Number Generator\n\n## Method 1: Iterative (Most Common)\n\nThis is the standard, space- and time-iterative solution:\n\ndef f(n: int) -> int:\n    if n < 0"
+      }
+    },
+    "context_sweep": {
+      "ctx_512": {
+        "ctx": 512,
+        "tok_s": 8.92,
+        "ms_tok": 112.14,
+        "avg_k_active": 6.919,
+        "expert_tops_saved_pct": 13.52,
+        "vram_gb": 9.54
+      },
+      "ctx_4096": {
+        "ctx": 4096,
+        "tok_s": 8.63,
+        "ms_tok": 115.81,
+        "avg_k_active": 6.94,
+        "expert_tops_saved_pct": 13.25,
+        "vram_gb": 9.54
+      },
+      "ctx_16384": {
+        "ctx": 16384,
+        "tok_s": 8.61,
+        "ms_tok": 116.14,
+        "avg_k_active": 6.943,
+        "expert_tops_saved_pct": 13.21,
+        "vram_gb": 9.54
+      },
+      "ctx_32768": {
+        "ctx": 32768,
+        "tok_s": 8.66,
+        "ms_tok": 115.53,
+        "avg_k_active": 6.942,
+        "expert_tops_saved_pct": 13.22,
+        "vram_gb": 9.54
+      },
+      "ctx_65536": {
+        "ctx": 65536,
+        "tok_s": 6.11,
+        "ms_tok": 163.74,
+        "avg_k_active": 6.957,
+        "expert_tops_saved_pct": 13.04,
+        "vram_gb": 9.54
+      },
+      "ctx_131072": {
+        "ctx": 131072,
+        "tok_s": 8.66,
+        "ms_tok": 115.44,
+        "avg_k_active": 6.97,
+        "expert_tops_saved_pct": 12.87,
+        "vram_gb": 9.54
+      }
+    }
+  }
+}

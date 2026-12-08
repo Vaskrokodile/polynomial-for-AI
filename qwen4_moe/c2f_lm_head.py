@@ -188,34 +188,36 @@ extern "C" __global__ void c2f_project_z_kernel(
 }
 
 // ============================================================================
-// Stage 1b: Coalesced INT4 U_64_perm @ z -> Top-2 per stride-256 block (512 cands)
+// Stage 1b: Coalesced INT4 U_r_perm @ z -> Top-2 per stride-256 block (512 cands)
+// Supports rank = 64 (8 int32/row) or rank = 128 (16 int32/row)
 // Grid: (256,), Block: (256,)
 // ============================================================================
 extern "C" __global__ void c2f_stage1_int4_top512_kernel(
-    const int* __restrict__ U_qweight,          // [V, 8] int32 (64 nibbles/row, stride-256 perm)
+    const int* __restrict__ U_qweight,          // [V, rank/8] int32 (stride-256 perm)
     const unsigned short* __restrict__ U_scales,// [V] FP16
     const unsigned short* __restrict__ U_zeros, // [V] FP16
     const int* __restrict__ perm_ids,           // [V] int32
-    const float* __restrict__ z_in,             // [64] FP32
+    const float* __restrict__ z_in,             // [rank] FP32
     int* __restrict__ cand_ids_out,             // [512] int32
-    int V
+    int V,
+    int rank
 ) {
     int blk = blockIdx.x;   // 0..255
     int tid = threadIdx.x;  // 0..255
     int rows_per_blk = V / 256;
     int row_start = blk * rows_per_blk;
     int row_end = row_start + rows_per_blk;
+    int n_words = rank >> 3;
 
-    __shared__ float smem_z[64];
+    __shared__ float smem_z[128];
     __shared__ float smem_sum_z;
-    if (tid < 64) {
+    if (tid < rank) {
         smem_z[tid] = z_in[tid];
     }
     __syncthreads();
     if (tid == 0) {
         float sz = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 64; ++i) sz += smem_z[i];
+        for (int i = 0; i < rank; ++i) sz += smem_z[i];
         smem_sum_z = sz;
     }
     __syncthreads();
@@ -226,10 +228,9 @@ extern "C" __global__ void c2f_stage1_int4_top512_kernel(
     int r1 = row_start, r2 = row_start;
 
     for (int row = row_start + tid; row < row_end; row += blockDim.x) {
-        const int* qw = U_qweight + (long long)row * 8;
+        const int* qw = U_qweight + (long long)row * n_words;
         float dot = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
+        for (int w = 0; w < n_words; ++w) {
             unsigned int packed = (unsigned int)__ldg(qw + w);
             int base = w * 8;
             dot += (float)(packed & 0xFu) * smem_z[base + 0];
@@ -696,7 +697,7 @@ class C2FLMHeadQwen4:
         mod.get_kernel("c2f_project_z_kernel").launch(
             (self.rank,), (128,), (self.V_64, x_flat, self._z_buf, self.rank, self.K, x_is_bf16)
         )
-        # Stage 1b: INT4 U_64_perm @ z -> 512 candidates (Top-2 per stride-256 block)
+        # Stage 1b: INT4 U_r_perm @ z -> 512 candidates (Top-2 per stride-256 block)
         mod.get_kernel("c2f_stage1_int4_top512_kernel").launch(
             (256,),
             (256,),
@@ -708,6 +709,7 @@ class C2FLMHeadQwen4:
                 self._z_buf,
                 self._cand_ids,
                 self.V,
+                self.rank,
             ),
         )
         # Stage 2: Exact Q5_K dot product on 256 Stage-1 + 512 Hot tokens
@@ -779,22 +781,21 @@ def run_verification(
     # - 50 hot-BPE decode hidden states (targeting tokens in [0..511])
     # - 50 pure isotropic Gaussian hidden states (stress test)
     torch.manual_seed(2026)
-    V64_f32 = c2f.V_64.float()  # (64, 2048)
+    rank = c2f.rank
+    V64_f32 = c2f.V_64.float()  # (rank, 2048)
     # Dequantize a tiny sample of real token rows to form realistic semantic hidden states
     sample_ids = torch.randint(0, V, (150,), device=dev)
     row_bytes = row_bytes_for_type(ggml_type_name, K)
     W_rows_u8 = W_lm_gpu.view(V, row_bytes)
     sample_w = _dequant_q5_k_chunk_gpu(W_rows_u8[sample_ids].contiguous().view(-1), 150, K).float()
-    hot_sample_ids = torch.randint(0, 512, (50,), device=dev)
+    hot_sample_ids = torch.randint(0, c2f.n_hot, (50,), device=dev)
     hot_w = _dequant_q5_k_chunk_gpu(W_rows_u8[hot_sample_ids].contiguous().view(-1), 50, K).float()
 
     queries = []
     q_labels = []
     # 100 realistic peaked/skewed LLM decode hidden states:
-    # Real LLM final hidden states lie ~70-85% in the top semantic manifold of output.weight
-    # plus a peaked token-specific residual + small isotropic noise.
     for i in range(100):
-        z = torch.randn(64, device=dev)
+        z = torch.randn(rank, device=dev)
         z = z / z.norm().clamp_min(1e-6) * 2.0
         h = (
             (z @ V64_f32)
@@ -803,14 +804,14 @@ def run_verification(
         )
         queries.append(h.to(torch.bfloat16))
         q_labels.append("realistic_peaked")
-    # 50 hot-BPE decode hidden states (targeting common ASCII/English/code tokens [0..511])
+    # 50 hot-BPE decode hidden states
     for i in range(50):
         h = hot_w[i] / hot_w[i].norm().clamp_min(1e-6) * 3.0 + torch.randn(K, device=dev) * 0.05
         queries.append(h.to(torch.bfloat16))
         q_labels.append("hot_bpe")
     # 50 Gaussian manifold-projected hidden states
     for i in range(50):
-        z = torch.randn(64, device=dev)
+        z = torch.randn(rank, device=dev)
         h = (z @ V64_f32) + torch.randn(K, device=dev) * 0.05
         queries.append(h.to(torch.bfloat16))
         q_labels.append("gaussian_manifold")
@@ -853,14 +854,18 @@ def run_verification(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build & verify Qwen4-35B-A3B C2F-64 LM Head")
-    parser.add_argument("--build", action="store_true", help="Build C2F-64 factor file from Shard 1")
+    parser = argparse.ArgumentParser(description="Build & verify Qwen4-35B-A3B C2F LM Head")
+    parser.add_argument("--build", action="store_true", help="Build C2F factor file from Shard 1")
     parser.add_argument("--test", action="store_true", help="Verify accuracy & latency vs full GEMV")
     parser.add_argument("--shard1", default=DEFAULT_SHARD1_PATH)
     parser.add_argument("--inspection", default=DEFAULT_INSPECTION_JSON)
-    parser.add_argument("--save-path", default=DEFAULT_C2F_PATH)
+    parser.add_argument("--save-path", default=None)
     parser.add_argument("--rank", type=int, default=64)
+    parser.add_argument("--hot-k", type=int, default=512)
     args = parser.parse_args()
+
+    if args.save_path is None:
+        args.save_path = rf"E:\models\Qwen4-35B-A3B-UD-IQ2_S\c2f_lm_head_r{args.rank}.pt"
 
     if not args.build and not args.test:
         args.build = True
@@ -872,6 +877,7 @@ def main() -> None:
             inspection_json=args.inspection,
             save_path=args.save_path,
             rank=args.rank,
+            n_hot=args.hot_k,
         )
     if args.test:
         run_verification(

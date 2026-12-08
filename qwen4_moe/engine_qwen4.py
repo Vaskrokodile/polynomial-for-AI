@@ -65,6 +65,7 @@ from qwen4_ops_kernels import (  # noqa: E402
     hc_mix_pre,
     hc_rms_norm,
     moe_router_topk,
+    moe_router_topk_adaptive,
     moe_swiglu_fuse,
     moe_weighted_reduce,
     ple_engram_step,
@@ -146,6 +147,8 @@ class Qwen4MoEEngine:
         use_dp4a: bool = False,
         compress_hc_w4: bool = False,
         kv_mode: str = "int8",
+        adaptive_topk_tau: float = 1.0,
+        adaptive_topk_min_k: int = 4,
         profile_expert_freqs: bool = False,
         verbose: bool = True,
     ) -> None:
@@ -161,6 +164,8 @@ class Qwen4MoEEngine:
         self.compress_hc_w4 = bool(compress_hc_w4)
         self.kv_mode = str(kv_mode).lower()
         assert self.kv_mode in ("int8", "int4"), f"Unsupported kv_mode={kv_mode!r}, expected 'int8' or 'int4'"
+        self.adaptive_topk_tau = float(adaptive_topk_tau)
+        self.adaptive_topk_min_k = int(adaptive_topk_min_k)
         self.profile_expert_freqs = bool(profile_expert_freqs)
         self.verbose = verbose
 
@@ -269,6 +274,8 @@ class Qwen4MoEEngine:
         self.dma_hits: int = 0
         self.pcie_misses: int = 0
         self.skipped_cold_tail: int = 0
+        self._d_k_active = torch.full((1,), self.top_k, device=self.device, dtype=torch.int32)
+        self._d_k_accum = torch.zeros((1,), device=self.device, dtype=torch.int32)
 
         if self.verbose:
             vram_gb = torch.cuda.memory_allocated(self.device) / (1024 ** 3)
@@ -2103,17 +2110,33 @@ class Qwen4MoEEngine:
         bb = lw.backbone
         exps = lw.routed_experts
 
-        # 1. Router -> FP32 softmax + Top-8 + renorm
+        # 1. Router -> FP32 softmax + Top-8 (or Entropy-Adaptive K_dyn in [min_k..8]!)
         w_router = bb["ffn_gate_inp.weight"].data
         torch.mv(w_router, cur.float(), out=self._router_logits)
-        moe_router_topk(
-            self._router_logits,
-            top_k=self.top_k,
-            renorm=True,
-            weights_scale=1.0,
-            topk_ids=self._topk_ids,
-            topk_weights=self._topk_weights,
-        )
+        use_adaptive = self.adaptive_topk_tau < 1.0
+        if use_adaptive:
+            moe_router_topk_adaptive(
+                self._router_logits,
+                top_k=self.top_k,
+                min_k=self.adaptive_topk_min_k,
+                tau_cum=self.adaptive_topk_tau,
+                weights_scale=1.0,
+                topk_ids=self._topk_ids,
+                topk_weights=self._topk_weights,
+                d_k_active=self._d_k_active,
+                d_k_accum=self._d_k_accum,
+            )
+            dk_arg: Optional[torch.Tensor] = self._d_k_active
+        else:
+            moe_router_topk(
+                self._router_logits,
+                top_k=self.top_k,
+                renorm=True,
+                weights_scale=1.0,
+                topk_ids=self._topk_ids,
+                topk_weights=self._topk_weights,
+            )
+            dk_arg = None
 
         # 2. GPU-side pointer gather (ZERO CPU sync!)
         self._topk_ids_i64.copy_(self._topk_ids)
@@ -2135,6 +2158,7 @@ class Qwen4MoEEngine:
             moe_batched_gemv_gguf_q8_1(
                 None, x_q8, None, self._moe_gate, ht_gate.ggml_type_id, ht_gate.N_out, ht_gate.K, self.top_k, 0,
                 ptr_table=ptrs_g,
+                d_k_active=dk_arg,
             )
         else:
             moe_batched_gemv_gguf(
@@ -2146,6 +2170,7 @@ class Qwen4MoEEngine:
             moe_batched_gemv_gguf_q8_1(
                 None, x_q8, None, self._moe_up, ht_up.ggml_type_id, ht_up.N_out, ht_up.K, self.top_k, 0,
                 ptr_table=ptrs_u,
+                d_k_active=dk_arg,
             )
         else:
             moe_batched_gemv_gguf(
@@ -2160,6 +2185,7 @@ class Qwen4MoEEngine:
             moe_batched_gemv_gguf_q8_1(
                 None, self._moe_act_q8, None, self._moe_down, ht_down.ggml_type_id, ht_down.N_out, ht_down.K, self.top_k, 0,
                 ptr_table=ptrs_d,
+                d_k_active=dk_arg,
             )
         else:
             moe_batched_gemv_gguf(

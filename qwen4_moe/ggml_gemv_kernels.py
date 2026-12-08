@@ -2427,28 +2427,36 @@ extern "C" __global__ void dp4a_##NAME##_t1_kernel( \
     const unsigned char* __restrict__ W_base, const long long* __restrict__ ptr_table, \
     const int* __restrict__ expert_ids, const BlockQ8_1* __restrict__ x_q8, void* __restrict__ out_ptr, \
     const LUT_T* __restrict__ lut, int M, int K, int T, int top_k, \
-    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16 \
-) { IMPL<1>(W_base, ptr_table, expert_ids, x_q8, out_ptr, lut, M, K, 1, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); } \
+    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16, \
+    const int* __restrict__ d_k_active \
+) { if (d_k_active != nullptr && (int)blockIdx.y >= __ldg(d_k_active)) return; \
+    IMPL<1>(W_base, ptr_table, expert_ids, x_q8, out_ptr, lut, M, K, 1, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); } \
 extern "C" __global__ void dp4a_##NAME##_tm_kernel( \
     const unsigned char* __restrict__ W_base, const long long* __restrict__ ptr_table, \
     const int* __restrict__ expert_ids, const BlockQ8_1* __restrict__ x_q8, void* __restrict__ out_ptr, \
     const LUT_T* __restrict__ lut, int M, int K, int T, int top_k, \
-    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16 \
-) { IMPL<0>(W_base, ptr_table, expert_ids, x_q8, out_ptr, lut, M, K, T, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); }
+    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16, \
+    const int* __restrict__ d_k_active \
+) { if (d_k_active != nullptr && (int)blockIdx.y >= __ldg(d_k_active)) return; \
+    IMPL<0>(W_base, ptr_table, expert_ids, x_q8, out_ptr, lut, M, K, T, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); }
 
 #define DEF_DP4A_STD_KERNELS(NAME, IMPL) \
 extern "C" __global__ void dp4a_##NAME##_t1_kernel( \
     const unsigned char* __restrict__ W_base, const long long* __restrict__ ptr_table, \
     const int* __restrict__ expert_ids, const BlockQ8_1* __restrict__ x_q8, void* __restrict__ out_ptr, \
     int M, int K, int T, int top_k, \
-    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16 \
-) { IMPL<1>(W_base, ptr_table, expert_ids, x_q8, out_ptr, M, K, 1, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); } \
+    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16, \
+    const int* __restrict__ d_k_active \
+) { if (d_k_active != nullptr && (int)blockIdx.y >= __ldg(d_k_active)) return; \
+    IMPL<1>(W_base, ptr_table, expert_ids, x_q8, out_ptr, M, K, 1, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); } \
 extern "C" __global__ void dp4a_##NAME##_tm_kernel( \
     const unsigned char* __restrict__ W_base, const long long* __restrict__ ptr_table, \
     const int* __restrict__ expert_ids, const BlockQ8_1* __restrict__ x_q8, void* __restrict__ out_ptr, \
     int M, int K, int T, int top_k, \
-    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16 \
-) { IMPL<0>(W_base, ptr_table, expert_ids, x_q8, out_ptr, M, K, T, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); }
+    long long expert_stride_bytes, long long x_slot_q8_stride, long long x_tok_q8_stride, int out_is_bf16, \
+    const int* __restrict__ d_k_active \
+) { if (d_k_active != nullptr && (int)blockIdx.y >= __ldg(d_k_active)) return; \
+    IMPL<0>(W_base, ptr_table, expert_ids, x_q8, out_ptr, M, K, T, top_k, expert_stride_bytes, x_slot_q8_stride, x_tok_q8_stride, out_is_bf16); }
 
 DEF_DP4A_LUT_KERNELS(iq2_s,   dp4a_iq2_s_impl,   uint2)
 DEF_DP4A_LUT_KERNELS(iq3_xxs, dp4a_iq3_xxs_impl, unsigned int)
@@ -2528,6 +2536,7 @@ def _launch_dp4a_gemv(
     expert_stride_bytes: int,
     x_slot_q8_stride: int,
     x_tok_q8_stride: int,
+    d_k_active: Optional[torch.Tensor] = None,
 ) -> None:
     if tid not in DP4A_SUPPORTED_TYPES:
         raise ValueError(f"ggml_type={tid} is not supported by __dp4a Q8_1 path")
@@ -2540,6 +2549,7 @@ def _launch_dp4a_gemv(
     w_arg = W_base if W_base is not None else ctypes.c_uint64(0)
     pt_arg = ptr_table if ptr_table is not None else ctypes.c_uint64(0)
     eid_arg = expert_ids if expert_ids is not None else ctypes.c_uint64(0)
+    dk_arg = d_k_active if d_k_active is not None else ctypes.c_uint64(0)
 
     mod = _get_dp4a_module()
     suffix = "_t1_kernel" if T == 1 else "_tm_kernel"
@@ -2554,12 +2564,14 @@ def _launch_dp4a_gemv(
             w_arg, pt_arg, eid_arg, x_q8_1, out, lut,
             int(M), int(K), int(T), int(top_k),
             int(expert_stride_bytes), int(x_slot_q8_stride), int(x_tok_q8_stride), int(out_is_bf16),
+            dk_arg,
         )
     else:
         args = (
             w_arg, pt_arg, eid_arg, x_q8_1, out,
             int(M), int(K), int(T), int(top_k),
             int(expert_stride_bytes), int(x_slot_q8_stride), int(x_tok_q8_stride), int(out_is_bf16),
+            dk_arg,
         )
     k.launch(grid, block, args)
 
@@ -2617,6 +2629,7 @@ def moe_batched_gemv_gguf_q8_1(
     top_k: int,
     expert_stride_bytes: int = 0,
     ptr_table: Optional[torch.Tensor] = None,
+    d_k_active: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """1-cycle __dp4a Top-K MoE Expert GEMV accepting pre-quantized Q8_1 activations (VRAM or ptr_table)."""
     tid = resolve_ggml_type(ggml_type)
@@ -2673,6 +2686,7 @@ def moe_batched_gemv_gguf_q8_1(
         expert_stride_bytes=expert_stride_bytes,
         x_slot_q8_stride=x_slot_q8_stride,
         x_tok_q8_stride=x_tok_q8_stride,
+        d_k_active=d_k_active,
     )
     return out
 
