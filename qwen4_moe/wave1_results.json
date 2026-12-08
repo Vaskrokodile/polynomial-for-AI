@@ -1,0 +1,116 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 7.0,
+  "load_time_s": 154.94,
+  "vram_allocated_gb": 9.357,
+  "vram_reserved_gb": 9.418,
+  "pinned_ram_gb": 3.71,
+  "n_vram_experts_per_layer": 167,
+  "n_pinned_experts_per_layer": 89,
+  "ssd_engram_available": true,
+  "breakdown_ms": {
+    "embed_ms": 1.77,
+    "ple_ms": 12.21,
+    "hc_ms": 102.9,
+    "deltanet_ms": 22.99,
+    "qsa_ms": 24.11,
+    "moe_ms": 13352.71,
+    "lm_head_ms": 2.76,
+    "total_ms": 13519.44,
+    "implied_tok_s": 0.07
+  },
+  "generations": [
+    {
+      "prompt": "Explain how a hash table handles collisions:",
+      "generated_text": "# How Hash Tables Handle Collisions\n\n",
+      "prompt_tokens": 32,
+      "generated_tokens": 8,
+      "prefill_s": 5.927,
+      "decode_s": 47.021,
+      "tok_s": 0.17,
+      "ms_tok": 5877.6,
+      "vram_gb": 9.365,
+      "pinned_ram_gb": 3.71,
+      "vram_expert_hit_rate": 0.0,
+      "telemetry": {
+        "vram_hits": 0,
+        "dma_hits": 0,
+        "pcie_misses": 0,
+        "skipped_cold_tail": 0,
+        "vram_hit_rate": 0.0,
+        "dma_hit_rate": 0.0,
+        "skipped_rate": 0.0
+      }
+    }
+  ],
+  "context_benchmarks": [
+    {
+      "ctx": 512,
+      "seed_len": 512,
+      "measure_steps": 4,
+      "ms_tok": 2332.5,
+      "tok_s": 0.43,
+      "vram_gb": 9.365,
+      "telemetry": {
+        "vram_hits": 0,
+        "dma_hits": 0,
+        "pcie_misses": 0,
+        "skipped_cold_tail": 0,
+        "vram_hit_rate": 0.0,
+        "dma_hit_rate": 0.0,
+        "skipped_rate": 0.0
+      }
+    },
+    {
+      "ctx": 4096,
+      "seed_len": 4096,
+      "measure_steps": 4,
+      "ms_tok": 1306.3,
+      "tok_s": 0.77,
+      "vram_gb": 9.365,
+      "telemetry": {
+        "vram_hits": 0,
+        "dma_hits": 0,
+        "pcie_misses": 0,
+        "skipped_cold_tail": 0,
+        "vram_hit_rate": 0.0,
+        "dma_hit_rate": 0.0,
+        "skipped_rate": 0.0
+      }
+    },
+    {
+      "ctx": 16384,
+      "seed_len": 16384,
+      "measure_steps": 4,
+      "ms_tok": 923.22,
+      "tok_s": 1.08,
+      "vram_gb": 9.365,
+      "telemetry": {
+        "vram_hits": 0,
+        "dma_hits": 0,
+        "pcie_misses": 0,
+        "skipped_cold_tail": 0,
+        "vram_hit_rate": 0.0,
+        "dma_hit_rate": 0.0,
+        "skipped_rate": 0.0
+      }
+    },
+    {
+      "ctx": 32768,
+      "seed_len": 32761,
+      "measure_steps": 4,
+      "ms_tok": 873.49,
+      "tok_s": 1.14,
+      "vram_gb": 9.365,
+      "telemetry": {
+        "vram_hits": 0,
+        "dma_hits": 0,
+        "pcie_misses": 0,
+        "skipped_cold_tail": 0,
+        "vram_hit_rate": 0.0,
+        "dma_hit_rate": 0.0,
+        "skipped_rate": 0.0
+      }
+    }
+  ]
+}

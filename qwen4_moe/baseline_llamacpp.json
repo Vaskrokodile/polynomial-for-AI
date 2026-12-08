@@ -1,0 +1,7 @@
+{
+  "binary": "E:\\llama.cpp\\llama-cli.exe",
+  "model": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\UD-IQ2_S\\Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+  "status": "unsupported_architecture",
+  "error": "llama_model_load: error loading model: unknown model architecture: 'qwen4exp'",
+  "note": "Pre-built E:\\llama.cpp binary predates qwen4exp support; E:\\llama-src contains uncompiled qwen4exp.cpp reference source."
+}

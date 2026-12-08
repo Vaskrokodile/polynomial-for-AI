@@ -1,0 +1,398 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 6.6,
+  "load_time_s": 140.8,
+  "vram_allocated_gb": 8.946,
+  "vram_reserved_gb": 9.152,
+  "pinned_ram_gb": 4.085,
+  "n_vram_experts_per_layer": 158,
+  "n_pinned_experts_per_layer": 98,
+  "ssd_engram_available": true,
+  "zipf_repack": {
+    "elapsed_s": 6.267497300010291,
+    "total_swaps": 2164.0,
+    "projected_hit_rate": 0.996815664556962
+  },
+  "wave2a_zipf_dma_exact": {
+    "breakdown_ms": {
+      "embed_ms": 1.35,
+      "ple_ms": 8.78,
+      "hc_ms": 74.82,
+      "deltanet_ms": 22.41,
+      "qsa_ms": 23.17,
+      "moe_ms": 118.85,
+      "lm_head_ms": 4.05,
+      "total_ms": 253.43,
+      "implied_tok_s": 3.95
+    },
+    "generations": [
+      {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. There are two main strategies to resolve this:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\n",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 7.016,
+        "decode_s": 10.93,
+        "tok_s": 4.39,
+        "ms_tok": 227.71,
+        "vram_gb": 8.977,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.9964,
+        "telemetry": {
+          "vram_hits": 14986,
+          "dma_hits": 15,
+          "pcie_misses": 39,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.9964,
+          "dma_hit_rate": 0.001,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Recursive (Basic)\n\n```python\ndef fibonacci_recursive(n):\n    \"\"\"Compute the nth Fibonacci number using recursion.\"\"\"\n   ",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 7.015,
+        "decode_s": 10.757,
+        "tok_s": 4.46,
+        "ms_tok": 224.11,
+        "vram_gb": 8.977,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.9946,
+        "telemetry": {
+          "vram_hits": 14959,
+          "dma_hits": 27,
+          "pcie_misses": 54,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.9946,
+          "dma_hit_rate": 0.0018,
+          "skipped_rate": 0.0
+        }
+      }
+    ],
+    "context_benchmarks": [
+      {
+        "ctx": 512,
+        "seed_len": 512,
+        "measure_steps": 24,
+        "ms_tok": 280.47,
+        "tok_s": 3.57,
+        "vram_gb": 8.977,
+        "telemetry": {
+          "vram_hits": 5457,
+          "dma_hits": 904,
+          "pcie_misses": 1319,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.7105,
+          "dma_hit_rate": 0.1177,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 4096,
+        "seed_len": 4096,
+        "measure_steps": 24,
+        "ms_tok": 266.5,
+        "tok_s": 3.75,
+        "vram_gb": 8.977,
+        "telemetry": {
+          "vram_hits": 5157,
+          "dma_hits": 1237,
+          "pcie_misses": 1286,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.6715,
+          "dma_hit_rate": 0.1611,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 16384,
+        "seed_len": 16384,
+        "measure_steps": 24,
+        "ms_tok": 262.56,
+        "tok_s": 3.81,
+        "vram_gb": 8.977,
+        "telemetry": {
+          "vram_hits": 5495,
+          "dma_hits": 872,
+          "pcie_misses": 1313,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.7155,
+          "dma_hit_rate": 0.1135,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 32768,
+        "seed_len": 32738,
+        "measure_steps": 24,
+        "ms_tok": 258.21,
+        "tok_s": 3.87,
+        "vram_gb": 8.977,
+        "telemetry": {
+          "vram_hits": 5564,
+          "dma_hits": 856,
+          "pcie_misses": 1260,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.7245,
+          "dma_hit_rate": 0.1115,
+          "skipped_rate": 0.0
+        }
+      }
+    ]
+  },
+  "wave2b_zipf_dma_c2f": {
+    "tau_cold": 0.0,
+    "hidden_cos_vs_wave1": 1.0,
+    "top1_match_vs_wave1": true,
+    "breakdown_ms": {
+      "embed_ms": 1.46,
+      "ple_ms": 0.83,
+      "hc_ms": 66.25,
+      "deltanet_ms": 22.2,
+      "qsa_ms": 20.87,
+      "moe_ms": 113.92,
+      "lm_head_ms": 0.31,
+      "total_ms": 225.84,
+      "implied_tok_s": 4.43
+    },
+    "generations": [
+      {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "# The Art of the \"Bump\"\n\nA **hash table** is a data structure that stores key\u2013value data in an **indexable** array. A *hash function* is applied to a key to compute the array **",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 7.111,
+        "decode_s": 11.613,
+        "tok_s": 4.13,
+        "ms_tok": 241.94,
+        "vram_gb": 8.987,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.9426,
+        "telemetry": {
+          "vram_hits": 14176,
+          "dma_hits": 365,
+          "pcie_misses": 499,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.9426,
+          "dma_hit_rate": 0.0243,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "# Python: 30+ Python 2024\n\n# 1.  F(n) = F(n-1) + F(n-2)\n# 2.  F(0) = 0,",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 6.843,
+        "decode_s": 11.548,
+        "tok_s": 4.16,
+        "ms_tok": 240.57,
+        "vram_gb": 8.987,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.8349,
+        "telemetry": {
+          "vram_hits": 12557,
+          "dma_hits": 1218,
+          "pcie_misses": 1265,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.8349,
+          "dma_hit_rate": 0.081,
+          "skipped_rate": 0.0
+        }
+      }
+    ],
+    "context_benchmarks": [
+      {
+        "ctx": 512,
+        "seed_len": 512,
+        "measure_steps": 32,
+        "ms_tok": 225.1,
+        "tok_s": 4.44,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7320,
+          "dma_hits": 1190,
+          "pcie_misses": 1730,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.7148,
+          "dma_hit_rate": 0.1162,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 4096,
+        "seed_len": 4096,
+        "measure_steps": 32,
+        "ms_tok": 227.05,
+        "tok_s": 4.4,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 6855,
+          "dma_hits": 1644,
+          "pcie_misses": 1741,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.6694,
+          "dma_hit_rate": 0.1605,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 16384,
+        "seed_len": 16384,
+        "measure_steps": 32,
+        "ms_tok": 215.67,
+        "tok_s": 4.64,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7356,
+          "dma_hits": 1149,
+          "pcie_misses": 1735,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.7184,
+          "dma_hit_rate": 0.1122,
+          "skipped_rate": 0.0
+        }
+      },
+      {
+        "ctx": 32768,
+        "seed_len": 32730,
+        "measure_steps": 32,
+        "ms_tok": 217.67,
+        "tok_s": 4.59,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7383,
+          "dma_hits": 1163,
+          "pcie_misses": 1694,
+          "skipped_cold_tail": 0,
+          "vram_hit_rate": 0.721,
+          "dma_hit_rate": 0.1136,
+          "skipped_rate": 0.0
+        }
+      }
+    ]
+  },
+  "wave2c_zipf_dma_c2f_pruned": {
+    "tau_cold": 0.04,
+    "hidden_cos_vs_wave1": 0.9884019,
+    "top1_match_vs_wave1": true,
+    "generations": [
+      {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "# Open vs. Closed: A Quick Look at the Problem\n\nA **hash table** stores key\u2013value data in an **index** (an array of \"slots\" or \"rows\" or \"boxes\" or \"rows\" or",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 8.224,
+        "decode_s": 13.83,
+        "tok_s": 3.47,
+        "ms_tok": 288.12,
+        "vram_gb": 8.987,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.9358,
+        "telemetry": {
+          "vram_hits": 14075,
+          "dma_hits": 393,
+          "pcie_misses": 570,
+          "skipped_cold_tail": 2,
+          "vram_hit_rate": 0.9358,
+          "dma_hit_rate": 0.0261,
+          "skipped_rate": 0.0001
+        }
+      },
+      {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "# Python: 3000+ Conways' \"Game of 15\"\n\nA classic **p-1** (p = 15) variant of the 15-pub.\n\n**Key differences from",
+        "prompt_tokens": 32,
+        "generated_tokens": 48,
+        "prefill_s": 8.028,
+        "decode_s": 20.511,
+        "tok_s": 2.34,
+        "ms_tok": 427.31,
+        "vram_gb": 8.987,
+        "pinned_ram_gb": 4.085,
+        "vram_expert_hit_rate": 0.8448,
+        "telemetry": {
+          "vram_hits": 12706,
+          "dma_hits": 1034,
+          "pcie_misses": 1295,
+          "skipped_cold_tail": 5,
+          "vram_hit_rate": 0.8448,
+          "dma_hit_rate": 0.0688,
+          "skipped_rate": 0.0003
+        }
+      }
+    ],
+    "context_benchmarks": [
+      {
+        "ctx": 512,
+        "seed_len": 512,
+        "measure_steps": 32,
+        "ms_tok": 235.16,
+        "tok_s": 4.25,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7338,
+          "dma_hits": 1196,
+          "pcie_misses": 1703,
+          "skipped_cold_tail": 3,
+          "vram_hit_rate": 0.7166,
+          "dma_hit_rate": 0.1168,
+          "skipped_rate": 0.0003
+        }
+      },
+      {
+        "ctx": 4096,
+        "seed_len": 4096,
+        "measure_steps": 32,
+        "ms_tok": 303.2,
+        "tok_s": 3.3,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 6838,
+          "dma_hits": 1653,
+          "pcie_misses": 1723,
+          "skipped_cold_tail": 26,
+          "vram_hit_rate": 0.6678,
+          "dma_hit_rate": 0.1614,
+          "skipped_rate": 0.0025
+        }
+      },
+      {
+        "ctx": 16384,
+        "seed_len": 16384,
+        "measure_steps": 32,
+        "ms_tok": 308.78,
+        "tok_s": 3.24,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7352,
+          "dma_hits": 1160,
+          "pcie_misses": 1727,
+          "skipped_cold_tail": 1,
+          "vram_hit_rate": 0.718,
+          "dma_hit_rate": 0.1133,
+          "skipped_rate": 0.0001
+        }
+      },
+      {
+        "ctx": 32768,
+        "seed_len": 32730,
+        "measure_steps": 32,
+        "ms_tok": 308.03,
+        "tok_s": 3.25,
+        "vram_gb": 8.987,
+        "telemetry": {
+          "vram_hits": 7366,
+          "dma_hits": 1168,
+          "pcie_misses": 1704,
+          "skipped_cold_tail": 2,
+          "vram_hit_rate": 0.7193,
+          "dma_hit_rate": 0.1141,
+          "skipped_rate": 0.0002
+        }
+      }
+    ]
+  }
+}

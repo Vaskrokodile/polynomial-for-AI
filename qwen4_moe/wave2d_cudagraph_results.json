@@ -1,0 +1,157 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "vram_expert_budget_gb": 6.6,
+  "load_time_s": 155.01,
+  "vram_allocated_gb": 8.971,
+  "vram_reserved_gb": 9.197,
+  "pinned_ram_gb": 4.085,
+  "ssd_engram_available": true,
+  "zipf_repack": {
+    "elapsed_s": 8.071091900012107,
+    "total_swaps": 2164.0,
+    "projected_hit_rate": 0.996815664556962
+  },
+  "cudagraph_capture": {
+    "capture_time_s": 5.36,
+    "n_graphs": 23,
+    "vram_delta_mb": 16.3
+  },
+  "parity_verification": [
+    {
+      "label": "Prose",
+      "hidden_cos": 1.0,
+      "hidden_max_abs": 0.0,
+      "eager_top1": 2,
+      "graph_top1": 2,
+      "exact_match": true
+    },
+    {
+      "label": "Code",
+      "hidden_cos": 1.0,
+      "hidden_max_abs": 0.0,
+      "eager_top1": 2,
+      "graph_top1": 2,
+      "exact_match": true
+    }
+  ],
+  "wave2d_exact_generations": [
+    {
+      "prompt": "Explain how a hash table handles collisions:",
+      "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. There are two main strategies to resolve this:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\n",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 1.057,
+      "decode_s": 1.938,
+      "tok_s": 24.25,
+      "ms_tok": 41.23,
+      "vram_gb": 9.003,
+      "pinned_ram_gb": 4.085
+    },
+    {
+      "prompt": "Write a Python function to compute Fibonacci numbers:",
+      "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Recursive (Basic)\n\n```python\ndef fibonacci_recursive(n):\n    \"\"\"Compute the nth Fibonacci number using recursion.\"\"\"\n   ",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 1.06,
+      "decode_s": 13.122,
+      "tok_s": 3.58,
+      "ms_tok": 279.2,
+      "vram_gb": 9.003,
+      "pinned_ram_gb": 4.085
+    }
+  ],
+  "wave2d_turbo_generations": [
+    {
+      "prompt": "Explain how a hash table handles collisions:",
+      "generated_text": "# The Art of the \"Bump\"\n\nA **hash table** is a data structure that stores key\u2013value data in an **indexable** array. A *hash function* is applied to a key to compute the array **",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 0.981,
+      "decode_s": 2.644,
+      "tok_s": 17.77,
+      "ms_tok": 56.26,
+      "vram_gb": 9.003,
+      "pinned_ram_gb": 4.085
+    },
+    {
+      "prompt": "Write a Python function to compute Fibonacci numbers:",
+      "generated_text": "# Python: 30+ Python 2024\n\n# 1.  F(n) = F(n-1) + F(n-2)\n# 2.  F(0) = 0,",
+      "prompt_tokens": 32,
+      "generated_tokens": 48,
+      "prefill_s": 0.759,
+      "decode_s": 9.605,
+      "tok_s": 4.89,
+      "ms_tok": 204.37,
+      "vram_gb": 9.003,
+      "pinned_ram_gb": 4.085
+    }
+  ],
+  "wave2d_exact_context_sweep": [
+    {
+      "ctx": 512,
+      "seed_len": 512,
+      "measure_steps": 32,
+      "ms_tok": 41.89,
+      "tok_s": 23.87,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 4096,
+      "seed_len": 4096,
+      "measure_steps": 32,
+      "ms_tok": 47.97,
+      "tok_s": 20.85,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 16384,
+      "seed_len": 16384,
+      "measure_steps": 32,
+      "ms_tok": 47.85,
+      "tok_s": 20.9,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 32768,
+      "seed_len": 32730,
+      "measure_steps": 32,
+      "ms_tok": 46.86,
+      "tok_s": 21.34,
+      "vram_gb": 9.003
+    }
+  ],
+  "wave2d_turbo_context_sweep": [
+    {
+      "ctx": 512,
+      "seed_len": 512,
+      "measure_steps": 32,
+      "ms_tok": 39.99,
+      "tok_s": 25.01,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 4096,
+      "seed_len": 4096,
+      "measure_steps": 32,
+      "ms_tok": 43.03,
+      "tok_s": 23.24,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 16384,
+      "seed_len": 16384,
+      "measure_steps": 32,
+      "ms_tok": 43.49,
+      "tok_s": 23.0,
+      "vram_gb": 9.003
+    },
+    {
+      "ctx": 32768,
+      "seed_len": 32730,
+      "measure_steps": 32,
+      "ms_tok": 42.98,
+      "tok_s": 23.27,
+      "vram_gb": 9.003
+    }
+  ]
+}
